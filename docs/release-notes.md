@@ -21,7 +21,7 @@ Because the installer isn't code-signed yet, Windows may show "Windows protected
 - **Ellipses and circles** (`B`). `Shift` draws a circle, and a square with the rectangle tool.
 - **Callout and arrow ends.** Arrow, open arrow, dot, open dot, dash, slash or none, from the sample beside the line type.
 - **More leaders and corners.** `Ctrl+click` with a callout selected adds another leader; with a polyline or polygon, a corner (`Ctrl+click` a corner to take it away).
-- **Flatten, Erase and Snapshot.** Right-click markups to flatten them into the sheet. The **Erase** tool whites out part of the sheet and its flattened markups but not the other markups. Comments already in the PDF (from Bluebeam or Acrobat) aren't erased: they can look erased in Greenline but stay in exports. **Snapshot** copies part of the sheet to the clipboard as a picture, and `Ctrl+V` pastes a picture as an image markup.
+- **Flatten, Erase and Snapshot.** Right-click markups to flatten them into the sheet. The **Erase** tool whites out part of the sheet and its flattened markups but not the other markups. Comments already in the PDF (from Bluebeam or Acrobat) aren't erased: they stay over it, on screen and in exports. **Snapshot** copies part of the sheet to the clipboard as a picture, and `Ctrl+V` pastes a picture as an image markup.
 - **Stack order.** Bring to front, forward, backward or to back (`Ctrl+]` / `Ctrl+[`, `Shift` for front / back), in **Arrange** and the right-click menu.
 - **Paste in place** (`Ctrl+Shift+V`): markups land where they were copied from.
 - **Split screen** shows each side's file name; drag a tab onto a side, or ⇄ to swap them.

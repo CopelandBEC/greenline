@@ -130,6 +130,8 @@ struct PageTex {
     scale: f32,
     origin: [i32; 2],
     size: [usize; 2],
+    /// The page's flattened markups drawn into it (`App::flat_key`; 0: none).
+    flat: u64,
 }
 
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
@@ -2093,7 +2095,7 @@ impl App {
                     self.status = format!("Could not open: {error}");
                     self.path = None;
                 }
-                Resp::Rendered { generation, view, page, scale, origin, layer, image } => self.route_render(ctx, generation, view, page, scale, origin, layer, image),
+                Resp::Rendered { generation, view, page, scale, origin, layer, image, flat_key } => self.route_render(ctx, generation, view, page, scale, origin, layer, image, flat_key),
                 Resp::RenderFailed { generation, view, page, layer, error } => {
                     if generation == self.generation && view == self.view_id {
                         self.render_failed(page, layer, error);
@@ -2136,24 +2138,26 @@ impl App {
     /// or split screen's other pane (thumbnails go by document). One for a view
     /// no longer shown is dropped.
     #[allow(clippy::too_many_arguments)]
-    fn route_render(&mut self, ctx: &egui::Context, generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>) {
+    #[allow(clippy::too_many_arguments)]
+    fn route_render(&mut self, ctx: &egui::Context, generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat: u64) {
         if generation == self.generation && (view == self.view_id || layer == Layer::Thumb) {
-            self.take_render(ctx, page, scale, origin, layer, image);
+            self.take_render(ctx, page, scale, origin, layer, image, flat);
         } else {
             self.with_other(|app| {
                 if generation == app.generation && (view == app.view_id || layer == Layer::Thumb) {
-                    app.take_render(ctx, page, scale, origin, layer, image);
+                    app.take_render(ctx, page, scale, origin, layer, image, flat);
                 }
             });
         }
     }
 
     /// A render for the shown view arrived: into its textures.
-    fn take_render(&mut self, ctx: &egui::Context, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>) {
+    #[allow(clippy::too_many_arguments)]
+    fn take_render(&mut self, ctx: &egui::Context, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat: u64) {
         let size = image.size;
         let opts = TextureOptions::LINEAR;
         let tex = ctx.load_texture(format!("p{page}{layer:?}"), image, opts);
-        let t = PageTex { tex, scale, origin, size };
+        let t = PageTex { tex, scale, origin, size, flat };
         match layer {
             Layer::Patch => {
                 let key = (page, origin, scale.to_bits());
@@ -2171,6 +2175,31 @@ impl App {
                 self.thumbs.insert(page, t);
             }
         }
+    }
+
+    /// Page `page`'s flattened markups and erased areas, in drawing order.
+    fn flat_on(&self, page: usize) -> Vec<Annot> {
+        self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect()
+    }
+
+    /// Names the flattened markups on page `page` as they are now (0: none), so a
+    /// render with them drawn in is known from one with others, or none.
+    fn flat_key(&self, page: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut any = false;
+        for a in self.annots.iter().filter(|a| a.page == page && a.style.flat) {
+            any = true;
+            (a.id, a.fingerprint()).hash(&mut h);
+        }
+        if any { h.finish() | 1 } else { 0 }
+    }
+
+    /// Whether what's shown of page `page` (its whole-page render and the tiles
+    /// over it) has its flattened markups as they are now drawn in.
+    fn flat_rendered(&self, page: usize) -> bool {
+        let key = self.flat_key(page);
+        self.base.get(&page).is_some_and(|t| t.flat == key) && self.patch.iter().filter(|(k, _)| k.0 == page).all(|(_, t)| t.flat == key)
     }
 
     fn render_failed(&mut self, page: usize, layer: Layer, error: String) {
@@ -2561,7 +2590,7 @@ impl App {
                     continue;
                 }
                 let (scale, size) = crate::render::thumb_size(self.pages[i]);
-                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb });
+                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
                 self.req_thumb.insert(i);
             }
             if self.thumbs.len() > MAX_THUMBS {
@@ -2592,10 +2621,12 @@ impl App {
             if self.failed.contains(&i) {
                 continue;
             }
-            let have = self.base.get(&i).map(|t| t.scale);
+            let flat_key = self.flat_key(i);
+            // A render without the flattened markups there are now is redone (and shown till then).
+            let have = self.base.get(&i).filter(|t| t.flat == flat_key).map(|t| t.scale);
             if have != Some(scale) && self.req_base.get(&i) != Some(&scale) {
                 let size = [(s.x * scale).round().max(1.0) as usize, (s.y * scale).round().max(1.0) as usize];
-                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base });
+                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base, flat: self.flat_on(i), flat_key });
                 self.req_base.insert(i, scale);
             }
         }
@@ -2845,8 +2876,9 @@ impl App {
             return;
         }
         for (key, size, _, _) in wanted {
-            if !self.patch.contains_key(&key) && !self.req_patch.contains_key(&key) {
-                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch });
+            let flat_key = self.flat_key(key.0);
+            if self.patch.get(&key).is_none_or(|t| t.flat != flat_key) && !self.req_patch.contains_key(&key) {
+                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch, flat: self.flat_on(key.0), flat_key });
                 self.req_patch.insert(key, need);
             }
         }
@@ -5855,7 +5887,10 @@ impl App {
             let sheet = Rect::from_min_max(self.page_to_screen(i, Pos2::ZERO), self.page_to_screen(i, self.pages[i].to_pos2()));
             let on_sheet = pp.with_clip_rect(sheet.intersect(self.canvas));
             let on_page = self.annots.iter().filter(|a| a.page == i);
-            for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
+            // Drawn into the sheet's renders, under the PDF's own comments as in an export;
+            // painted here only until renders with them as they are now arrive.
+            let flat_rendered = self.flat_rendered(i);
+            for a in on_page.clone().filter(|a| a.style.flat && !flat_rendered).chain(on_page.filter(|a| !a.style.flat)) {
                 let g = a.geom();
                 if !g.bounds.intersects(shown) {
                     continue;
@@ -9094,7 +9129,7 @@ mod tests {
         app.pages = vec![vec2(600.0, 800.0); 2];
         (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
         app.zoom = 0.5;
-        app.base.insert(0, PageTex { tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 0.5, origin: [0, 0], size: [4, 4] });
+        app.base.insert(0, PageTex { tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 0.5, origin: [0, 0], size: [4, 4], flat: 0 });
         app.set_zoom(1.0, app.canvas.center());
         app.last_view_change = 10.0;
         let bases = |w: &Wanted| w.reqs.iter().filter_map(|r| if let Req::Render { page, layer: Layer::Base, .. } = r { Some(*page) } else { None }).collect::<Vec<_>>();
@@ -9104,6 +9139,45 @@ mod tests {
         let mut w = Wanted::default();
         app.request_renders(&ctx, 10.5, &mut w, false);
         assert_eq!(bases(&w), [0], "zooming paused: page 0 at the new scale");
+    }
+
+    /// Flattened markups are drawn into the sheet's renders (under the PDF's own
+    /// comments, as in an export): asked for with them, and again when they
+    /// change; painted over the sheet only until such a render arrives.
+    #[test]
+    fn renders_carry_the_flattened_markups_and_follow_their_changes() {
+        let ctx = egui::Context::default();
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0)]);
+        let base = |w: &Wanted| {
+            w.reqs.iter().find_map(|r| if let Req::Render { layer: Layer::Base, flat, flat_key, scale, .. } = r { Some((flat.len(), *flat_key, *scale)) } else { None })
+        };
+        let img = || Arc::new(egui::ColorImage::filled([4, 4], Color32::WHITE));
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        let (n, key, scale) = base(&w).expect("a whole-page render");
+        assert_eq!((n, key), (0, 0), "nothing flattened yet");
+        app.take_render(&ctx, 0, scale, [0, 0], Layer::Base, img(), key);
+        assert!(app.flat_rendered(0));
+        // An area erased: the render shown lacks it, so it's painted for now, and asked for with it.
+        let e = app.annots.len();
+        app.set_tool(Tool::Erase);
+        drag(&mut app, pos2(90.0, 90.0), pos2(150.0, 150.0), PLAIN);
+        assert_eq!(app.annots.len(), e + 1);
+        assert!(!app.flat_rendered(0), "painted over the sheet until the new render comes");
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        let (n, key, scale) = base(&w).expect("asked for again, with the erasure");
+        assert!(n == 1 && key != 0);
+        assert_eq!(key, app.flat_key(0));
+        app.take_render(&ctx, 0, scale, [0, 0], Layer::Base, img(), key);
+        assert!(app.flat_rendered(0), "drawn in: not painted again");
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        assert!(base(&w).is_none(), "and not asked for again");
+        // Undone: back to the sheet without it, so the render with it is redone too.
+        app.undo();
+        assert_eq!((app.annots.len(), app.flat_key(0)), (e, 0));
+        assert!(!app.flat_rendered(0));
     }
 
     #[test]
@@ -9732,7 +9806,7 @@ mod tests {
     #[test]
     fn background_tabs_keep_their_rendered_pages() {
         let ctx = egui::Context::default();
-        let tex = |name: &str| PageTex { tex: ctx.load_texture(name, egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 1.0, origin: [0, 0], size: [4, 4] };
+        let tex = |name: &str| PageTex { tex: ctx.load_texture(name, egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 1.0, origin: [0, 0], size: [4, 4], flat: 0 };
         let mut app = app();
         for (i, name) in ["/a.pdf", "/b.pdf", "/c.pdf", "/d.pdf"].iter().enumerate() {
             if i > 0 {
@@ -9774,10 +9848,10 @@ mod tests {
         assert_ne!(va, vb, "two views, told apart");
         assert_eq!(app.with_other(|o| (o.zoom, o.annots.len())), Some((2.0, 1)), "the same document, where this one is");
         // Each pane's renders go to it.
-        app.route_render(&ctx, ga, vb, 0, 1.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, vb, 0, 1.0, [0, 0], Layer::Base, img(), 0);
         assert!(app.base.is_empty());
         assert_eq!(app.with_other(|o| o.base.len()), Some(1));
-        app.route_render(&ctx, ga, va, 0, 1.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, va, 0, 1.0, [0, 0], Layer::Base, img(), 0);
         assert_eq!(app.base.len(), 1);
         // The other pane becomes the active one: views trade places, the document stays.
         app.with_other(|o| o.zoom = 0.5);
@@ -9802,7 +9876,7 @@ mod tests {
         assert_eq!(app.with_other(|o| (o.path.clone(), o.annots.len(), o.zoom, o.view_id)), Some((Some(PathBuf::from("/a.pdf")), 1, 2.0, va)));
         assert_eq!(app.annots.len(), 2, "b's markups here");
         // Renders for a's view reach it in the other pane.
-        app.route_render(&ctx, ga, va, 0, 2.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, va, 0, 2.0, [0, 0], Layer::Base, img(), 0);
         assert_eq!(app.with_other(|o| o.base.get(&0).map(|t| t.scale)), Some(Some(2.0)));
         // Clicking a's tab makes its pane the active one; b goes to the other,
         // its thumbnails on their way forgotten (the worker drops them) so

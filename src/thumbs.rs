@@ -241,6 +241,10 @@ fn helper_exe() -> Option<PathBuf> {
     if std::env::var_os("GREENLINE_THUMB_HELPERS").is_some_and(|v| v == "0") {
         return None;
     }
+    // Named outright (tests: Cargo's build of it isn't beside their own program).
+    if let Some(p) = std::env::var_os("GREENLINE_CLI").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
     let exe = std::env::current_exe().ok()?;
     let name = if cfg!(windows) { "greenline-cli.exe" } else { "greenline-cli" };
     let dir = exe.parent()?;
@@ -468,7 +472,7 @@ impl Thumbnailer {
                 (Some(key), State::Unknown | State::Kept) => match load(&file_for(&self.dir, key), w.size) {
                     Some(image) => {
                         d.state[w.page] = State::Kept;
-                        let _ = self.resp.send(Resp::Rendered { generation: w.generation, view: w.view, page: w.page, scale: w.scale, origin: [0, 0], layer: Layer::Thumb, image: Arc::new(image) });
+                        let _ = self.resp.send(Resp::Rendered { generation: w.generation, view: w.view, page: w.page, scale: w.scale, origin: [0, 0], layer: Layer::Thumb, image: Arc::new(image), flat_key: 0 });
                         self.ctx.request_repaint();
                         false
                     }
@@ -489,7 +493,7 @@ impl Thumbnailer {
             let Some(d) = self.docs.get(&w.generation) else { return true };
             let st = d.state.get(w.page).copied().unwrap_or(State::Worker);
             if st == State::Worker || st == State::Unknown || (st == State::Missing && no_helpers) {
-                let _ = self.worker.send(Req::Render { generation: w.generation, view: w.view, page: w.page, scale: w.scale, origin: [0, 0], size: w.size, layer: Layer::Thumb });
+                let _ = self.worker.send(Req::Render { generation: w.generation, view: w.view, page: w.page, scale: w.scale, origin: [0, 0], size: w.size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
                 return false;
             }
             true

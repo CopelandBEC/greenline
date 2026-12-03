@@ -669,7 +669,7 @@ impl Annot {
     /// A hash of everything `prims` and `bounds` depend on. Patterns count by
     /// identity: a `Geom` holds on to the ones it was made with, so a pattern
     /// it saw can't be freed and another put in its place.
-    fn fingerprint(&self) -> u64 {
+    pub(crate) fn fingerprint(&self) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};
         type H = foldhash::quality::FoldHasher<'static>;
         // A fast, well-mixed 64-bit hash, seeded the same every run (it's asked
