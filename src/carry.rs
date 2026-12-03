@@ -2,53 +2,99 @@
 //! this machine or another, from wherever it was copied to) gives them back as
 //! markups rather than as part of the sheet.
 //!
-//! The export attaches `greenline-markups.json` (its markups and scales) and
-//! each image its stamps use (`greenline-image-<name>`), and names each stamp
-//! annotation `greenline:<its markup's place in the carried list>`. Opened with no markups of its own, the
-//! file's markups are read back from those (`read`): a stamp deleted in another
-//! app drops its markup, and one moved there moves it. Wherever Greenline shows
-//! the document, those stamps are left out (`strip`): the markups are drawn
-//! instead. An export takes them out before writing its own (`remove`).
-//! Flattened markups are burned into the sheet, so they aren't carried.
+//! The export attaches `greenline-markups.json` (its markups, scales, and each
+//! page's turn and size) and each image its stamps use (`greenline-image-<name>`),
+//! and names each stamp annotation `greenline:<token>:<its markup's place in
+//! the list>`, the token being the export's own. Opened with no markups of its
+//! own, the file's markups are read back from those (`read`): a stamp deleted
+//! in another app drops its markup, one moved there moves it (to another page
+//! too, turned with it), and one copied there (a page duplicated) comes back
+//! as a markup of its own. Wherever Greenline shows the document, those stamps
+//! are left out (`strip`): the markups are drawn instead. An export takes them
+//! out before writing its own (`remove`).
+//!
+//! Stamps named for another export's token (pages inserted from one) are left
+//! as the PDF annotations they are, as is a stamp whose markup can't come back
+//! (its image missing), so nothing carried is ever lost from view. Flattened
+//! markups are burned into the sheet, so they aren't carried. A stamp resized
+//! in another app comes back at the size it was exported at.
 
 use crate::annot::{Annot, Kind};
 use crate::measure::Scale;
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 /// The attached markups.
 pub const MARKUPS: &str = "greenline-markups.json";
 /// Attached stamp images, by stored name after this.
 const IMAGE: &str = "greenline-image-";
-/// Stamp annotations made from markups are named this and the markup's place in the carried list.
+/// Stamp annotations made from markups are named this, the export's token, and the markup's place in the list.
 const NAME: &str = "greenline:";
 
 /// What an editable export carries.
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct Carried {
+    /// This export's own, in its stamps' names.
+    pub token: String,
     pub annots: Vec<Annot>,
     #[serde(default)]
     pub scales: Vec<Scale>,
+    /// Each page as exported, for stamps on a page turned since.
+    #[serde(default)]
+    pub pages: Vec<PageAt>,
 }
 
-/// The name given to the stamp annotation made from the carried markup at `index`.
-pub fn name(index: usize) -> String {
-    format!("{NAME}{index}")
+/// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, Copy, PartialEq)]
+pub struct PageAt {
+    pub rotate: u16,
+    pub size: [f32; 2],
 }
 
-fn index_of(name: &str) -> Option<usize> {
-    name.strip_prefix(NAME)?.parse().ok()
+/// A new export's token: no two exports share one.
+pub fn token() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:x}", crate::sidecar::fnv(format!("{now}-{}-{seq}", std::process::id()).as_bytes()))
 }
 
-/// Our attachments in `doc`, by index.
-fn attachments(doc: &PdfDocument) -> Vec<(PdfAttachmentIndex, String)> {
-    let a = doc.attachments();
-    a.as_range().filter_map(|i| Some((i, a.get(i).ok()?.name()))).filter(|(_, n)| n == MARKUPS || n.starts_with(IMAGE)).collect()
+/// The name given to the stamp made from the carried markup at `index`.
+pub fn name(token: &str, index: usize) -> String {
+    format!("{NAME}{token}:{index}")
+}
+
+/// The place in the list of the markup a stamp named `name` was made from, if it's one of `token`'s.
+fn index_of(token: &str, name: &str) -> Option<usize> {
+    name.strip_prefix(NAME)?.strip_prefix(token)?.strip_prefix(':')?.parse().ok()
+}
+
+/// Whether `a` can be drawn here: a stamp image must be in the library.
+fn usable(a: &Annot) -> bool {
+    match &a.kind {
+        Kind::Image { image, .. } => crate::stamps::path(image).is_some_and(|p| p.exists()),
+        _ => true,
+    }
+}
+
+pub fn rotate_degrees(r: PdfPageRenderRotation) -> u16 {
+    match r {
+        PdfPageRenderRotation::None => 0,
+        PdfPageRenderRotation::Degrees90 => 90,
+        PdfPageRenderRotation::Degrees180 => 180,
+        PdfPageRenderRotation::Degrees270 => 270,
+    }
 }
 
 fn attachment(doc: &PdfDocument, name: &str) -> Option<Vec<u8>> {
     doc.attachments().iter().find(|a| a.name() == name)?.save_to_bytes().ok()
+}
+
+/// What `doc` carries, if it carries anything readable.
+fn parse(doc: &PdfDocument) -> Option<Carried> {
+    serde_json::from_slice(&attachment(doc, MARKUPS)?).ok()
 }
 
 /// Whether `doc` carries markups.
@@ -56,15 +102,22 @@ pub fn carries(doc: &PdfDocument) -> bool {
     doc.attachments().iter().any(|a| a.name() == MARKUPS)
 }
 
-/// Takes the stamps made from carried markups off `doc`'s pages (only in the
-/// document as opened: the file is left as it is). Nothing to do, and quick,
-/// for a document that carries none.
+/// Takes the stamps standing for markups `doc` carries off its pages (only in
+/// the document as opened: the file is left as it is). Nothing to do, and
+/// quick, for a document that carries none.
 pub fn strip(doc: &PdfDocument) -> anyhow::Result<()> {
     if !carries(doc) {
         return Ok(());
     }
+    let Some(c) = parse(doc) else { return Ok(()) };
     for mut page in doc.pages().iter() {
-        let ours: Vec<PdfPageAnnotationIndex> = page.annotations().iter().enumerate().filter(|(_, a)| a.name().and_then(|n| index_of(&n)).is_some()).map(|(i, _)| i as PdfPageAnnotationIndex).collect();
+        let ours: Vec<PdfPageAnnotationIndex> = page
+            .annotations()
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.name().and_then(|n| index_of(&c.token, &n)).and_then(|k| c.annots.get(k)).is_some_and(usable))
+            .map(|(i, _)| i as PdfPageAnnotationIndex)
+            .collect();
         if ours.is_empty() {
             continue;
         }
@@ -79,21 +132,44 @@ pub fn strip(doc: &PdfDocument) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `strip`, and the carried markups let go too: for an export about to write its own.
-pub fn remove(doc: &mut PdfDocument) -> anyhow::Result<()> {
-    strip(doc)?;
-    for (i, _) in attachments(doc).into_iter().rev() {
+/// Lets go of what `doc` carries, leaving its stamps as they are.
+fn detach(doc: &mut PdfDocument) -> anyhow::Result<()> {
+    let a = doc.attachments();
+    let ours: Vec<PdfAttachmentIndex> = a.as_range().filter(|&i| a.get(i).is_ok_and(|x| x.name() == MARKUPS || x.name().starts_with(IMAGE))).collect();
+    for i in ours.into_iter().rev() {
         doc.attachments_mut().delete_at_index(i)?;
     }
     Ok(())
 }
 
-/// Attaches `annots` (each already a stamp named by `name` for its place here) and `scales` to
-/// `doc`, with the images they use.
-pub fn attach(doc: &mut PdfDocument, annots: &[Annot], scales: &[Scale]) -> anyhow::Result<()> {
-    let c = Carried { annots: annots.to_vec(), scales: scales.to_vec() };
-    doc.attachments_mut().create_attachment_from_bytes(MARKUPS, &serde_json::to_vec(&c)?)?;
-    let images: BTreeSet<&str> = annots.iter().filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.as_str()) } else { None }).collect();
+/// `strip`, and what it carries let go: for an export about to write its own.
+pub fn remove(doc: &mut PdfDocument) -> anyhow::Result<()> {
+    strip(doc)?;
+    detach(doc)
+}
+
+/// The PDF at `path` without what it carries, its stamps left as the plain
+/// annotations they are: for a copy whose pages were arranged, where the
+/// markups' pages and scales would no longer line up.
+pub fn detach_file(pdfium: &Pdfium, path: &Path) -> anyhow::Result<()> {
+    let mut doc = pdfium.load_pdf_from_file(path, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", path.display()))?;
+    if !carries(&doc) {
+        return Ok(());
+    }
+    detach(&mut doc)?;
+    let tmp = path.with_extension(format!("pdf.{}.detached", std::process::id()));
+    let saved = doc.save_to_file(&tmp).map_err(anyhow::Error::from);
+    drop(doc);
+    let done = saved.and_then(|_| Ok(std::fs::rename(&tmp, path)?));
+    let _ = std::fs::remove_file(&tmp);
+    done
+}
+
+/// Attaches `c` to `doc` (its markups each already a stamp, named by `name`
+/// for its place in the list), with the images its markups use.
+pub fn attach(doc: &mut PdfDocument, c: &Carried) -> anyhow::Result<()> {
+    doc.attachments_mut().create_attachment_from_bytes(MARKUPS, &serde_json::to_vec(c)?)?;
+    let images: BTreeSet<&str> = c.annots.iter().filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.as_str()) } else { None }).collect();
     // Drawn already, so one that can't be read again now only won't come back with the markups elsewhere.
     for (image, bytes) in images.into_iter().filter_map(|i| Some((i, std::fs::read(crate::stamps::path(i)?).ok()?))) {
         doc.attachments_mut().create_attachment_from_bytes(&format!("{IMAGE}{image}"), &bytes)?;
@@ -101,43 +177,12 @@ pub fn attach(doc: &mut PdfDocument, annots: &[Annot], scales: &[Scale]) -> anyh
     Ok(())
 }
 
-/// The markups `doc` carries (opened as it is, not `strip`ped), where their
-/// stamps are now: a markup whose stamp is gone is left out, and one whose
-/// stamp was moved (to another page too) goes with it. Images its stamps use
-/// that aren't in the library yet are taken in. `None` if it carries none.
+/// The markups `doc` carries (opened as it is, not `strip`ped), one for each
+/// of their stamps as they are now (see the module's note), numbered afresh
+/// from 1. Images they use that aren't in the library yet are taken in first.
+/// `None` if it carries nothing readable.
 pub fn read(doc: &PdfDocument) -> Option<Carried> {
-    let mut c: Carried = serde_json::from_slice(&attachment(doc, MARKUPS)?).ok()?;
-    // Each stamp's page and bounds, by its markup's place in the list.
-    let mut at: HashMap<usize, (usize, PdfRect)> = HashMap::new();
-    let mut maps: HashMap<usize, crate::render::ViewToUser> = HashMap::new();
-    for (pi, page) in doc.pages().iter().enumerate() {
-        let mut found = false;
-        for a in page.annotations().iter() {
-            if let (Some(k), Ok(b)) = (a.name().and_then(|n| index_of(&n)), a.bounds()) {
-                at.insert(k, (pi, b));
-                found = true;
-            }
-        }
-        if found {
-            if let Ok(m) = crate::render::ViewToUser::for_page(&page) {
-                maps.insert(pi, m);
-            }
-        }
-    }
-    let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
-    let mut k = 0;
-    c.annots.retain_mut(|a| {
-        k += 1;
-        let Some((pi, now)) = at.get(&(k - 1)) else { return false };
-        let Some(m) = maps.get(pi) else { return false };
-        let was = crate::render::stamp_bounds(a, m);
-        let d = m.unmap(center(now)) - m.unmap(center(&was));
-        if d.length() > 0.01 {
-            a.translate_whole(d);
-        }
-        a.page = *pi;
-        true
-    });
+    let mut c = parse(doc)?;
     let images: BTreeSet<String> = c.annots.iter().filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.clone()) } else { None }).collect();
     for image in images {
         if crate::stamps::path(&image).is_some_and(|p| !p.exists()) {
@@ -146,5 +191,56 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             }
         }
     }
+    // Each stamp's page and bounds, by its markup's place in the list; and each such page now.
+    let mut at: HashMap<usize, Vec<(usize, PdfRect)>> = HashMap::new();
+    let mut now: HashMap<usize, (crate::render::ViewToUser, u16)> = HashMap::new();
+    for (pi, page) in doc.pages().iter().enumerate() {
+        let mut found = false;
+        for a in page.annotations().iter() {
+            if let (Some(k), Ok(b)) = (a.name().and_then(|n| index_of(&c.token, &n)), a.bounds()) {
+                at.entry(k).or_default().push((pi, b));
+                found = true;
+            }
+        }
+        if found {
+            if let (Ok(m), Ok(r)) = (crate::render::ViewToUser::for_page(&page), page.rotation()) {
+                now.insert(pi, (m, rotate_degrees(r)));
+            }
+        }
+    }
+    let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
+    let mut out = Vec::new();
+    for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
+        for (pi, stamp) in at.get(&k).into_iter().flatten() {
+            let Some((m, rotate)) = now.get(pi) else { continue };
+            let mut b = a.clone();
+            // Its page turned since: turned with it, about the page as it was.
+            if let Some(then) = c.pages.get(a.page) {
+                let d = (360 + *rotate as i32 - then.rotate as i32) % 360;
+                if d != 0 {
+                    b.turn(d, egui::vec2(then.size[0], then.size[1]));
+                }
+            }
+            let was = crate::render::stamp_bounds(&b, m);
+            let d = m.unmap(center(stamp)) - m.unmap(center(&was));
+            if d.length() > 0.01 {
+                b.translate_whole(d);
+            }
+            b.page = *pi;
+            out.push(b);
+        }
+    }
+    // Ids afresh (an export's needn't be unique: proposals' are their own), and
+    // groups by page (a duplicated page's markups are a group of their own).
+    let mut groups: HashMap<(u64, usize), u64> = HashMap::new();
+    let n = out.len() as u64;
+    for (i, a) in out.iter_mut().enumerate() {
+        a.id = i as u64 + 1;
+        if let Some(g) = a.group {
+            let next = n + 1 + groups.len() as u64;
+            a.group = Some(*groups.entry((g, a.page)).or_insert(next));
+        }
+    }
+    c.annots = out;
     Some(c)
 }

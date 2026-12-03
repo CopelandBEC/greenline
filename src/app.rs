@@ -1556,7 +1556,7 @@ impl App {
         self.read_only_why = why.unwrap_or_default();
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
-        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), restore: restore && !self.read_only });
+        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), restore });
         self.props = Proposals::default();
         self.props_path = Some(proposals::file_for(&path));
         self.markups_file = Some(sidecar::file_for(&path));
@@ -1574,9 +1574,10 @@ impl App {
                 self.dirty = true;
             }
         }
-        // An editable export's markups, back as markups and saved as this file's own.
-        if let Some(c) = carried.filter(|_| !self.read_only) {
-            self.dirty |= take_carried(c, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted) > 0;
+        // An editable export's markups, back as markups and saved as this file's own
+        // (shown, not saved, when another window has it: their stamps aren't drawn).
+        if let Some(c) = carried {
+            self.dirty |= take_carried(c, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted) > 0 && !self.read_only;
         }
         (self.page_y, self.doc_w, self.doc_h) = layout(&pages);
         self.pages = pages;
@@ -2086,8 +2087,8 @@ impl App {
                         if let Some(l) = &mut p.layout {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
-                        if let Some(c) = carried.filter(|_| !p.read_only) {
-                            p.dirty |= take_carried(c, &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted) > 0;
+                        if let Some(c) = carried {
+                            p.dirty |= take_carried(c, &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted) > 0 && !p.read_only;
                         }
                         (p.page_y, p.doc_w, p.doc_h) = layout(&pages);
                         p.pages = pages;
