@@ -45,6 +45,8 @@ share a name, write "library/name" (built-ins are "built-in/dashed").
         kept that size; "fit": true sizes the text to the biggest that fits it),
         "align" (left, center, right) and "valign" (top, middle, bottom: the text in a
         box taller than it)
+        callouts and arrows take "end": how the leaders or the arrow end at the tip
+        (arrow, the default; open_arrow, dot, open_dot, dash, slash or none)
   {"op": "length",    "page": 4, "points": [[x, y], [x, y], ...], "name": "Sill"}
   {"op": "area",      "page": 4, "rect": [...] | "points": [[x, y], ...], "name": "W1"}
         measurements: the value (12'-6", 15.00 sf) comes from the page's scale and is
@@ -202,6 +204,13 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
             a.style.hatch = Some(crate::patterns::HatchFill { pattern: h.clone(), scale });
         } else if f.o.contains_key("hatch_scale") {
             return Err(ctx("\"hatch_scale\" goes with \"hatch\"".into()));
+        }
+        // How a callout's leaders and an arrow end.
+        if let Some(v) = f.o.get("end").filter(|v| !v.is_null()) {
+            if !a.takes_end() {
+                return Err(ctx("\"end\" is for callouts and arrows".into()));
+            }
+            a.style.end = serde_json::from_value(v.clone()).map_err(|_| ctx("\"end\" must be arrow, open_arrow, dot, open_dot, dash, slash or none".into()))?;
         }
         // A note's box and alignment.
         let note_keys = ["box_height", "fit", "align", "valign"];
@@ -589,6 +598,8 @@ mod tests {
         assert!(bad(json!([{"op": "callout", "page": 1, "target": [5, 5], "at": [50, 50], "text": " "}])).contains("empty"));
         assert!(bad(json!([{"op": "circle", "page": 1}])).contains("unknown op"));
         assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "align": "center"}])).contains("for callouts and text boxes"));
+        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "end": "dot"}])).contains("for callouts and arrows"));
+        assert!(bad(json!([{"op": "arrow", "page": 1, "from": [0, 0], "to": [9, 9], "end": "blob"}])).contains("open_dot"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "align": "middle"}])).contains("left, center or right"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "box_height": 2}])).contains("at least"));
         assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown color"));

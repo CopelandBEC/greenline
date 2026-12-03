@@ -591,6 +591,8 @@ pub struct App {
     hatch_scale_pending: Option<f32>,
     /// Line type per tool (absent or `None`: solid).
     tool_line: HashMap<Tool, Arc<LineType>>,
+    /// Callout and arrow ends chosen per tool (arrowheads otherwise).
+    tool_end: HashMap<Tool, annot::End>,
     /// Hatch per tool (absent: none).
     tool_hatch: HashMap<Tool, HatchFill>,
     /// Bold, italic, underline for new notes.
@@ -782,6 +784,7 @@ impl App {
             fill_pending: None,
             hatch_scale_pending: None,
             tool_line: HashMap::new(),
+            tool_end: HashMap::new(),
             tool_hatch: HashMap::new(),
             text_format: [false; 3],
             text_align: Default::default(),
@@ -2831,6 +2834,9 @@ impl App {
         if a.hatchable() {
             a.style.hatch = self.tool_hatch.get(&self.tool).cloned();
         }
+        if a.takes_end() {
+            a.style.end = self.tool_end.get(&self.tool).copied().unwrap_or_default();
+        }
         if a.text_size().is_some() && !matches!(a.kind, Kind::Measure { .. }) {
             [a.style.bold, a.style.italic, a.style.underline] = self.text_format;
             (a.style.align, a.style.valign) = self.text_align;
@@ -2933,6 +2939,57 @@ impl App {
                 }
             });
         }
+    }
+
+    /// A callout's or arrow's end: the selected ones', and the tool's for new ones.
+    fn set_end(&mut self, end: annot::End) {
+        if self.tool != Tool::Select {
+            self.tool_end.insert(self.tool, end);
+        }
+        if self.annots.iter().any(|a| self.selected.contains(&a.id) && a.takes_end()) {
+            self.edit_selected(|a| {
+                if a.takes_end() {
+                    a.style.end = end;
+                }
+            });
+        }
+    }
+
+    /// The end the toolbar shows, and whether to show it at all: for a
+    /// selected callout or arrow, or while drawing one.
+    fn shown_end(&self) -> Option<annot::End> {
+        match self.selected.iter().rev().filter_map(|&id| self.find(id)).find(|a| a.takes_end()) {
+            Some(a) => Some(a.style.end),
+            None if matches!(self.tool, Tool::Callout | Tool::Arrow) => Some(self.tool_end.get(&self.tool).copied().unwrap_or_default()),
+            None => None,
+        }
+    }
+
+    /// The end button beside the line type: a sample of the end; opens the list.
+    fn end_button(&mut self, ui: &mut Ui) {
+        let Some(shown) = self.shown_end() else { return };
+        let ink = ui.visuals().strong_text_color();
+        let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+        paint_end_sample(ui.painter(), rect.shrink2(vec2(4.0, 0.0)), shown, ink);
+        if resp.hovered() {
+            ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, ui.visuals().widgets.hovered.bg_stroke.color), egui::StrokeKind::Inside);
+        }
+        let resp = resp.on_hover_text(format!("Arrow end: {}", shown.name()));
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            for end in annot::End::ALL {
+                let picked = ui
+                    .horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(60.0, 18.0), Sense::hover());
+                        paint_end_sample(ui.painter(), r.shrink2(vec2(4.0, 0.0)), end, ink);
+                        ui.selectable_label(end == shown, end.name()).clicked()
+                    })
+                    .inner;
+                if picked {
+                    self.set_end(end);
+                    ui.close();
+                }
+            }
+        });
     }
 
     /// The line type the toolbar shows: the lead selected markup's, else the tool's.
@@ -5673,6 +5730,7 @@ impl App {
                 self.set_width(w);
             }
             self.line_type_button(ui);
+            self.end_button(ui);
             // Any size in range by dragging or typing; the presets and fitting in its menu.
             let cur_size = self.lead_text_size().unwrap_or(self.text_size);
             let mut size = cur_size;
@@ -7866,6 +7924,23 @@ fn paint_line_sample(p: &Painter, r: Rect, lt: Option<&LineType>, ink: Color32, 
 }
 
 /// A swatch of hatch `h` filling `r`, at a size that shows its pattern.
+/// A short arrow across `r` ending as `end`, drawn as markups draw it.
+fn paint_end_sample(p: &Painter, r: Rect, end: annot::End, ink: Color32) {
+    let k = r.height() / 18.0;
+    let mut a = Annot {
+        id: 0,
+        page: 0,
+        color: [ink.r(), ink.g(), ink.b()],
+        width: 1.2,
+        kind: Kind::Arrow { a: pos2(0.0, 9.0), b: pos2(r.width() / k - 3.0, 9.0) },
+        wrap_w: None,
+        group: None,
+        style: Default::default(),
+    };
+    a.style.end = end;
+    paint_prims(p, r.min, k, &a.prims(), (1.0, 0.0), 1.0, &HashMap::new());
+}
+
 fn paint_hatch_sample(p: &Painter, r: Rect, h: &Hatch, images: &HashMap<String, TextureHandle>) {
     p.rect_filled(r, 2.0, Color32::WHITE);
     // Show about two tiles across.
