@@ -906,7 +906,7 @@ fn data_key(raw: &[u8]) -> u64 {
     crate::sidecar::fnv(&raw[..raw.len().min(1 << 16)]) ^ raw.len() as u64
 }
 
-/// The new JPEG for an image object, if it's worth replacing: colour or grey
+/// The new JPEG for an image object, if it's worth replacing: color or gray
 /// (not a 1-bit scan, which is stored compactly already), without
 /// transparency, big, placed at more than `dpi`, and coming out at least a
 /// fifth smaller (all its uses together, when pages share it).
@@ -1025,7 +1025,7 @@ fn page_look(page: &PdfPage) -> Option<egui::ColorImage> {
 /// Whether two looks of a page differ beyond recompression's slight blur.
 /// They're compared in blocks of 6x6 pixels, averaged: fine detail sampled
 /// from a coarser image can alias differently pixel by pixel, while what
-/// matters (something missing, moved or the wrong colour) shows in the blocks.
+/// matters (something missing, moved or the wrong color) shows in the blocks.
 fn looks_different(a: &egui::ColorImage, b: &egui::ColorImage) -> bool {
     if a.size != b.size {
         return true;
@@ -1059,7 +1059,7 @@ fn looks_different(a: &egui::ColorImage, b: &egui::ColorImage) -> bool {
     total as f64 / blocks.max(1) as f64 > 4.0 || big * 200 > blocks
 }
 
-/// Writes a copy of `src` (its pages arranged as `layout`) to `out` with its big colour and grey images brought
+/// Writes a copy of `src` (its pages arranged as `layout`) to `out` with its big color and gray images brought
 /// down to `dpi` and recompressed as JPEGs. Everything else (vector drawing,
 /// text, 1-bit scans, annotations) is left as it is; `src` is never changed.
 pub fn shrink(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
@@ -1220,7 +1220,7 @@ pub(crate) mod tests {
             let img = render_region(&doc, p, 1.0, [0, 0], [w, h]).unwrap();
             let px = |x: usize, y: usize| img.pixels[y * w + x];
             let c = px(90, 80);
-            assert!(c.r() > 200 && c.g() < 230 && c.g() > 100, "{mode:?} page {p}: highlight centre {c:?}");
+            assert!(c.r() > 200 && c.g() < 230 && c.g() > 100, "{mode:?} page {p}: highlight center {c:?}");
             let outside = px(200, 80);
             assert!(outside.g() > 245, "page {p}: outside highlight {outside:?}");
             // Text runs left-to-right as displayed: ink along the line, little above/below.
@@ -1288,7 +1288,7 @@ pub(crate) mod tests {
     }
 
     /// A photo (no transparency) is embedded as a JPEG at up to 300 dpi: a
-    /// fraction of the size, the right way up and in the right colours.
+    /// fraction of the size, the right way up and in the right colors.
     #[test]
     fn export_photos_compactly() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1336,7 +1336,7 @@ pub(crate) mod tests {
         let (src, out) = (dir.join("scan.pdf"), dir.join("scan_smaller.pdf"));
         let mut doc = pdfium.create_new_pdf().unwrap();
         let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(612.0), PdfPoints::new(792.0))).unwrap();
-        // A 400 dpi grey "scan" over most of the page.
+        // A 400 dpi gray "scan" over most of the page.
         let mut seed = 3u32;
         let scan = image::RgbaImage::from_fn(2400, 3000, |x, y| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1372,7 +1372,7 @@ pub(crate) mod tests {
         let img = render_region(&doc, 0, 1.0, [0, 0], [612, 792]).unwrap();
         let px = |x: usize, y: usize| img.pixels[y * 612 + x];
         assert!(px(300, 392).r() > 200 && px(300, 392).g() < 80, "the line stays on top of the scan: {:?}", px(300, 392));
-        assert!(px(300, 300).r() > 180 && px(300, 300).r() == px(300, 300).b(), "the scan, grey: {:?}", px(300, 300));
+        assert!(px(300, 300).r() > 180 && px(300, 300).r() == px(300, 300).b(), "the scan, gray: {:?}", px(300, 300));
         // Nothing worth doing: an honest report, and still a copy.
         let again = dir.join("again.pdf");
         let r = shrink(pdfium, &out, None, &again, SHRINK_DPI).unwrap();
@@ -1391,7 +1391,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("greenline-test11-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (src, out) = (dir.join("clipped.pdf"), dir.join("clipped_smaller.pdf"));
-        // A 400 dpi grey scan, stored as a fine JPEG (one of its own on each page).
+        // A 400 dpi gray scan, stored as a fine JPEG (one of its own on each page).
         let scan = |mut seed: u32| {
             let img = image::GrayImage::from_fn(2400, 3000, |x, y| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1563,8 +1563,8 @@ pub(crate) mod tests {
         let raw = [10, 20, 30, 0, 40, 50, 60, 128, 9, 9, 9, 9, 70, 80, 90, 255, 1, 2, 3, 4, 9, 9, 9, 9];
         let img = opaque_image(&raw, [2, 2]);
         assert_eq!(img.pixels, [egui::Color32::from_rgb(10, 20, 30), egui::Color32::from_rgb(40, 50, 60), egui::Color32::from_rgb(70, 80, 90), egui::Color32::from_rgb(1, 2, 3)]);
-        // A one-pixel line on white shrinks to a clear grey line, not to nothing;
-        // black and white stripes to a dark grey; a white page stays white.
+        // A one-pixel line on white shrinks to a clear gray line, not to nothing;
+        // black and white stripes to a dark gray; a white page stays white.
         let line = egui::ColorImage::new([80, 80], (0..80 * 80).map(|i| if i % 80 == 33 { egui::Color32::BLACK } else { egui::Color32::WHITE }).collect());
         let t = shrink_image(&line, [8, 8]);
         assert!(t.pixels[3].r() < 140 && t.pixels[2].r() == 255 && t.pixels[4].r() == 255, "{:?}", &t.pixels[..8]);

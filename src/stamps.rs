@@ -178,7 +178,7 @@ fn prepare(bytes: &[u8], knock_out: bool) -> anyhow::Result<Prepared> {
 }
 
 /// Turns white paper transparent, un-blending anti-aliased edges from white
-/// so ink keeps its colour at any opacity.
+/// so ink keeps its color at any opacity.
 fn knock_out_white(img: &mut RgbaImage) {
     for p in img.pixels_mut() {
         let lift = |c: u8| (c as f32 * 255.0 / PAPER).min(255.0);

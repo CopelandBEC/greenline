@@ -1,6 +1,6 @@
 # Greenline
 
-Fast, native PDF markup for senior review of drawing sets, specs and decks. Built by [Copeland Building Envelope Consulting](https://copelandbec.com) for its own reviews, in CopelandBEC colours. Rust + egui + PDFium, for Windows and Linux. (Called Redline before 1.3; installing over it keeps your markups.)
+Fast, native PDF markup for senior review of drawing sets, specs and decks. Built by [Copeland Building Envelope Consulting](https://copelandbec.com) for its own reviews, in CopelandBEC colors. Rust + egui + PDFium, for Windows and Linux. (Called Redline before 1.3; installing over it keeps your markups.)
 
 ## Install
 
@@ -21,7 +21,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `U` | Scale for measuring: pick the drawing scale, use one written on the sheet, calibrate on a known dimension, or add a region for a detail at its own scale. A reduced or scanned set needs calibrating |
 | `V` / `Esc` | Select: move, resize, double-click or `Enter` to edit text |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the whole of the selected notes (also the **B I U** buttons) |
-| `1`–`6`, `[` `]`, `{` `}` | Colour (CopelandBEC medium green by default, then red, blue, black, orange, yellow), line width, text size; the swatch beside the colours sets a fill, its opacity and a hatch; the sample beside the width picks a line type (dashed, dotted, or from the pattern library) |
+| `1`–`6`, `[` `]`, `{` `}` | Color (CopelandBEC medium green by default, then red, blue, black, orange, yellow), line width, text size; the swatch beside the colors sets a fill, its opacity and a hatch; the sample beside the width picks a line type (dashed, dotted, or from the pattern library) |
 | Pattern library | Bluebeam line type (`.blx`) and hatch (`.bhx`) files: import your own from the line type and hatch lists, or point `F1` at a shared folder (your firm's standards); markups keep their pattern, so they draw the same elsewhere |
 | `S` `O` `M` `G` | Thumbnails, overview, markup list, go to page |
 | `W` / `F` / `Z` | Fit width / fit page / zoom to the selected markups — or click the zoom % in the status bar for fit, actual size and presets |
@@ -30,7 +30,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `\` | Split screen: two places side by side, each with its own zoom. Click a pane (or scroll in it) to work there; pick a tab while a pane is active to show another document in it, and click the other document's tab (marked ⬌) or pane to switch back |
 | Pages | Drag a thumbnail (sidebar or overview) to move the page; right-click one to insert a blank page or pages from another PDF before or after it, or to delete it. In the overview, `Ctrl+click` / `Shift+click` / `Ctrl+A` pick several pages to drag or delete (`Del`) together. Markups go with their pages, `Ctrl+Z` undoes it, and exports follow the new order |
 | `Ctrl+N` | New blank document: Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages, saved where you choose |
-| Drop an image | A PNG or JPEG dropped on a sheet is placed there as a markup, full colour (tool menu ▸ **Insert image…** too); resize it by its corners |
+| Drop an image | A PNG or JPEG dropped on a sheet is placed there as a markup, full color (tool menu ▸ **Insert image…** too); resize it by its corners |
 | `I` | Stamps: seal and signature images (PNG/JPEG) and the date; place them, then copy the set to the same spot on other sheets |
 | `Ctrl+G` / `Ctrl+Shift+G` | Group / ungroup the selection (Alt+click picks one piece of a group) |
 | Arrows | With a selection: nudge it (`Shift` for bigger steps); otherwise previous/next page and scroll |

@@ -91,7 +91,7 @@ pub fn scale_at(scales: &[Scale], page: usize, p: Pos2) -> Option<&Scale> {
         .min_by(|a, b| area(a).total_cmp(&area(b)))
 }
 
-/// The scale a measurement uses: the one at the centre of its points' bounds.
+/// The scale a measurement uses: the one at the center of its points' bounds.
 pub fn scale_for<'s>(scales: &'s [Scale], page: usize, pts: &[Pos2]) -> Option<&'s Scale> {
     let r = pts.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
     scale_at(scales, page, r.center())

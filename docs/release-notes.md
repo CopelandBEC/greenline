@@ -5,9 +5,9 @@ Because the installer isn't code-signed yet, Windows may show "Windows protected
 
 **New in 2.1**
 - **Note boxes take a height.** Drag a note's or callout's bottom edge or corner (or draw the box with `T`); it keeps that size. **Fit text to box** (the ⏷ beside the text size) sizes the text to the biggest that fits it.
-- **Text alignment.** Left, centre or right, and top, middle or bottom, from the menu beside **B I U**.
+- **Text alignment.** Left, center or right, and top, middle or bottom, from the menu beside **B I U**.
 - **Text sizes from 4 to 72 pt.** Type or drag any size in the toolbar; presets in its ⏷ menu.
-- **Arrange.** Line selected markups up by their left, centre, right, top, middle or bottom edges (one on its own, or one group, lines up with the page), or **centre them on the page**.
+- **Arrange.** Line selected markups up by their left, center, right, top, middle or bottom edges (one on its own, or one group, lines up with the page), or **center them on the page**.
 - **Shift keeps it straight.** Lines, arrows, measurements, a line's ends and moves go across, up and down, or at 45°.
 - **Copy and paste markups.** `Ctrl+C` / `Ctrl+X` / `Ctrl+V`, pasted where the pointer is, also into another tab. Text copied from another program pastes as a note.
 - **Open a page in a new tab or split view.** Right-click a page in the thumbnails or overview. A new tab is another view of the same document, sharing its markups; tabs on one document show their page.

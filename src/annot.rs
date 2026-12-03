@@ -29,7 +29,7 @@ pub struct Annot {
     /// Markups sharing a group id on one page select and move together.
     #[serde(default)]
     pub group: Option<u64>,
-    /// Fill and other looks beyond colour and width; files from before 1.6 have none.
+    /// Fill and other looks beyond color and width; files from before 1.6 have none.
     #[serde(default, skip_serializing_if = "Style::is_plain")]
     pub style: Style,
 }
@@ -37,14 +37,14 @@ pub struct Annot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
-    /// Colour inside a closed shape or text box. `None`: shapes stay open,
+    /// Color inside a closed shape or text box. `None`: shapes stay open,
     /// callouts keep their white box, text has no box.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
     /// Dashes or symbols along the outline; solid when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<Arc<LineType>>,
-    /// Hatch inside a closed shape, in the markup's colour.
+    /// Hatch inside a closed shape, in the markup's color.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch: Option<HatchFill>,
     /// Text in a callout or text box: bold, italic, underlined (the whole note).
@@ -79,7 +79,7 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-/// A note's lines: against the box's left, centred, or against its right.
+/// A note's lines: against the box's left, centered, or against its right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HAlign {
@@ -213,7 +213,7 @@ pub enum Prim {
     Text { origin: Pos2, text: String, size: f32, color: Rgb, bold: bool, italic: bool },
     /// Library image stretched over `rect` (it keeps its aspect when resized).
     Image { rect: Rect, image: String },
-    /// Many separate segments of one width and colour (a hatch), placed at
+    /// Many separate segments of one width and color (a hatch), placed at
     /// `offset`; a zero-length one is a dot. `tile` is the pattern's repeat:
     /// when that's too small to make out on screen, the screen shows a tint
     /// of `tint` (the outline, with an opacity for the ink) instead.
@@ -237,7 +237,7 @@ pub const WHITE: Rgb = [255, 255, 255];
 /// Opacity of an area measurement's tint when it has no fill of its own.
 pub const AREA_TINT: u8 = 40;
 
-/// Markup colours, by name. The first is the default for new markups: CopelandBEC medium green.
+/// Markup colors, by name. The first is the default for new markups: CopelandBEC medium green.
 pub const COLORS: [(Rgb, &str); 6] = [
     ([0x6B, 0x9A, 0x1E], "Green"),
     ([228, 0, 0], "Red"),

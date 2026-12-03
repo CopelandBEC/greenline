@@ -99,7 +99,7 @@ const TOOLS: [(Tool, &str, Key); 13] = [
 
 const COLOR_KEYS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
 const TEXT_SIZES: [f32; 12] = [4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 18.0, 24.0, 32.0, 40.0, 54.0, 72.0];
-/// Colour of placed dates.
+/// Color of placed dates.
 const DATE_COLOR: Rgb = COLORS[3].0;
 
 struct PageTex {
@@ -577,7 +577,7 @@ pub struct App {
 
     tool: Tool,
     tool_color: HashMap<Tool, usize>,
-    /// Fill chosen per tool: a colour index (`COLORS`, then white) or none.
+    /// Fill chosen per tool: a color index (`COLORS`, then white) or none.
     /// Absent: the markup's own default (callouts white, areas a tint, others none).
     tool_fill: HashMap<Tool, Option<usize>>,
     /// Opacity of new fills, 0..=255.
@@ -612,7 +612,7 @@ pub struct App {
     cli_done: (mpsc::Sender<CliDone>, mpsc::Receiver<CliDone>),
     width: f32,
     text_size: f32,
-    /// Selected markup ids; the last one is the lead whose colour/size the toolbar shows.
+    /// Selected markup ids; the last one is the lead whose color/size the toolbar shows.
     selected: Vec<u64>,
     drag: Drag,
     editing: Option<u64>,
@@ -1888,7 +1888,7 @@ impl App {
         }
         self.start_placing(place);
         if let Some((page, p)) = target {
-            // Centred on the drop, kept on the sheet.
+            // Centered on the drop, kept on the sheet.
             let half = vec2(width, width / aspect) / 2.0;
             let p = pos2(p.x.clamp(half.x, (ps.x - half.x).max(half.x)), p.y.clamp(half.y, (ps.y - half.y).max(half.y)));
             self.place(page, p, p);
@@ -2220,7 +2220,7 @@ impl App {
         self.zoom_to(page, r);
     }
 
-    /// Centres the current match, zooming in only if its text would be too small to read.
+    /// Centers the current match, zooming in only if its text would be too small to read.
     fn show_hit(&mut self) {
         let Some((page, rects)) = self.find.cur.and_then(|i| self.find.hits.get(i)).cloned() else { return };
         let r = rects.iter().fold(Rect::NOTHING, |a, b| a.union(*b));
@@ -3230,7 +3230,7 @@ impl App {
         self.edit_selected(|a| a.color = COLORS[idx].0);
     }
 
-    /// Fill for the tool and the selected markups that take one: a colour
+    /// Fill for the tool and the selected markups that take one: a color
     /// index (`COLORS`, then white) or none.
     fn set_fill(&mut self, idx: Option<usize>) {
         // With Select it's an edit of the selection, not a default for what's placed next.
@@ -3238,7 +3238,7 @@ impl App {
             self.tool_fill.insert(self.tool, idx);
         }
         let alpha = self.fill_alpha;
-        // A recoloured fill keeps its opacity.
+        // A recolored fill keeps its opacity.
         self.edit_fills(|a| {
             let keep = a.effective_fill().map_or(alpha, |f| f.alpha);
             a.set_fill(idx.map(|i| Fill { color: fill_color(i), alpha: keep }));
@@ -3438,7 +3438,7 @@ impl App {
     }
 
     /// Lines the selected markups up: several with each other (left edges to
-    /// the leftmost, say), one (or one group) with its page; or centres the
+    /// the leftmost, say), one (or one group) with its page; or centers the
     /// whole selection on its page. One undo step.
     fn arrange_markups(&mut self, how: Arrange) {
         let mut units = self.arrange_units();
@@ -4825,7 +4825,7 @@ impl App {
     }
 
     /// The markup `place` puts down for a press at `start` released at `end`:
-    /// centred on a click, or (images) sized by the drag.
+    /// centered on a click, or (images) sized by the drag.
     fn placed_kind(&self, place: &Place, start: Pos2, end: Pos2) -> Kind {
         let dragged = (end - start).length() * self.zoom > 6.0;
         match place {
@@ -5168,7 +5168,7 @@ impl App {
                     pp.circle_stroke(self.page_to_screen(i, p), 4.0, Stroke::new(1.5, SEL));
                 }
             }
-            // Where a stamp being placed will land: the drag so far, or centred on the pointer.
+            // Where a stamp being placed will land: the drag so far, or centered on the pointer.
             if let Some(place) = self.placing.as_ref().filter(|_| !self.inactive) {
                 let at = match &self.drag {
                     Drag::Place { page, start, cur } => (*page == i).then_some((*start, *cur)),
@@ -5454,14 +5454,14 @@ impl App {
                 ui.menu_button("Arrange ⏷", |ui| {
                     let several = self.arrange_units().len() > 1;
                     ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
-                    for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align centre"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
+                    for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
                         if ui.button(name).clicked() {
                             self.arrange_markups(how);
                             ui.close();
                         }
                     }
                     ui.separator();
-                    if ui.button("Centre on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
+                    if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
                         self.arrange_markups(Arrange::PageCenter);
                         ui.close();
                     }
@@ -5528,11 +5528,11 @@ impl App {
             use annot::{HAlign, VAlign};
             let shown = match h {
                 HAlign::Left => "Left ⏷",
-                HAlign::Center => "Centre ⏷",
+                HAlign::Center => "Center ⏷",
                 HAlign::Right => "Right ⏷",
             };
             ui.menu_button(shown, |ui| {
-                for (a, name) in [(HAlign::Left, "Left"), (HAlign::Center, "Centre"), (HAlign::Right, "Right")] {
+                for (a, name) in [(HAlign::Left, "Left"), (HAlign::Center, "Center"), (HAlign::Right, "Right")] {
                     if ui.selectable_label(h == a, name).clicked() {
                         self.set_align(Some(a), None);
                     }
@@ -5545,11 +5545,11 @@ impl App {
                 }
             })
             .response
-            .on_hover_text("Text alignment in notes and callouts: left, centre or right; top, middle or bottom");
+            .on_hover_text("Text alignment in notes and callouts: left, center or right; top, middle or bottom");
         });
     }
 
-    /// Fill swatch: opens a picker for the fill colour (or none) and its opacity.
+    /// Fill swatch: opens a picker for the fill color (or none) and its opacity.
     fn fill_button(&mut self, ui: &mut Ui) {
         let shown = self.shown_fill();
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 18.0), Sense::click());
@@ -6719,9 +6719,9 @@ impl App {
                 edit.request_focus();
             }
         } else {
-            let colour = ui.visuals().text_color();
-            let galley = ui.painter().layout(e.name.clone(), FontId::proportional(13.0), colour, name_rect.width());
-            ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, colour);
+            let color = ui.visuals().text_color();
+            let galley = ui.painter().layout(e.name.clone(), FontId::proportional(13.0), color, name_rect.width());
+            ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
         }
         let resp = resp.on_hover_text("Click, then click on the sheet to place it (or drag to size it). Right-click to rename or remove.");
         if resp.clicked() {
@@ -6825,12 +6825,12 @@ impl App {
                         continue;
                     }
                 }
-                let (label, colour) = if note.is_empty() {
+                let (label, color) = if note.is_empty() {
                     (kind.to_string(), ui.visuals().weak_text_color())
                 } else {
                     (note.replace('\n', " "), ui.visuals().text_color())
                 };
-                let mut job = egui::text::LayoutJob::simple(label, FontId::proportional(13.0), colour, (width - 26.0).max(40.0));
+                let mut job = egui::text::LayoutJob::simple(label, FontId::proportional(13.0), color, (width - 26.0).max(40.0));
                 job.wrap.max_rows = 4;
                 job.wrap.overflow_character = Some('…');
                 let galley = ui.painter().layout_job(job);
@@ -6846,7 +6846,7 @@ impl App {
                 }
                 let sw = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(9.0, 9.0));
                 ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(color[0], color[1], color[2]));
-                ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, colour);
+                ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, color);
                 let resp = if note.is_empty() { resp } else { resp.on_hover_text(note) };
                 if resp.clicked() {
                     clicked = Some(*id);
@@ -6877,10 +6877,10 @@ impl App {
         let mut order: Vec<&Annot> = self.annots.iter().collect();
         order.sort_by_key(|a| page_order(a));
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut csv = String::from("No,Page,Type,Colour,Comment\n");
+        let mut csv = String::from("No,Page,Type,Color,Comment\n");
         for (n, a) in order.iter().enumerate() {
-            let colour = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
-            csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), colour, q(note_of(a).trim()));
+            let color = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
+            csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()));
         }
         match std::fs::write(&out, csv) {
             Ok(()) => self.notify("Comment list exported", file_and_folder(&out), Some(out), true),
@@ -6972,12 +6972,12 @@ impl App {
                     ("Drag on empty page", "Select every markup the box crosses (Ctrl/Shift adds)   ·   Ctrl+A all on page"),
                     ("Esc / Ctrl+Enter", "Finish typing"),
                     ("Ctrl+B / I / U", "Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the selected notes (also the B I U buttons)"),
-                    ("1–6", "Colour (applies to all selected)   ·   fill swatch beside the colours: fill, opacity and hatch"),
+                    ("1–6", "Color (applies to all selected)   ·   fill swatch beside the colors: fill, opacity and hatch"),
                     ("Line sample beside the width", "Line type: dashed, dotted, or one from the pattern library (set its folder below)"),
                     ("[ ]", "Line width   ·   { } text size (4–72 pt; type any size in the toolbar, or ⏷ ▸ Fit text to box)"),
-                    ("Note box edges", "Drag a note's right edge for its width, its bottom edge or corner for its height (or draw the box with T); Left ⏷ aligns its text left, centre or right and top, middle or bottom"),
+                    ("Note box edges", "Drag a note's right edge for its width, its bottom edge or corner for its height (or draw the box with T); Left ⏷ aligns its text left, center or right and top, middle or bottom"),
                     ("Shift while drawing or dragging", "Keeps lines, arrows, measurements, line ends and moves straight: across, up and down, or at 45°"),
-                    ("Arrange ⏷ (toolbar)", "Align the selected markups' left, centre, right, top, middle or bottom edges (one on its own, or one group: to the page), or centre them on the page"),
+                    ("Arrange ⏷ (toolbar)", "Align the selected markups' left, center, right, top, middle or bottom edges (one on its own, or one group: to the page), or center them on the page"),
                     ("Del", "Delete selection   ·   Ctrl+D duplicate"),
                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste markups (pasted where the pointer is, also into another tab); text copied from another program pastes as a note"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
@@ -7412,7 +7412,7 @@ fn straight(from: Pos2, p: Pos2) -> Pos2 {
 }
 
 /// A markup too small on screen to make out (under `below` pixels across, zoomed
-/// far out or in a thumbnail) drawn as a mark of its colour, and true; drawing all
+/// far out or in a thumbnail) drawn as a mark of its color, and true; drawing all
 /// its lines, text and hatching there would cost far more and show nothing more.
 fn speck(painter: &Painter, origin: Pos2, z: f32, a: &Annot, g: &annot::Geom, below: f32) -> bool {
     let size = g.bounds.size() * z;
@@ -7630,7 +7630,7 @@ fn paint_prims(painter: &Painter, origin: Pos2, z: f32, prims: &[Prim], k: (f32,
                 let fs = size * z * k.0;
                 let o = to(*o);
                 if fs < 3.0 {
-                    // Too small to read: a grey bar where the line of text is.
+                    // Too small to read: a gray bar where the line of text is.
                     let w = annot::text_width_b(text, *size, *bold) * z;
                     painter.line_segment([o - vec2(0.0, fs * 0.3), o + vec2(w, -fs * 0.3)], Stroke::new(fs.max(0.7), col(*color, 120)));
                     continue;
@@ -7684,7 +7684,7 @@ fn paint_hatch_sample(p: &Painter, r: Rect, h: &Hatch, images: &HashMap<String, 
 /// Lowest fill opacity the slider sets (5%); a fill is removed with None.
 const MIN_FILL_ALPHA: u8 = 13;
 
-/// Fill colours: the markup colours, then white.
+/// Fill colors: the markup colors, then white.
 fn fill_color(i: usize) -> Rgb {
     COLORS.get(i).map_or(WHITE, |c| c.0)
 }
@@ -7701,7 +7701,7 @@ fn swatch_ring(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 5.0, ui.visuals().strong_text_color());
 }
 
-/// A fill swatch: the colour at its opacity over a light checker, or a red slash for none.
+/// A fill swatch: the color at its opacity over a light checker, or a red slash for none.
 fn paint_swatch(p: &Painter, r: Rect, fill: Option<Fill>) {
     p.rect_filled(r, 3.0, Color32::WHITE);
     match fill {
@@ -8098,7 +8098,7 @@ mod tests {
 
         app.fit_page();
         assert!((app.zoom - (1000.0 - 24.0) / 800.0).abs() < 1e-4, "the height binds");
-        assert!((app.to_screen(r.center()) - app.canvas.center()).length() < 0.5, "the page is centred");
+        assert!((app.to_screen(r.center()) - app.canvas.center()).length() < 0.5, "the page is centered");
     }
 
     #[test]
@@ -8136,7 +8136,7 @@ mod tests {
         app.click(pos2(200.0, 500.0), false, PLAIN);
         let d = app.annots.last().unwrap();
         assert_eq!((d.text(), d.color), ("10/29/2026", DATE_COLOR));
-        assert!((d.bounds().center() - pos2(200.0, 500.0)).length() < 0.5, "centred on the click");
+        assert!((d.bounds().center() - pos2(200.0, 500.0)).length() < 0.5, "centered on the click");
     }
 
     #[test]
@@ -8392,7 +8392,7 @@ mod tests {
         assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.alpha), Some(255));
         app.undo();
         assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.alpha), Some(128), "opacity undoes on its own");
-        // A new colour keeps the markup's opacity.
+        // A new color keeps the markup's opacity.
         app.selected = vec![r];
         app.fill_alpha = 10;
         app.set_fill(Some(1));
@@ -8480,7 +8480,7 @@ mod tests {
         app.step_hit(-1);
         assert_eq!(app.find.cur, Some(2));
         let y = app.offset.y + app.canvas.height() / (2.0 * app.zoom);
-        assert!((y - (812.0 + 305.0)).abs() < 1.0, "centred on it: {y}");
+        assert!((y - (812.0 + 305.0)).abs() < 1.0, "centered on it: {y}");
     }
 
     #[test]
@@ -9023,7 +9023,7 @@ mod tests {
         });
     }
 
-    /// Text set left, centre or right across its box, top, middle or bottom down it.
+    /// Text set left, center or right across its box, top, middle or bottom down it.
     #[test]
     fn note_text_aligns_in_its_box() {
         use annot::{HAlign, VAlign};

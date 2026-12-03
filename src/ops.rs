@@ -20,7 +20,7 @@ default green, highlight yellow), "width" (line width in points, default 2),
 "group" (any string: ops on one page with the same group select and move together),
 "bold", "italic", "underline" (true: the whole note of a callout or text box; or a list of
 words or phrases in the note, ["NOT", "air barrier"], for just those, wherever they appear),
-"fill" (a colour as for "color", or "white": fills a cloud, rect, polygon, area, callout or
+"fill" (a color as for "color", or "white": fills a cloud, rect, polygon, area, callout or
 text box) with "opacity" (0 to 100, default 50),
 "line" (a line type: dashed, dotted, dash-dot, or a name from the pattern library; for
 shapes, lines, arrows, polylines and callouts),
@@ -339,7 +339,7 @@ impl Fields<'_> {
         Ok(self.color_of("color")?.unwrap_or(default))
     }
 
-    /// A colour name, "white" or "#rrggbb" under `key`, if given.
+    /// A color name, "white" or "#rrggbb" under `key`, if given.
     fn color_of(&self, key: &str) -> Result<Option<Rgb>, String> {
         let Some(v) = self.o.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
         let s = v.as_str().ok_or(format!("\"{key}\" must be a name or \"#rrggbb\""))?.trim();
@@ -352,7 +352,7 @@ impl Fields<'_> {
         }
         COLORS.iter().find(|(_, name)| name.eq_ignore_ascii_case(s)).map(|(c, _)| Some(*c)).ok_or_else(|| {
             let names: Vec<String> = COLORS.iter().map(|(_, n)| n.to_lowercase()).collect();
-            format!("unknown colour \"{s}\": use {} or #rrggbb", names.join(", "))
+            format!("unknown color \"{s}\": use {} or #rrggbb", names.join(", "))
         })
     }
 
@@ -465,7 +465,7 @@ fn trim(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// A labelled grid every `step` points for `render --grid`, so a model reading
+/// A labeled grid every `step` points for `render --grid`, so a model reading
 /// the image can tell where things are.
 pub fn grid(page: usize, size: Vec2, step: f32) -> Vec<Annot> {
     let mut out = Vec::new();
@@ -591,7 +591,7 @@ mod tests {
         assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "align": "center"}])).contains("for callouts and text boxes"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "align": "middle"}])).contains("left, center or right"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "box_height": 2}])).contains("at least"));
-        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown colour"));
+        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown color"));
         assert!(bad(json!([{"op": "scale", "page": 1, "preset": "1/5\" = 1'"}])).contains("unknown preset"));
         assert!(bad(json!([])).contains("no ops"));
         assert!(bad(json!([{"op": "scale", "page": 1, "ratio": 48}, {"op": "scale", "page": 1, "ratio": 96}])).contains("already has a scale"));
