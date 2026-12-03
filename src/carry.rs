@@ -385,10 +385,12 @@ impl Survey {
 /// Where each exported page with scales is now (a copy of it too), found by
 /// its size and what it's drawn with (`look`): where it was, if it's still
 /// there, and its copies (pages with its stamps, all of them), without looking
-/// at every page of a big set; else wherever it went. A blank page can't be
-/// told from another: only where it was, with no other page's stamps. A page
+/// at every page of a big set; else wherever it went. A page with another
+/// page's stamps isn't it (pages drawn alike, from a template, are told apart
+/// by their markups), and a blank page is found only where it was. A page
 /// changed in another app (or saved over by one) isn't found, and its scales
-/// are let go rather than put on the wrong sheet.
+/// are let go rather than put on the wrong sheet. (Pages drawn exactly alike
+/// with no markups can't be told apart at all.)
 fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usize>> {
     // Which stamps each exported page had, and which each page has now.
     let mut had: HashMap<usize, BTreeSet<usize>> = HashMap::new();
@@ -412,9 +414,10 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
         if (upright(*size, *rot) - then.upright()).length() > 0.5 {
             return false;
         }
-        if want == 0 {
-            let empty = BTreeSet::new();
-            return p == q && held.get(&q).unwrap_or(&empty).is_subset(had.get(&p).unwrap_or(&empty));
+        // No other page's stamps on it (pages drawn alike, a template's, are told apart by their markups).
+        let empty = BTreeSet::new();
+        if !held.get(&q).unwrap_or(&empty).is_subset(had.get(&p).unwrap_or(&empty)) || want == 0 && p != q {
+            return false;
         }
         want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
     };

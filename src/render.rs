@@ -1722,7 +1722,8 @@ pub(crate) mod tests {
         let shown = pos2((bounds.left().value + bounds.right().value) / 2.0, 800.0 - (bounds.bottom().value + bounds.top().value) / 2.0);
         assert_eq!(c.annots[0].page, 1);
         assert!((c.annots[0].bounds().center() - shown).length() < 0.01, "{:?} vs {shown:?}", c.annots[0].bounds().center());
-        assert_eq!(c.scales, scales, "a stamp moving takes no scale along");
+        // A stamp moving takes no scale along; the page it went to, now with another page's stamp, isn't told for sure: none rather than a guess.
+        assert_eq!(c.scales, [scales[0].clone()]);
 
         // The pages swapped (the first copied to the end, then deleted).
         let mut doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
@@ -1876,6 +1877,45 @@ pub(crate) mod tests {
         assert_eq!(shrink(pdfium, &f("photos_swapped.pdf"), None, &f("photos_small.pdf"), 72.0).unwrap().recompressed, 2);
         let c = carried(&f("photos_small.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
+
+        // A blank page with a scale deleted elsewhere: the drawing that takes its place doesn't take its scale.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        let line = path_object(&doc, &[pos2(50.0, 100.0), pos2(350.0, 100.0)], false, Some(([0, 0, 0], 1.0)), None).unwrap();
+        page.objects_mut().add_path_object(line).unwrap();
+        drop(page);
+        doc.save_to_file(&f("sketch_then_drawing.pdf")).unwrap();
+        drop(doc);
+        export(pdfium, &f("sketch_then_drawing.pdf"), None, &f("std_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &first).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("std_out.pdf"), None).unwrap();
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("std_deleted.pdf")).unwrap();
+        drop(doc);
+        assert!(carried(&f("std_deleted.pdf")).scales.is_empty());
+
+        // Two pages from one template (drawn alike), each with its own sketch and scale, swapped: each scale goes with its sketch.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for _ in 0..2 {
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+            let grid = path_object(&doc, &[pos2(10.0, 10.0), pos2(390.0, 10.0), pos2(390.0, 590.0), pos2(10.0, 590.0)], true, Some(([0, 0, 0], 1.0)), None).unwrap();
+            page.objects_mut().add_path_object(grid).unwrap();
+        }
+        doc.save_to_file(&f("template.pdf")).unwrap();
+        drop(doc);
+        let sketches = [annot(0, Kind::Rect { rect }), annot(1, Kind::Rect { rect: rect.translate(vec2(0.0, 200.0)) })];
+        export(pdfium, &f("template.pdf"), None, &f("template_out.pdf"), &sketches, &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let mut doc = pdfium.load_pdf_from_file(&f("template_out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("template_out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("template_swapped.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("template_swapped.pdf"));
+        let mut got: Vec<(usize, &str)> = c.scales.iter().map(|s| (s.page, s.label.as_str())).collect();
+        got.sort();
+        assert_eq!(got, [(0, "b"), (1, "a")]);
 
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
         let mut drawn = pdfium.create_new_pdf().unwrap();
