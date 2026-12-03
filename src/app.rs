@@ -5747,18 +5747,7 @@ impl App {
                 _ => None,
             };
             let sole = self.sole().map(|a| a.id);
-            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || marquee.is_some_and(|r| a.touches(r)))) {
-                let b = a.bounds();
-                let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
-                pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
-                if sole == Some(a.id) {
-                    for (_, hp) in Self::handles(a) {
-                        let c = self.page_to_screen(i, hp);
-                        painter.rect(Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, Color32::WHITE, Stroke::new(1.5, SEL), egui::StrokeKind::Middle);
-                    }
-                }
-            }
-            // One outline round each wholly selected group.
+            // A wholly selected group: one outline round it, not one round each piece.
             let mut groups: HashMap<u64, (Rect, bool)> = HashMap::new();
             for a in self.annots.iter().filter(|a| a.page == i) {
                 if let Some(g) = a.group {
@@ -5767,10 +5756,24 @@ impl App {
                     e.1 &= self.selected.contains(&a.id);
                 }
             }
+            let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&g).is_some_and(|e| e.1)) && sole != Some(a.id);
+            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || marquee.is_some_and(|r| a.touches(r)))) {
+                if !in_group(a) {
+                    let b = a.bounds();
+                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
+                    pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
+                }
+                if sole == Some(a.id) {
+                    for (_, hp) in Self::handles(a) {
+                        let c = self.page_to_screen(i, hp);
+                        painter.rect(Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, Color32::WHITE, Stroke::new(1.5, SEL), egui::StrokeKind::Middle);
+                    }
+                }
+            }
             for (b, all) in groups.into_values() {
                 if all {
-                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(8.0);
-                    pp.rect_stroke(r, 3.0, Stroke::new(1.0, SEL.gamma_multiply(0.7)), egui::StrokeKind::Outside);
+                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
+                    pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
                 }
             }
         }
