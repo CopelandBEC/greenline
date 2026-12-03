@@ -744,6 +744,15 @@ impl ViewToUser {
         self.o + self.u * p.x + self.v * p.y
     }
 
+    /// Its numbers, to keep (`from_parts` makes it again).
+    pub fn parts(&self) -> [f32; 6] {
+        [self.o.x, self.o.y, self.u.x, self.u.y, self.v.x, self.v.y]
+    }
+
+    pub fn from_parts(p: [f32; 6]) -> Self {
+        Self { o: pos2(p[0], p[1]), u: vec2(p[2], p[3]), v: vec2(p[4], p[5]) }
+    }
+
     /// PDF user space back to view points.
     pub fn unmap(&self, q: Pos2) -> Pos2 {
         let d = q - self.o;
@@ -1116,8 +1125,10 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         let pages = (0..n)
             .map(|pi| {
                 let page = doc.pages().get(pi)?;
-                let look = scaled.contains(&(pi as usize)).then(|| crate::carry::look(&page));
-                Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look })
+                let scaled = scaled.contains(&(pi as usize));
+                let look = scaled.then(|| crate::carry::look(&page));
+                let to_user = if scaled { Some(ViewToUser::for_page(&page)?.parts()) } else { None };
+                Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages };
@@ -1927,6 +1938,23 @@ pub(crate) mod tests {
         doc.save_to_file(&f("template1_swapped.pdf")).unwrap();
         drop(doc);
         assert_eq!(carried(&f("template1_swapped.pdf")).scales.iter().map(|s| s.page).collect::<Vec<_>>(), [1]);
+
+        // A page's crop moved elsewhere (the same size): a region's scale moves with the drawing.
+        let region = Rect::from_min_max(pos2(100.0, 200.0), pos2(200.0, 300.0));
+        let regional = [crate::measure::Scale::from_ratio(0, Some(region), 48.0, "detail")];
+        export(pdfium, &f("src.pdf"), None, &f("crop_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &regional).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("crop_out.pdf"), None).unwrap();
+        {
+            let mut page = doc.pages().get(0).unwrap();
+            page.boundaries_mut().set_media(PdfRect::new(PdfPoints::new(0.0), PdfPoints::new(0.0), PdfPoints::new(700.0), PdfPoints::new(500.0))).unwrap();
+            page.boundaries_mut().set_crop(PdfRect::new(PdfPoints::new(50.0), PdfPoints::new(50.0), PdfPoints::new(650.0), PdfPoints::new(450.0))).unwrap();
+        }
+        doc.save_to_file(&f("crop_moved.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("crop_moved.pdf"));
+        assert_eq!(c.scales.len(), 1);
+        let got = c.scales[0].region.unwrap();
+        assert!((got.min - pos2(50.0, 250.0)).length() < 0.01 && (got.size() - region.size()).length() < 0.01, "{got:?}");
 
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
         let mut drawn = pdfium.create_new_pdf().unwrap();

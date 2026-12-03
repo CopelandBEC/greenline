@@ -55,6 +55,10 @@ pub struct PageAt {
     /// how its scales find it again (pages can be moved elsewhere).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<u64>,
+    /// View to PDF space (`ViewToUser::parts`), for a page with scales: their
+    /// regions follow the page turned or cropped elsewhere since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_user: Option<[f32; 6]>,
 }
 
 /// What a page is drawn with, to tell it again: each object's kind and place
@@ -324,8 +328,12 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     for s in &c.scales {
         for &pi in homes.get(&s.page).into_iter().flatten() {
             let mut t = s.clone();
-            if let (Some((d, size)), Some(r)) = (sv.turned(&c, s.page, pi), t.region) {
-                let f = |p| crate::annot::turn_point(p, d, size);
+            if let Some(r) = t.region {
+                // Through PDF space, from the page as it was to the page as it is (turned, cropped).
+                let then = c.pages.get(s.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts);
+                let now = doc.pages().get(pi as PdfPageIndex).ok().and_then(|pg| crate::render::ViewToUser::for_page(&pg).ok());
+                let (Some(then), Some(now)) = (then, now) else { continue };
+                let f = |p| now.unmap(then.map(p));
                 t.region = Some(egui::Rect::from_two_pos(f(r.min), f(r.max)));
             }
             t.page = pi;
