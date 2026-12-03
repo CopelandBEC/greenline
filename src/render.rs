@@ -1354,7 +1354,7 @@ pub fn shrink(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, 
 /// `shrink`'s work on the document read from `src`.
 fn shrink_doc(pdfium: &Pdfium, mut doc: PdfDocument, src: &Path, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
     // Pages an editable export's scales find by what they're drawn with, which recompressing changes.
-    let scaled = crate::carry::unchanged_pages(&doc);
+    let scaled = crate::carry::scaled_pages(&doc);
     let before = std::fs::metadata(src)?.len();
     let n = doc.pages().len();
     // How many times each image's data is used: pages can share one.
@@ -1614,7 +1614,7 @@ pub(crate) mod tests {
         let region90 = Rect::from_two_pos(f90(region.min), f90(region.max));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (2, Some(region90)), (0, None)]);
 
-        // A blank sketch page copied elsewhere: its copy (told by its stamps) has its scale too.
+        // A blank sketch page copied elsewhere: it keeps its scale, but its copy can't be told from a blank page a stamp was moved to.
         let mut doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
         let again = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
         doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
@@ -1622,7 +1622,7 @@ pub(crate) mod tests {
         doc.save_to_file(&f("sketch.pdf")).unwrap();
         drop(doc);
         let c = carried(&f("sketch.pdf")).unwrap();
-        assert_eq!(c.scales.iter().map(|s| s.page).collect::<Vec<_>>(), [1, 0, 2]);
+        assert_eq!(c.scales.iter().map(|s| s.page).collect::<Vec<_>>(), [1, 0]);
 
         // A page inserted from another export: its stamp is left as it is, and stays through an export.
         let b_annots = vec![annot(0, Kind::Rect { rect: rect.translate(vec2(100.0, 300.0)) })];
@@ -1810,7 +1810,8 @@ pub(crate) mod tests {
         crate::pages::name_stamps(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![name])]).unwrap();
         let c = carried(&f("blank_moved.pdf"));
         assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [1, 1]);
-        assert_eq!(c.scales, scales, "each blank page keeps its own scale");
+        // The first keeps its scale; the second, now with the first's stamp too, can't be told for sure: none rather than a guess.
+        assert_eq!(c.scales, [scales[0].clone()]);
 
         // A smaller copy recompresses a scan: its scale still finds it.
         let mut doc = pdfium.create_new_pdf().unwrap();
@@ -1830,6 +1831,51 @@ pub(crate) mod tests {
         let shrunk = shrink(pdfium, &f("photo_out.pdf"), None, &f("photo_small.pdf"), 72.0).unwrap();
         assert_eq!(shrunk.recompressed, 1);
         assert_eq!(carried(&f("photo_small.pdf")).scales, one);
+
+        // A blank page's only stamp moved to another blank page: the scale stays where it was.
+        let lone = [annot(0, Kind::Rect { rect })];
+        let first = [scales[0].clone()];
+        export(pdfium, &f("blank.pdf"), None, &f("lone.pdf"), &lone, &HashMap::new(), ExportMode::Editable, "test", &first).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("lone.pdf"), None).unwrap();
+        let (name, bounds) = {
+            let mut page = doc.pages().get(0).unwrap();
+            let annots = page.annotations_mut();
+            let a = annots.get(0).unwrap();
+            let got = (a.name().unwrap(), a.bounds().unwrap());
+            annots.delete_annotation(a).unwrap();
+            got
+        };
+        doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
+        doc.save_to_file(&f("lone_moved.part")).unwrap();
+        drop(doc);
+        crate::pages::name_stamps(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![name])]).unwrap();
+        assert_eq!(carried(&f("lone_moved.pdf")).scales, first);
+
+        // Scans swapped elsewhere, then a smaller copy made: their scales still find them.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for seed in [1u32, 2] {
+            let noise = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(1200, 900, |x, y| {
+                let v = (crate::sidecar::fnv(&(x * 7919 + y * seed).to_le_bytes()) & 0xff) as u8;
+                image::Rgb([v, v / 2, 255 - v])
+            }));
+            let mut obj = PdfPageImageObject::new(&doc, &noise).unwrap();
+            obj.apply_matrix(PdfMatrix::new(400.0, 0.0, 0.0, 300.0, 0.0, 0.0)).unwrap();
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+            page.objects_mut().add_image_object(obj).unwrap();
+        }
+        doc.save_to_file(&f("photos.pdf")).unwrap();
+        drop(doc);
+        export(pdfium, &f("photos.pdf"), None, &f("photos_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let mut doc = pdfium.load_pdf_from_file(&f("photos_out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("photos_out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("photos_swapped.pdf")).unwrap();
+        drop(doc);
+        assert_eq!(shrink(pdfium, &f("photos_swapped.pdf"), None, &f("photos_small.pdf"), 72.0).unwrap().recompressed, 2);
+        let c = carried(&f("photos_small.pdf"));
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
 
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
         let mut drawn = pdfium.create_new_pdf().unwrap();

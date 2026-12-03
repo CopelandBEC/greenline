@@ -232,24 +232,25 @@ pub fn detach_file(pdfium: &Pdfium, path: &Path) -> anyhow::Result<()> {
     done
 }
 
-/// Pages with scales that are still as exported (`look`): those whose look a
-/// change in place (`refresh_looks`) may bring up to date.
-pub fn unchanged_pages(doc: &PdfDocument) -> Vec<usize> {
+/// Pages with scales (by their place when exported) and where each is now
+/// (`homes`): for `refresh_looks`, once their drawing was changed in place.
+pub fn scaled_pages(doc: &PdfDocument) -> Vec<(usize, usize)> {
     let Some(c) = parse(doc) else { return Vec::new() };
-    c.pages.iter().enumerate().filter(|(pi, p)| p.look.is_some_and(|l| doc.pages().get(*pi as PdfPageIndex).is_ok_and(|pg| look(&pg) == l))).map(|(pi, _)| pi).collect()
+    let Some(sv) = survey(doc, &c) else { return Vec::new() };
+    homes(doc, &c, &sv).into_iter().filter_map(|(p, at)| Some((p, *at.first()?))).collect()
 }
 
-/// After the drawing of `pages` (from `unchanged_pages`) was changed in place,
+/// After the drawing of `pages` (from `scaled_pages`) was changed in place,
 /// as a smaller copy recompresses scans: their looks as they are now, so their
 /// scales still find them.
-pub fn refresh_looks(doc: &mut PdfDocument, pages: &[usize]) -> anyhow::Result<()> {
+pub fn refresh_looks(doc: &mut PdfDocument, pages: &[(usize, usize)]) -> anyhow::Result<()> {
     let Some(mut c) = parse(doc) else { return Ok(()) };
     let mut changed = false;
-    for &pi in pages {
-        if let (Some(p), Ok(page)) = (c.pages.get_mut(pi), doc.pages().get(pi as PdfPageIndex)) {
+    for &(p, q) in pages {
+        if let (Some(then), Ok(page)) = (c.pages.get_mut(p), doc.pages().get(q as PdfPageIndex)) {
             let now = Some(look(&page));
-            changed |= p.look != now;
-            p.look = now;
+            changed |= then.look != now;
+            then.look = now;
         }
     }
     if !changed {
@@ -289,59 +290,17 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             }
         }
     }
-    // Each stamp's page and bounds, by its markup's place in the list; and each such page now.
-    let mut at: HashMap<usize, Vec<(usize, PdfRect)>> = HashMap::new();
-    let mut maps: HashMap<usize, crate::render::ViewToUser> = HashMap::new();
-    let mut rotation: HashMap<usize, u16> = HashMap::new();
-    for (pi, page) in doc.pages().iter().enumerate() {
-        let mut found = false;
-        for a in page.annotations().iter() {
-            if let (Some(k), Ok(b)) = (a.name().and_then(|n| index_of(&c.token, &n)), a.bounds()) {
-                at.entry(k).or_default().push((pi, b));
-                found = true;
-            }
-        }
-        if let Ok(r) = page.rotation() {
-            rotation.insert(pi, rotate_degrees(r));
-        }
-        if found {
-            if let Ok(m) = crate::render::ViewToUser::for_page(&page) {
-                maps.insert(pi, m);
-            }
-        }
-    }
-    let sizes: Vec<egui::Vec2> = crate::render::page_sizes(doc).ok()?;
+    let sv = survey(doc, &c)?;
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
-    // How far each page has turned since (degrees), and the size it had.
-    let turned = |page: usize, pi: usize| -> Option<(i32, egui::Vec2)> {
-        let then = c.pages.get(page)?;
-        let d = (360 + *rotation.get(&pi)? as i32 - then.rotate as i32) % 360;
-        (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
-    };
     let mut out = Vec::new();
-    // Copies of each exported page: pages that have just that page's stamps, all of them.
-    let mut held: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut had: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (k, a) in c.annots.iter().enumerate() {
-        had.entry(a.page).or_default().insert(k);
-        for (pi, _) in at.get(&k).into_iter().flatten() {
-            held.entry(*pi).or_default().insert(k);
-        }
-    }
-    let mut copies: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (q, ks) in &held {
-        if let Some(p) = had.iter().find(|(_, all)| *all == ks).map(|(p, _)| *p) {
-            copies.entry(p).or_default().insert(*q);
-        }
-    }
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
-        for (pi, stamp) in at.get(&k).into_iter().flatten() {
-            let Some(m) = maps.get(pi) else { continue };
+        for (pi, stamp) in sv.at.get(&k).into_iter().flatten() {
+            let Some(m) = sv.maps.get(pi) else { continue };
             let mut b = a.clone();
             // Where its stamp's center was shown (the center of what it was made
             // from), on its page turned as this one is now.
             let mut was = a.bounds().center();
-            if let Some((d, size)) = turned(a.page, *pi) {
+            if let Some((d, size)) = sv.turned(&c, a.page, *pi) {
                 b.turn(d, size);
                 was = crate::annot::turn_point(was, d, size);
             }
@@ -354,34 +313,12 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             out.push(b);
         }
     }
-    // Scales stay with their page, found again by its size and what it's drawn
-    // with (where it was, else wherever it or copies of it went); a blank page only where it was. A page changed
-    // in another app (or saved over by one) is no longer told, and its scale
-    // is let go rather than put on the wrong sheet.
-    let mut looks: HashMap<usize, u64> = HashMap::new();
-    // `copy`: q has p's stamps, all of them, so even a blank page is told as its copy.
-    let mut fits = |p: usize, q: usize, copy: bool| -> bool {
-        let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
-        let (Some(want), Some(rot)) = (then.look, rotation.get(&q)) else { return false };
-        if (upright(*size, *rot) - then.upright()).length() > 0.5 || want == 0 && p != q && !copy {
-            return false;
-        }
-        want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
-    };
-    let n = sizes.len();
+    let homes = homes(doc, &c, &sv);
     let mut scales = Vec::new();
     for s in &c.scales {
-        // Where it was, if it's still there, and its copies, without looking at
-        // every page of a big set; else wherever it went.
-        let copied = copies.get(&s.page);
-        let to: Vec<usize> = if fits(s.page, s.page, false) {
-            std::iter::once(s.page).chain(copied.into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q, true)).collect()
-        } else {
-            (0..n).filter(|&q| fits(s.page, q, copied.is_some_and(|c| c.contains(&q)))).collect()
-        };
-        for pi in to {
+        for &pi in homes.get(&s.page).into_iter().flatten() {
             let mut t = s.clone();
-            if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
+            if let (Some((d, size)), Some(r)) = (sv.turned(&c, s.page, pi), t.region) {
                 let f = |p| crate::annot::turn_point(p, d, size);
                 t.region = Some(egui::Rect::from_two_pos(f(r.min), f(r.max)));
             }
@@ -403,4 +340,94 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     }
     c.annots = out;
     Some(c)
+}
+
+/// Where the stamps of what a document carries are now, and its pages as they are.
+struct Survey {
+    /// Each stamp's page and bounds, by its markup's place in the list.
+    at: HashMap<usize, Vec<(usize, PdfRect)>>,
+    /// View to PDF space of the pages with stamps.
+    maps: HashMap<usize, crate::render::ViewToUser>,
+    /// Each page's turn (degrees) and size (view points).
+    rotation: Vec<u16>,
+    sizes: Vec<egui::Vec2>,
+}
+
+fn survey(doc: &PdfDocument, c: &Carried) -> Option<Survey> {
+    let mut sv = Survey { at: HashMap::new(), maps: HashMap::new(), rotation: Vec::new(), sizes: crate::render::page_sizes(doc).ok()? };
+    for (pi, page) in doc.pages().iter().enumerate() {
+        let mut found = false;
+        for a in page.annotations().iter() {
+            if let (Some(k), Ok(b)) = (a.name().and_then(|n| index_of(&c.token, &n)), a.bounds()) {
+                sv.at.entry(k).or_default().push((pi, b));
+                found = true;
+            }
+        }
+        sv.rotation.push(page.rotation().map_or(0, rotate_degrees));
+        if found {
+            if let Ok(m) = crate::render::ViewToUser::for_page(&page) {
+                sv.maps.insert(pi, m);
+            }
+        }
+    }
+    Some(sv)
+}
+
+impl Survey {
+    /// How far page `pi` has turned (degrees) since it was exported page `page`, and the size it had then.
+    fn turned(&self, c: &Carried, page: usize, pi: usize) -> Option<(i32, egui::Vec2)> {
+        let then = c.pages.get(page)?;
+        let d = (360 + *self.rotation.get(pi)? as i32 - then.rotate as i32) % 360;
+        (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
+    }
+}
+
+/// Where each exported page with scales is now (a copy of it too), found by
+/// its size and what it's drawn with (`look`): where it was, if it's still
+/// there, and its copies (pages with its stamps, all of them), without looking
+/// at every page of a big set; else wherever it went. A blank page can't be
+/// told from another: only where it was, with no other page's stamps. A page
+/// changed in another app (or saved over by one) isn't found, and its scales
+/// are let go rather than put on the wrong sheet.
+fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usize>> {
+    // Which stamps each exported page had, and which each page has now.
+    let mut had: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    let mut held: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (k, a) in c.annots.iter().enumerate() {
+        had.entry(a.page).or_default().insert(k);
+        for (pi, _) in sv.at.get(&k).into_iter().flatten() {
+            held.entry(*pi).or_default().insert(k);
+        }
+    }
+    let mut copies: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (q, ks) in &held {
+        if let Some(p) = had.iter().find(|(_, all)| *all == ks).map(|(p, _)| *p) {
+            copies.entry(p).or_default().push(*q);
+        }
+    }
+    let mut looks: HashMap<usize, u64> = HashMap::new();
+    let mut fits = |p: usize, q: usize| -> bool {
+        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(q), sv.rotation.get(q)) else { return false };
+        let Some(want) = then.look else { return false };
+        if (upright(*size, *rot) - then.upright()).length() > 0.5 {
+            return false;
+        }
+        if want == 0 {
+            let empty = BTreeSet::new();
+            return p == q && held.get(&q).unwrap_or(&empty).is_subset(had.get(&p).unwrap_or(&empty));
+        }
+        want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
+    };
+    let mut out = HashMap::new();
+    let pages: BTreeSet<usize> = c.scales.iter().map(|s| s.page).collect();
+    for p in pages {
+        let mut to: Vec<usize> = if fits(p, p) {
+            std::iter::once(p).chain(copies.get(&p).into_iter().flatten().copied().filter(|&q| q != p)).filter(|&q| fits(p, q)).collect()
+        } else {
+            (0..sv.sizes.len()).filter(|&q| fits(p, q)).collect()
+        };
+        to.dedup();
+        out.insert(p, to);
+    }
+    out
 }
