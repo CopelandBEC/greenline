@@ -800,6 +800,36 @@ impl Annot {
         }
     }
 
+    /// Follows its page turned clockwise by `degrees` (a multiple of 90; the
+    /// page `size` before turning): its points go where they are on the
+    /// turned page. Notes and images stay upright, centered where they were.
+    pub fn turn(&mut self, degrees: i32, size: Vec2) {
+        let f = |p: Pos2| turn_point(p, degrees, size);
+        let fr = |r: Rect| Rect::from_two_pos(f(r.min), f(r.max));
+        let note = self.text_box();
+        match &mut self.kind {
+            Kind::Callout { anchor, pos, leaders, .. } => {
+                *anchor = f(*anchor);
+                leaders.iter_mut().for_each(|t| *t = f(*t));
+                if let Some(r) = note {
+                    *pos += f(r.center()) - r.center();
+                }
+            }
+            Kind::Text { pos, .. } => {
+                if let Some(r) = note {
+                    *pos += f(r.center()) - r.center();
+                }
+            }
+            Kind::Image { rect, .. } => *rect = rect.translate(f(rect.center()) - rect.center()),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } => *rect = fr(*rect),
+            Kind::Arrow { a, b } | Kind::Line { a, b } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Kind::Pen { pts } | Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => pts.iter_mut().for_each(|p| *p = f(*p)),
+        }
+    }
+
     /// Moves the whole markup, a callout's arrow tips too (`translate` moves
     /// only its box, so dragging a note leaves its arrows on what they point at).
     pub fn translate_whole(&mut self, d: Vec2) {
@@ -1238,6 +1268,17 @@ fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rg
             out.push(Prim::Stroke { pts: vec![tip + s, tip - s], closed: false, width: w, color: c });
         }
         End::None => {}
+    }
+}
+
+/// Where `p` on a page of `size` is once the page is turned clockwise by
+/// `degrees` (a multiple of 90).
+pub fn turn_point(p: Pos2, degrees: i32, size: Vec2) -> Pos2 {
+    match degrees.rem_euclid(360) {
+        90 => pos2(size.y - p.y, p.x),
+        180 => pos2(size.x - p.x, size.y - p.y),
+        270 => pos2(p.y, size.x - p.x),
+        _ => p,
     }
 }
 

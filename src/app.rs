@@ -327,6 +327,8 @@ enum PageOp {
     Blank(usize, bool),
     FromFile(usize, bool),
     Delete(Vec<usize>),
+    /// Turn the pages clockwise by this many degrees (90, 180, -90).
+    Rotate(Vec<usize>, i32),
 }
 
 /// The window for picking which pages of another PDF to insert.
@@ -6244,14 +6246,14 @@ impl App {
     }
 
     fn anchor(&self, page: usize, after: bool) -> Option<Anchor> {
-        let page = self.layout.as_ref().map_or_else(|| (page < self.pages.len()).then_some(crate::pages::PageRef { id: page as u64, src: Src::Source { page } }), |l| l.pages.get(page).cloned())?;
+        let page = self.layout.as_ref().map_or_else(|| (page < self.pages.len()).then_some(crate::pages::PageRef { id: page as u64, src: Src::Source { page }, rotate: 0 }), |l| l.pages.get(page).cloned())?;
         Some(Anchor { page, after })
     }
 
     /// Where pages inserted at `a` go now (the end if its page has gone).
     fn anchor_index(&self, a: &Anchor) -> usize {
         let l = self.layout_now();
-        l.pages.iter().position(|p| *p == a.page).map_or(l.pages.len(), |i| i + a.after as usize)
+        l.pages.iter().position(|p| p.id == a.page.id && p.src == a.page.src).map_or(l.pages.len(), |i| i + a.after as usize)
     }
 
     /// The pages a menu or drag on page `i` is for: the overview's picked pages if it's one of them.
@@ -6274,6 +6276,12 @@ impl App {
     /// markups and scales go with their pages (those on deleted pages go too),
     /// in one undo step.
     fn arrange(&mut self, new: Layout, sizes: Vec<Vec2>, done: String) {
+        self.arrange_with(new, sizes, done, |_| {});
+    }
+
+    /// `arrange`, with `adjust` making changes of its own to the markups and
+    /// scales (counted in the old order) within the same undo step.
+    fn arrange_with(&mut self, new: Layout, sizes: Vec<Vec2>, done: String, adjust: impl FnOnce(&mut Self)) {
         self.commit_edit();
         if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
             self.end_drag();
@@ -6284,6 +6292,7 @@ impl App {
         let old = self.layout_now();
         let map = crate::pages::remap(&old.pages, &new.pages);
         let before = (self.annots.clone(), self.scales.clone(), old, self.pages.clone());
+        adjust(self);
         let len = new.pages.len();
         let to = |p: usize| moved_to(&map, len, p);
         self.annots.retain_mut(|a| to(a.page).map(|n| a.page = n).is_some());
@@ -6314,6 +6323,9 @@ impl App {
         let old = self.layout_now();
         let map = crate::pages::remap(&old.pages, &new.pages);
         let to = |p: usize| map.get(p).copied().flatten();
+        // Pages turned: what was rendered or read of them doesn't follow them.
+        let turned: HashSet<usize> = (0..old.pages.len()).filter_map(|p| to(p).filter(|&n| new.pages.get(n).is_some_and(|q| q.rotate != old.pages[p].rotate))).collect();
+        let kept = |p: usize| to(p).filter(|n| !turned.contains(n));
         let keep_view = (!self.pages.is_empty()).then(|| {
             let c = self.current_page();
             (c, self.offset.y - self.page_y[c])
@@ -6340,12 +6352,12 @@ impl App {
         } else {
             None
         };
-        follow(&mut self.base, |k| to(*k));
-        follow(&mut self.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
-        follow(&mut self.thumbs, |k| to(*k));
-        follow(&mut self.scale_win.found, |k| to(*k));
+        follow(&mut self.base, |k| kept(*k));
+        follow(&mut self.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
+        follow(&mut self.thumbs, |k| kept(*k));
+        follow(&mut self.scale_win.found, |k| kept(*k));
         // Where it's written moves with its page.
-        follow(&mut self.scale_win.found_at, |k| to(*k));
+        follow(&mut self.scale_win.found_at, |k| kept(*k));
         self.scale_win.asked = self.scale_win.found.keys().copied().collect();
         self.failed = self.failed.iter().filter_map(|&p| to(p)).collect();
         self.page_sel = self.page_sel.iter().filter_map(|&p| to(p)).collect();
@@ -6354,8 +6366,8 @@ impl App {
         self.req_patch.clear();
         self.req_thumb.clear();
         if let Some(o) = self.other.as_mut().filter(|o| o.doc.is_none()) {
-            follow(&mut o.view.base, |k| to(*k));
-            follow(&mut o.view.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
+            follow(&mut o.view.base, |k| kept(*k));
+            follow(&mut o.view.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
             o.view.req_base.clear();
             o.view.req_patch.clear();
         }
@@ -6389,8 +6401,8 @@ impl App {
         }
         for t in self.tabs.iter_mut().filter_map(|t| t.view_of.as_mut()).filter(|v| v.0 == from) {
             t.0 = self.generation;
-            follow(&mut t.1.base, |k| to(*k));
-            follow(&mut t.1.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
+            follow(&mut t.1.base, |k| kept(*k));
+            follow(&mut t.1.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
             t.1.req_base.clear();
             t.1.req_patch.clear();
         }
@@ -6517,6 +6529,39 @@ impl App {
         let sizes = crate::pages::moved(&self.pages, pages, before);
         let what = if pages.len() == 1 { format!("Moved page {}", pages[0] + 1) } else { format!("Moved {} pages", pages.len()) };
         self.arrange(new, sizes, what);
+    }
+
+    /// Turns `pages` clockwise by `degrees` (90, 180 or -90): their markups and
+    /// scale regions turn with them, notes staying upright. One undo step.
+    fn rotate_pages(&mut self, pages: &[usize], degrees: i32) {
+        if !self.can_arrange() {
+            return;
+        }
+        let pages: Vec<usize> = pages.iter().copied().filter(|&p| p < self.pages.len()).collect();
+        if pages.is_empty() {
+            return;
+        }
+        let new = crate::pages::rotate_pages(&self.layout_now(), &pages, degrees);
+        let quarter = degrees.rem_euclid(180) == 90;
+        let old_sizes = self.pages.clone();
+        let sizes: Vec<Vec2> = old_sizes.iter().enumerate().map(|(i, s)| if quarter && pages.contains(&i) { vec2(s.y, s.x) } else { *s }).collect();
+        let what = match degrees.rem_euclid(360) {
+            90 => "clockwise",
+            180 => "180°",
+            _ => "counterclockwise",
+        };
+        let done = if pages.len() == 1 { format!("Turned page {} {what}", pages[0] + 1) } else { format!("Turned {} pages {what}", pages.len()) };
+        self.arrange_with(new, sizes, done, |app| {
+            for a in app.annots.iter_mut().filter(|a| pages.contains(&a.page)) {
+                a.turn(degrees, old_sizes[a.page]);
+            }
+            for x in app.scales.iter_mut().filter(|x| pages.contains(&x.page)) {
+                if let Some(r) = &mut x.region {
+                    let size = old_sizes[x.page];
+                    *r = Rect::from_two_pos(annot::turn_point(r.min, degrees, size), annot::turn_point(r.max, degrees, size));
+                }
+            }
+        });
     }
 
     fn delete_pages(&mut self, pages: &[usize]) {
@@ -6682,6 +6727,13 @@ impl App {
             op = Some(PageOp::FromFile(i, true));
         }
         ui.separator();
+        for (deg, name) in [(90, "Rotate 90° clockwise"), (180, "Rotate 180°"), (-90, "Rotate 90° counterclockwise")] {
+            let name = if pages.len() == 1 { name.to_string() } else { format!("{name} ({} pages)", pages.len()) };
+            if ui.button(name).clicked() {
+                op = Some(PageOp::Rotate(pages.clone(), deg));
+            }
+        }
+        ui.separator();
         let label = if pages.len() == 1 { format!("Delete page {}", i + 1) } else { format!("Delete {} pages", pages.len()) };
         if ui.button(label).clicked() {
             op = Some(PageOp::Delete(pages));
@@ -6700,6 +6752,7 @@ impl App {
             Some(PageOp::Blank(i, after)) => self.insert_blank(i, after),
             Some(PageOp::FromFile(i, after)) => self.ask_insert(i, after),
             Some(PageOp::Delete(pages)) => self.delete_pages(&pages),
+            Some(PageOp::Rotate(pages, deg)) => self.rotate_pages(&pages, deg),
             None => {}
         }
     }
@@ -10146,6 +10199,37 @@ mod tests {
         app.redo();
         assert_eq!(sources(&app), ["1", "2", "0"]);
         assert_eq!(page_of(&app, on0), Some(2));
+    }
+
+    #[test]
+    fn turned_pages_take_their_markups_round_with_them() {
+        let sizes = [vec2(600.0, 800.0), vec2(800.0, 600.0)];
+        let mut app = with_pages(app(), &sizes);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        let line = app.add(1, Kind::Line { a: pos2(10.0, 20.0), b: pos2(110.0, 20.0) });
+        let note = app.add(1, Kind::Text { pos: pos2(100.0, 100.0), box_w: 120.0, text: "Check".into(), size: 12.0 });
+        let box_before = app.find(note).unwrap().text_box().unwrap();
+        app.scales.push(Scale::from_ratio(1, Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0))), 48.0, "1/4\" = 1'-0\""));
+        app.rotate_pages(&[1], 90);
+        assert_eq!(app.pages, [sizes[0], vec2(600.0, 800.0)], "turned a quarter, it's the other way up");
+        assert_eq!(app.layout.as_ref().unwrap().pages[1].rotate, 90);
+        // Top-left of an 800 x 600 sheet goes to the top-right of the 600 x 800 one.
+        let Kind::Line { a, b } = app.find(line).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(580.0, 10.0), pos2(580.0, 110.0)));
+        let r = app.find(note).unwrap().text_box().unwrap();
+        assert!((r.size() - box_before.size()).length() < 1e-3, "notes stay upright");
+        assert!((r.center() - pos2(600.0 - box_before.center().y, box_before.center().x)).length() < 1e-3);
+        assert_eq!(app.scales[0].region, Some(Rect::from_min_max(pos2(550.0, 0.0), pos2(600.0, 100.0))));
+        // Turning back round: where it all was.
+        app.rotate_pages(&[1], -90);
+        assert!(app.layout.is_none(), "back to the PDF's own");
+        let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
+        assert!((a - pos2(10.0, 20.0)).length() < 1e-3);
+        app.undo();
+        app.undo();
+        assert_eq!(app.pages, sizes);
+        let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
+        assert_eq!(a, pos2(10.0, 20.0));
     }
 
     #[test]
