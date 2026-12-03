@@ -3469,12 +3469,14 @@ impl App {
         let Some(page) = self.lead().map(|a| a.page) else { return Vec::new() };
         let mut units: Vec<(Option<u64>, Vec<u64>, Rect)> = Vec::new();
         for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)) {
+            // A callout lines up by its box: its arrows point where they point.
+            let r = if matches!(a.kind, Kind::Callout { .. }) { a.text_box().unwrap_or_else(|| a.bounds()) } else { a.bounds() };
             match units.iter_mut().find(|u| u.0.is_some() && u.0 == a.group) {
                 Some(u) => {
                     u.1.push(a.id);
-                    u.2 = u.2.union(a.bounds());
+                    u.2 = u.2.union(r);
                 }
-                None => units.push((a.group, vec![a.id], a.bounds())),
+                None => units.push((a.group, vec![a.id], r)),
             }
         }
         units.into_iter().map(|(_, ids, r)| (ids, r)).collect()
@@ -3507,10 +3509,85 @@ impl App {
                 Arrange::PageCenter => to.center() - b.center(),
             };
             for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
-                a.translate_whole(d);
+                // Lining up moves a callout's box, its arrow tips staying on what
+                // they point at; centering on the page moves the whole of it.
+                if how == Arrange::PageCenter {
+                    a.translate_whole(d);
+                } else {
+                    a.translate(d);
+                }
             }
         }
         self.changed();
+    }
+
+    /// Bring to front, forward, backward, send to back: for the Arrange and right-click menus.
+    fn stack_buttons(&mut self, ui: &mut Ui) {
+        for (how, name, keys) in [
+            (Stack::Front, "Bring to front", "Ctrl+Shift+]"),
+            (Stack::Forward, "Bring forward", "Ctrl+]"),
+            (Stack::Backward, "Send backward", "Ctrl+["),
+            (Stack::Back, "Send to back", "Ctrl+Shift+["),
+        ] {
+            if ui.add(egui::Button::new(name).shortcut_text(keys)).clicked() {
+                self.restack(how);
+                ui.close();
+            }
+        }
+    }
+
+    /// Moves the selected markups up or down the stack (later ones are drawn
+    /// over earlier ones, and picked first). A step goes past the next
+    /// markup on the same page that overlaps it, so it shows. One undo step.
+    fn restack(&mut self, how: Stack) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let before = self.annots.iter().map(|a| a.id).collect::<Vec<_>>();
+        let sel = |a: &Annot| self.selected.contains(&a.id);
+        let mut order: Vec<Annot> = std::mem::take(&mut self.annots);
+        match how {
+            Stack::Front | Stack::Back => {
+                let (picked, rest): (Vec<Annot>, Vec<Annot>) = order.into_iter().partition(sel);
+                order = if how == Stack::Front { rest.into_iter().chain(picked).collect() } else { picked.into_iter().chain(rest).collect() };
+            }
+            Stack::Forward => {
+                for i in (0..order.len()).rev() {
+                    if !sel(&order[i]) {
+                        continue;
+                    }
+                    let b = order[i].bounds();
+                    let page = order[i].page;
+                    if let Some(j) = (i + 1..order.len()).find(|&j| !sel(&order[j]) && order[j].page == page && order[j].bounds().intersects(b)) {
+                        let a = order.remove(i);
+                        order.insert(j, a);
+                    }
+                }
+            }
+            Stack::Backward => {
+                for i in 0..order.len() {
+                    if !sel(&order[i]) {
+                        continue;
+                    }
+                    let b = order[i].bounds();
+                    let page = order[i].page;
+                    if let Some(j) = (0..i).rev().find(|&j| !sel(&order[j]) && order[j].page == page && order[j].bounds().intersects(b)) {
+                        let a = order.remove(i);
+                        order.insert(j, a);
+                    }
+                }
+            }
+        }
+        self.annots = order;
+        if self.annots.iter().map(|a| a.id).ne(before.iter().copied()) {
+            // Undo goes back to the old order.
+            let mut old = self.annots.clone();
+            old.sort_by_key(|a| before.iter().position(|&id| id == a.id));
+            let now = std::mem::replace(&mut self.annots, old);
+            self.snapshot();
+            self.annots = now;
+            self.changed();
+        }
     }
 
     /// The alignment the toolbar shows: the lead selected note's, else new notes'.
@@ -3625,6 +3702,16 @@ impl App {
             }
             if pressed(Key::G) {
                 if shift { self.ungroup_selected() } else { self.group_selected() }
+            }
+            // Ctrl+] / Ctrl+[: forward / backward; with Shift, to the front / back.
+            let (fwd, back) = (pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket), pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket));
+            if fwd || back {
+                self.restack(match (fwd, shift) {
+                    (true, true) => Stack::Front,
+                    (true, false) => Stack::Forward,
+                    (false, false) => Stack::Backward,
+                    (false, true) => Stack::Back,
+                });
             }
             if pressed(Key::D) && !self.selected.is_empty() {
                 let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
@@ -5559,6 +5646,8 @@ impl App {
                         self.arrange_markups(Arrange::PageCenter);
                         ui.close();
                     }
+                    ui.separator();
+                    self.stack_buttons(ui);
                 })
                 .response
                 .on_hover_text("Line selected markups up: with each other, or one (or one group) with the page");
@@ -7077,6 +7166,7 @@ impl App {
                     ("Del", "Delete selection   ·   Ctrl+D duplicate"),
                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste markups (pasted where the pointer is, also into another tab); text copied from another program pastes as a note"),
                     ("Ctrl+Shift+V", "Paste in place: the markups where they were copied from, on the page under the pointer"),
+                    ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
                     ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
@@ -7368,6 +7458,15 @@ fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
     // Reaped in the background, so no zombie is left.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Where `restack` moves the selected markups in the drawing order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stack {
+    Front,
+    Forward,
+    Backward,
+    Back,
 }
 
 /// How `App::arrange` lines markups up.
@@ -9265,10 +9364,60 @@ mod tests {
         app.paste(text, Some(app.page_to_screen(0, pos2(300.0, 500.0))));
         let copy = app.selected[0];
         assert_eq!(anchor(app.find(copy).unwrap()), before, "arrow and box moved together");
+        // Lined up, the box goes and the arrow tip stays where it points.
+        let tip = |a: &Annot| match a.kind {
+            Kind::Callout { anchor, .. } => anchor,
+            _ => panic!(),
+        };
+        let at = tip(app.find(copy).unwrap());
         app.selected = vec![copy];
         app.arrange_markups(Arrange::Left);
-        assert_eq!(anchor(app.find(copy).unwrap()), before);
-        assert!(app.find(copy).unwrap().bounds().min.x.abs() < 0.01);
+        assert_eq!(tip(app.find(copy).unwrap()), at);
+        assert!(app.find(copy).unwrap().text_box().unwrap().min.x.abs() < 0.01);
+        // Centered on the page, it all goes: arrow and box together.
+        let rel = anchor(app.find(copy).unwrap());
+        app.arrange_markups(Arrange::PageCenter);
+        assert_eq!(anchor(app.find(copy).unwrap()), rel);
+        assert_ne!(tip(app.find(copy).unwrap()), at);
+    }
+
+    #[test]
+    fn restacking_moves_markups_up_and_down_the_drawing_order() {
+        let mut app = app();
+        let (a, b, c) = (rect(&mut app, 100.0, 100.0), rect(&mut app, 150.0, 150.0), rect(&mut app, 400.0, 600.0));
+        let d = rect(&mut app, 120.0, 120.0);
+        let ids = |app: &App| app.annots.iter().map(|x| x.id).collect::<Vec<_>>();
+        app.selected = vec![a];
+        // Forward: past the next one it overlaps (b), not the far-off c.
+        app.restack(Stack::Forward);
+        assert_eq!(ids(&app), vec![b, a, c, d]);
+        app.restack(Stack::Front);
+        assert_eq!(ids(&app), vec![b, c, d, a]);
+        app.restack(Stack::Backward);
+        assert_eq!(ids(&app), vec![b, c, a, d]);
+        app.restack(Stack::Back);
+        assert_eq!(ids(&app), vec![a, b, c, d]);
+        // Each one undo step.
+        app.undo();
+        assert_eq!(ids(&app), vec![b, c, a, d]);
+        // Already at the back: no undo step for nothing.
+        app.redo();
+        let n = app.undo.len();
+        app.restack(Stack::Back);
+        assert_eq!(app.undo.len(), n);
+    }
+
+    #[test]
+    fn aligned_callouts_line_up_by_their_boxes() {
+        let mut app = app();
+        let a = callout(&mut app, pos2(50.0, 100.0), pos2(200.0, 80.0));
+        let b = callout(&mut app, pos2(400.0, 300.0), pos2(260.0, 280.0));
+        app.selected = vec![a, b];
+        app.arrange_markups(Arrange::Left);
+        let (ra, rb) = (app.find(a).unwrap().text_box().unwrap(), app.find(b).unwrap().text_box().unwrap());
+        assert!((ra.min.x - 200.0).abs() < 0.01 && (rb.min.x - 200.0).abs() < 0.01, "{ra:?} {rb:?}");
+        let Kind::Callout { anchor, .. } = app.find(b).unwrap().kind else { panic!() };
+        assert_eq!(anchor, pos2(400.0, 300.0), "the tip stays");
     }
 
     #[test]
