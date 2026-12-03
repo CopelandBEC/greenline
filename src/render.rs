@@ -4,6 +4,7 @@
 
 use crate::annot::{Annot, Prim, Rgb};
 use crate::pages::Layout;
+use crate::thumbs::{Msg, Thumbnailer};
 use egui::{pos2, vec2, Pos2, Vec2};
 use pdfium_render::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -87,6 +88,8 @@ pub struct Worker {
     tx: mpsc::Sender<Req>,
     pub rx: mpsc::Receiver<Resp>,
     pub keep: Arc<Mutex<Keep>>,
+    /// Thumbnails go here, not to the worker (`thumbs`).
+    thumbs: mpsc::Sender<Msg>,
 }
 
 impl Worker {
@@ -97,6 +100,8 @@ impl Worker {
         let keep = Arc::new(Mutex::new(Keep::default()));
         let keep2 = keep.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let thumbs = Thumbnailer::spawn(resp_tx.clone(), tx.clone(), keep.clone(), ctx.clone());
+        let thumbs2 = thumbs.clone();
         std::thread::Builder::new().name("pdfium".into()).spawn(move || {
             let pdfium = match crate::pages::bind(&lib) {
                 Ok(p) => {
@@ -108,14 +113,24 @@ impl Worker {
                     return;
                 }
             };
-            run(&pdfium, req_rx, resp_tx, keep2, ctx);
+            run(&pdfium, req_rx, resp_tx, keep2, thumbs2, ctx);
         })?;
         ready_rx.recv()?.map_err(anyhow::Error::msg)?;
-        Ok(Self { tx, rx, keep })
+        Ok(Self { tx, rx, keep, thumbs })
     }
 
     pub fn send(&self, req: Req) {
+        if let Req::Render { generation, view, page, scale, size, layer: Layer::Thumb, .. } = req {
+            let _ = self.thumbs.send(Msg::Want { generation, view, page, scale, size });
+            return;
+        }
         let _ = self.tx.send(req);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.thumbs.send(Msg::Quit);
     }
 }
 
@@ -144,6 +159,7 @@ fn run(
     rx: mpsc::Receiver<Req>,
     tx: mpsc::Sender<Resp>,
     keep: Arc<Mutex<Keep>>,
+    thumbs_tx: mpsc::Sender<Msg>,
     ctx: egui::Context,
 ) {
     // One open document per tab, by the generation it was opened as.
@@ -173,6 +189,8 @@ fn run(
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
                         docs.insert(generation, d);
+                        // Before the viewer hears of it, so its thumbnails find it.
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Opened { generation, pages, source }
                     }
                     Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
@@ -182,9 +200,11 @@ fn run(
                 loaded.forget(from);
                 thumbs.forget(from);
                 docs.remove(&from);
+                let _ = thumbs_tx.send(Msg::Close { generation: from });
                 match crate::pages::open(pdfium, &path, layout.as_ref()).and_then(|d| Ok((page_sizes(&d)?, d))) {
                     Ok((pages, d)) => {
                         docs.insert(generation, d);
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Relaid { generation, pages }
                     }
                     Err(e) => Resp::RelayoutFailed { generation, error: e.to_string() },
@@ -217,6 +237,9 @@ fn run(
                             return;
                         }
                         ctx.request_repaint();
+                        if layer == Layer::Thumb {
+                            let _ = thumbs_tx.send(Msg::Made { generation, page, image: image.clone() });
+                        }
                         // A thumbnail the sidebar or overview is waiting for, from this
                         // whole-page render (after sending it, so the view isn't kept waiting).
                         let wanted = {
@@ -226,6 +249,7 @@ fn run(
                         if layer == Layer::Base && wanted {
                             let (thumb_scale, thumb_size) = thumb_size(page_size);
                             if let Some(thumb) = thumbs.add(generation, page, &image, thumb_size) {
+                                let _ = thumbs_tx.send(Msg::Made { generation, page, image: thumb.clone() });
                                 if tx.send(Resp::Rendered { generation, view, page, scale: thumb_scale, origin: [0, 0], layer: Layer::Thumb, image: thumb }).is_err() {
                                     return;
                                 }
@@ -254,6 +278,7 @@ fn run(
             }
             Req::Close { generation } => {
                 // Its pages before the document they belong to.
+                let _ = thumbs_tx.send(Msg::Close { generation });
                 loaded.forget(generation);
                 thumbs.forget(generation);
                 docs.remove(&generation);
@@ -413,7 +438,7 @@ impl<'a> Loaded<'a> {
 }
 
 /// Thumbnail size: physical pixels on the long side.
-const THUMB_PX: f32 = 420.0;
+pub(crate) const THUMB_PX: f32 = 420.0;
 
 /// The scale (px/pt) and pixel size of the thumbnail of a page `s` points in size.
 pub fn thumb_size(s: Vec2) -> (f32, [usize; 2]) {
@@ -1837,6 +1862,78 @@ mod bench {
                 p.render_into_bitmap_with_config(&mut bmp, &cfg).unwrap();
                 eprintln!("   {px}px: {:?}", t.elapsed());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod open_bench {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Opening a document the way the app does, through the worker: the first
+    /// page's whole-page render for a fitted view, and every page's thumbnail
+    /// (the overview), timed from the open. Opened twice: the second time is a
+    /// re-open. Binds PDFium itself, so run it on its own (and with a data
+    /// folder of its own for a first open):
+    /// XDG_DATA_HOME=$(mktemp -d) GREENLINE_SAMPLE=/path.pdf cargo test --release --lib bench_open -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_open() {
+        let src = PathBuf::from(std::env::var("GREENLINE_SAMPLE").unwrap());
+        let w = Worker::spawn(egui::Context::default()).unwrap();
+        for (round, generation) in [("first open", 1u64), ("re-open", 2)] {
+            let t = Instant::now();
+            w.send(Req::Open { generation, path: src.clone(), layout: None });
+            let pages = loop {
+                match w.rx.recv().unwrap() {
+                    Resp::Opened { pages, .. } => break pages,
+                    Resp::OpenFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            };
+            let opened = t.elapsed();
+            let n = pages.len();
+            {
+                let mut k = w.keep.lock().unwrap();
+                k.base = [(generation, 0)].into_iter().collect();
+                k.thumbs = (0..n).collect();
+                k.thumbs_missing = (0..n).collect();
+                k.thumbs_generation = generation;
+            }
+            let s = pages[0];
+            let need = 1100.0 / s.x.max(s.y);
+            let scale = 2f32.powf((need.log2() * 2.0).ceil() / 2.0);
+            let size = [(s.x * scale).round() as usize, (s.y * scale).round() as usize];
+            w.send(Req::Render { generation, view: generation, page: 0, scale, origin: [0, 0], size, layer: Layer::Base });
+            for (i, &p) in pages.iter().enumerate() {
+                let (scale, size) = thumb_size(p);
+                w.send(Req::Render { generation, view: generation, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb });
+            }
+            let (mut base, mut thumbs, mut at) = (None, HashSet::new(), Vec::new());
+            while base.is_none() || thumbs.len() < n {
+                match w.rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    Resp::Rendered { layer: Layer::Base, .. } => base = Some(t.elapsed()),
+                    Resp::Rendered { layer: Layer::Thumb, page, .. } => {
+                        if thumbs.insert(page) {
+                            at.push(t.elapsed());
+                        }
+                        if std::env::var_os("GREENLINE_BENCH_PAGES").is_some() {
+                            eprintln!("  thumbnail {page} at {:?}", t.elapsed());
+                        }
+                    }
+                    Resp::RenderFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            eprintln!(
+                "{round}: {n} pages; opened {opened:?}, first page sharp {:?}, first thumbnail {:?}, 8 thumbnails {:?}, all thumbnails {:?}",
+                base.unwrap(),
+                at[0],
+                at[n.min(8) - 1],
+                at[n - 1]
+            );
+            w.send(Req::Close { generation });
         }
     }
 }

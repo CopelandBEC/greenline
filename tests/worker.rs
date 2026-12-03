@@ -16,6 +16,9 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let pdf = dir.join("blank.pdf");
+    // Thumbnails kept on disk go to a throwaway data folder (this process's own).
+    std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+    std::env::set_var("APPDATA", dir.join("data"));
     let w = Worker::spawn(egui::Context::default()).unwrap();
 
     w.send(Req::Create { path: pdf.clone(), size: vec2(1224.0, 792.0), pages: 3 });
@@ -41,12 +44,28 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let Resp::Rendered { layer: Layer::Thumb, image, scale: s, .. } = next(&w) else { panic!("thumbnail") };
     assert_eq!((image.size, s), (size, scale));
 
-    // Asked for again (the sidebar dropped it, say): answered from the one made.
+    // Asked for again (the sidebar dropped it, say): answered from the one
+    // made, kept on disk.
     let t = Instant::now();
     w.send(Req::Render { generation: 1, view: 7, page: 0, scale, origin: [0, 0], size, layer: Layer::Thumb });
     let Resp::Rendered { layer: Layer::Thumb, image, .. } = next(&w) else { panic!("thumbnail again") };
     assert_eq!(image.size, size);
     assert!(t.elapsed() < Duration::from_secs(1));
+    let kept = || std::fs::read_dir(dir.join("data/greenline/thumbs")).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    assert_eq!(kept(), 1);
+
+    // Another page's thumbnail, not rendered whole: made by a helper process
+    // (or the worker, without one) and kept too. Every page of the document
+    // shown is made meanwhile.
+    w.keep.lock().unwrap().thumbs.insert(2);
+    w.send(Req::Render { generation: 1, view: 7, page: 2, scale, origin: [0, 0], size, layer: Layer::Thumb });
+    let Resp::Rendered { layer: Layer::Thumb, page: 2, image, .. } = next(&w) else { panic!("page 3's thumbnail") };
+    assert_eq!(image.size, size);
+    let t = Instant::now();
+    while kept() < 3 && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(kept(), 3, "every page kept");
 
     // Tiles come in the order asked for; tiles no longer wanted are dropped.
     w.keep.lock().unwrap().tiles = [(7, 1, [0, 0]), (7, 1, [512, 0])].into_iter().collect();
