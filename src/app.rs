@@ -62,6 +62,8 @@ pub enum Tool {
     Text,
     Cloud,
     Rect,
+    /// Ellipse (Shift: circle).
+    Ellipse,
     Highlight,
     Arrow,
     Line,
@@ -85,12 +87,13 @@ pub enum Tool {
 }
 
 /// Polygon shares N with Polyline, taken with Shift.
-const TOOLS: [(Tool, &str, Key); 13] = [
+const TOOLS: [(Tool, &str, Key); 14] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Callout, "Callout", Key::C),
     (Tool::Text, "Text", Key::T),
     (Tool::Cloud, "Cloud", Key::K),
     (Tool::Rect, "Rect", Key::R),
+    (Tool::Ellipse, "Ellipse", Key::B),
     (Tool::Highlight, "Highlight", Key::H),
     (Tool::Arrow, "Arrow", Key::A),
     (Tool::Line, "Line", Key::L),
@@ -3217,7 +3220,7 @@ impl App {
 
     fn handles(a: &Annot) -> Vec<(Handle, Pos2)> {
         match &a.kind {
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => {
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => {
                 let c = annot::rect_pts(*rect);
                 (0..4).map(|i| (Handle::Corner(c[(i + 2) % 4]), c[i])).collect()
             },
@@ -3258,7 +3261,7 @@ impl App {
             return;
         }
         match (&mut a.kind, h) {
-            (Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect }, Handle::Corner(opposite)) => {
+            (Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect }, Handle::Corner(opposite)) => {
                 *rect = Rect::from_two_pos(opposite, p);
             }
             (Kind::Image { rect, .. }, Handle::Corner(opposite)) => {
@@ -4329,7 +4332,7 @@ impl App {
                     let p = match (&a.kind, h) {
                         (Kind::Arrow { b, .. } | Kind::Line { b, .. }, Handle::A) if shift => straight(*b, p),
                         (Kind::Arrow { a, .. } | Kind::Line { a, .. }, Handle::B) if shift => straight(*a, p),
-                        (Kind::Rect { .. } | Kind::Cloud { .. } | Kind::Highlight { .. }, Handle::Corner(fixed)) if shift => square_on(size, fixed, p),
+                        (Kind::Rect { .. } | Kind::Ellipse { .. } | Kind::Cloud { .. } | Kind::Highlight { .. }, Handle::Corner(fixed)) if shift => square_on(size, fixed, p),
                         _ => p,
                     };
                     Self::apply_handle(a, h, p);
@@ -4584,6 +4587,7 @@ impl App {
             _ if tiny => return,
             Tool::Cloud => Kind::Cloud { rect },
             Tool::Rect => Kind::Rect { rect },
+            Tool::Ellipse => Kind::Ellipse { rect },
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
@@ -5785,6 +5789,7 @@ impl App {
             Tool::Text => Kind::Rect { rect },
             Tool::Cloud => Kind::Cloud { rect },
             Tool::Rect => Kind::Rect { rect },
+            Tool::Ellipse => Kind::Ellipse { rect },
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: cur },
             Tool::Line => Kind::Line { a: start, b: cur },
@@ -8055,7 +8060,7 @@ fn square_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
 
 /// The tools whose drag is a rectangle, made square with Shift.
 fn squares(tool: Tool) -> bool {
-    matches!(tool, Tool::Rect | Tool::Cloud | Tool::Highlight | Tool::Area)
+    matches!(tool, Tool::Rect | Tool::Ellipse | Tool::Cloud | Tool::Highlight | Tool::Area)
 }
 
 fn straight_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
@@ -9864,6 +9869,27 @@ mod tests {
         app.arrange_markups(Arrange::PageCenter);
         assert_eq!(anchor(app.find(copy).unwrap()), rel);
         assert_ne!(tip(app.find(copy).unwrap()), at);
+    }
+
+    #[test]
+    fn ellipses_draw_round_and_shift_makes_a_circle() {
+        let mut app = app();
+        app.set_tool(Tool::Ellipse);
+        app.shift = true;
+        let shift = Mods { shift: true, add: true, ..Default::default() };
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 160.0)));
+        drag(&mut app, from, to, shift);
+        let a = &app.annots[0];
+        let Kind::Ellipse { rect } = a.kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0)), "a circle");
+        // Picked on its line, not in its empty middle or its box's corner; filled, anywhere inside.
+        let id = a.id;
+        assert_eq!(app.hit(0, pos2(200.0, 100.0)), Some(id));
+        assert_eq!(app.hit(0, pos2(200.0, 200.0)), None);
+        assert_eq!(app.hit(0, pos2(104.0, 104.0)), None);
+        app.selected = vec![id];
+        app.set_fill(Some(1));
+        assert_eq!(app.hit(0, pos2(200.0, 200.0)), Some(id));
     }
 
     #[test]

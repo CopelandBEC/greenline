@@ -233,6 +233,8 @@ pub enum Kind {
     Text { pos: Pos2, box_w: f32, text: String, size: f32 },
     Cloud { rect: Rect },
     Rect { rect: Rect },
+    /// An ellipse in `rect` (a circle in a square).
+    Ellipse { rect: Rect },
     Highlight { rect: Rect },
     Arrow { a: Pos2, b: Pos2 },
     Line { a: Pos2, b: Pos2 },
@@ -602,6 +604,7 @@ impl Annot {
             Kind::Text { .. } => "Text",
             Kind::Cloud { .. } => "Cloud",
             Kind::Rect { .. } => "Rectangle",
+            Kind::Ellipse { .. } => "Ellipse",
             Kind::Highlight { .. } => "Highlight",
             Kind::Arrow { .. } => "Arrow",
             Kind::Line { .. } => "Line",
@@ -704,7 +707,7 @@ impl Annot {
                 text.hash(&mut h);
                 f(&mut h, *size);
             }
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } => r(&mut h, *rect),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => r(&mut h, *rect),
             Kind::Arrow { a, b } | Kind::Line { a, b } => {
                 p(&mut h, *a);
                 p(&mut h, *b);
@@ -765,7 +768,7 @@ impl Annot {
             }
             Kind::Text { .. } => self.text_box().unwrap(),
             Kind::Cloud { rect } => rect.expand(cloud_radius(*rect) + w),
-            Kind::Rect { rect } | Kind::Highlight { rect } => rect.expand(w),
+            Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => rect.expand(w),
             Kind::Image { rect, .. } => *rect,
             Kind::Arrow { a, b } | Kind::Line { a, b } => Rect::from_two_pos(*a, *b).expand(arrow_len(w) + w),
             Kind::Pen { pts } | Kind::Poly { pts, .. } => {
@@ -804,7 +807,7 @@ impl Annot {
     pub fn translate(&mut self, d: Vec2) {
         match &mut self.kind {
             Kind::Callout { pos, .. } | Kind::Text { pos, .. } => *pos += d,
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect = rect.translate(d),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect = rect.translate(d),
             Kind::Arrow { a, b } | Kind::Line { a, b } => {
                 *a += d;
                 *b += d;
@@ -834,7 +837,7 @@ impl Annot {
                 }
             }
             Kind::Image { rect, .. } => *rect = rect.translate(f(rect.center()) - rect.center()),
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } => *rect = fr(*rect),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => *rect = fr(*rect),
             Kind::Arrow { a, b } | Kind::Line { a, b } => {
                 *a = f(*a);
                 *b = f(*b);
@@ -956,13 +959,13 @@ impl Annot {
     }
 
     pub fn takes_line_type(&self) -> bool {
-        matches!(self.kind, Kind::Callout { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Arrow { .. } | Kind::Line { .. } | Kind::Pen { .. } | Kind::Poly { .. })
+        matches!(self.kind, Kind::Callout { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } | Kind::Arrow { .. } | Kind::Line { .. } | Kind::Pen { .. } | Kind::Poly { .. })
     }
 
     /// Whether the markup can be hatched: closed shapes.
     pub fn hatchable(&self) -> bool {
         match &self.kind {
-            Kind::Cloud { .. } | Kind::Rect { .. } => true,
+            Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } => true,
             Kind::Poly { closed, .. } => *closed,
             Kind::Measure { area, .. } => *area,
             _ => false,
@@ -974,6 +977,7 @@ impl Annot {
         match &self.kind {
             Kind::Cloud { rect } => Some(cloud_pts(*rect)),
             Kind::Rect { rect } => Some(rect_pts(*rect)),
+            Kind::Ellipse { rect } => Some(ellipse_pts(*rect)),
             Kind::Poly { pts, closed: true } | Kind::Measure { pts, area: true, .. } if pts.len() >= 3 => Some(pts.clone()),
             _ => None,
         }
@@ -1016,6 +1020,11 @@ impl Annot {
             Kind::Rect { rect } => {
                 self.fill_prims(&mut out, rect_pts(*rect));
                 out.push(Prim::Stroke { pts: rect_pts(*rect), closed: true, width: w, color: c });
+            }
+            Kind::Ellipse { rect } => {
+                let pts = ellipse_pts(*rect);
+                self.fill_prims(&mut out, pts.clone());
+                out.push(Prim::Stroke { pts, closed: true, width: w, color: c });
             }
             Kind::Poly { pts, closed } => {
                 if *closed && pts.len() >= 3 {
@@ -1079,7 +1088,7 @@ impl Annot {
     /// Whether the markup can take a fill: closed shapes and text boxes.
     pub fn fillable(&self) -> bool {
         match &self.kind {
-            Kind::Callout { .. } | Kind::Text { .. } | Kind::Cloud { .. } | Kind::Rect { .. } => true,
+            Kind::Callout { .. } | Kind::Text { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } => true,
             Kind::Poly { closed, .. } => *closed,
             Kind::Measure { area, .. } => *area,
             _ => false,
@@ -1237,6 +1246,18 @@ pub fn inside(pts: &[Pos2], p: Pos2) -> bool {
         }
     }
     odd
+}
+
+/// An ellipse in `r` as a closed outline, smooth at any size it's drawn
+/// (points about every 2 page points round it, between 32 and 360).
+pub fn ellipse_pts(r: Rect) -> Vec<Pos2> {
+    let (c, a, b) = (r.center(), r.width() / 2.0, r.height() / 2.0);
+    let around = std::f32::consts::PI * (3.0 * (a + b) - ((3.0 * a + b) * (a + 3.0 * b)).max(0.0).sqrt());
+    let n = ((around / 2.0) as usize).clamp(32, 360);
+    (0..n).map(|k| {
+        let t = k as f32 * std::f32::consts::TAU / n as f32;
+        pos2(c.x + a * t.cos(), c.y + b * t.sin())
+    }).collect()
 }
 
 pub fn rect_pts(r: Rect) -> Vec<Pos2> {

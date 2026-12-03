@@ -20,17 +20,18 @@ default green, highlight yellow), "width" (line width in points, default 2),
 "group" (any string: ops on one page with the same group select and move together),
 "bold", "italic", "underline" (true: the whole note of a callout or text box; or a list of
 words or phrases in the note, ["NOT", "air barrier"], for just those, wherever they appear),
-"fill" (a color as for "color", or "white": fills a cloud, rect, polygon, area, callout or
+"fill" (a color as for "color", or "white": fills a cloud, rect, ellipse, polygon, area, callout or
 text box) with "opacity" (0 to 100, default 50),
 "line" (a line type: dashed, dotted, dash-dot, or a name from the pattern library; for
 shapes, lines, arrows, polylines and callouts),
 "hatch" (a hatch: diagonal, crosshatch, horizontal, or a name from the pattern library; for
-clouds, rects, polygons and areas) with "hatch_scale" (default 1).
+clouds, rects, ellipses, polygons and areas) with "hatch_scale" (default 1).
 `greenline-cli patterns` lists the library's line types and hatches; where two libraries
 share a name, write "library/name" (built-ins are "built-in/dashed").
 
   {"op": "cloud",     "page": 4, "rect": [x0, y0, x1, y1]}
   {"op": "rect",      "page": 4, "rect": [...]}
+  {"op": "ellipse",   "page": 4, "rect": [...]}                     the ellipse in the box (a circle in a square)
   {"op": "highlight", "page": 4, "rect": [...]}
   {"op": "arrow",     "page": 4, "from": [x, y], "to": [x, y]}       arrowhead at "to"
   {"op": "line",      "page": 4, "from": [x, y], "to": [x, y]}
@@ -397,6 +398,7 @@ impl Fields<'_> {
         Ok(match name {
             "cloud" => Kind::Cloud { rect: self.rect("rect", page)? },
             "rect" => Kind::Rect { rect: self.rect("rect", page)? },
+            "ellipse" => Kind::Ellipse { rect: self.rect("rect", page)? },
             "highlight" => Kind::Highlight { rect: self.rect("rect", page)? },
             "arrow" => Kind::Arrow { a: self.point("from", page)?, b: self.point("to", page)? },
             "line" => Kind::Line { a: self.point("from", page)?, b: self.point("to", page)? },
@@ -432,7 +434,7 @@ impl Fields<'_> {
                 Kind::Measure { pts, area: true, name: self.opt_text("name"), value: String::new(), size: self.size(10.0)? }
             }
             "" | "?" => return Err("needs \"op\"".into()),
-            other => return Err(format!("unknown op \"{other}\": cloud, rect, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),
+            other => return Err(format!("unknown op \"{other}\": cloud, rect, ellipse, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),
         })
     }
 
