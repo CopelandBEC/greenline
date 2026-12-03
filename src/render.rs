@@ -1116,8 +1116,8 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         let pages = (0..n)
             .map(|pi| {
                 let page = doc.pages().get(pi)?;
-                let objects = scaled.contains(&(pi as usize)).then(|| page.objects().len());
-                Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], objects })
+                let look = scaled.contains(&(pi as usize)).then(|| crate::carry::look(&page));
+                Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages };
@@ -1604,11 +1604,10 @@ pub(crate) mod tests {
         let mut turned = annots[2].clone();
         turned.turn(90, vec2(600.0, 400.0));
         assert!(near(&c.annots[1], &turned) && near(&c.annots[2], &turned), "turned with its page: {:?} vs {:?}", c.annots[1].kind, turned.kind);
-        // Scales stay with their page (its stamps tell it from the blank page
-        // like it), copied with it, its region turned with it.
+        // Scales stay with their page, its region turned with it (blank, its copy can't be told from another blank page: none).
         let f90 = |p| crate::annot::turn_point(p, 90, vec2(600.0, 400.0));
         let region90 = Rect::from_two_pos(f90(region.min), f90(region.max));
-        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (2, Some(region90)), (0, None)]);
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (0, None)]);
 
         // A page inserted from another export: its stamp is left as it is, and stays through an export.
         let b_annots = vec![annot(0, Kind::Rect { rect: rect.translate(vec2(100.0, 300.0)) })];
@@ -1721,16 +1720,29 @@ pub(crate) mod tests {
         let c = carried(&f("swapped.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
 
-        // Pages alike swapped with no stamps to tell them apart: their scales are let go, not guessed.
-        let blank = f("blank.pdf");
+        // Same-size scans (one image each), swapped: their scales go with them.
+        let scans = f("scans.pdf");
         let mut doc = pdfium.create_new_pdf().unwrap();
-        for _ in 0..2 {
-            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        for shade in [40u8, 200] {
+            let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 30, image::Rgb([shade, shade, shade])));
+            let mut obj = PdfPageImageObject::new(&doc, &img).unwrap();
+            obj.apply_matrix(PdfMatrix::new(400.0, 0.0, 0.0, 300.0, 0.0, 0.0)).unwrap();
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+            page.objects_mut().add_image_object(obj).unwrap();
         }
-        doc.save_to_file(&blank).unwrap();
+        doc.save_to_file(&scans).unwrap();
         drop(doc);
-        export(pdfium, &blank, None, &f("alike.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
-        assert!(carried(&f("alike.pdf")).scales.is_empty());
+        export(pdfium, &scans, None, &f("scans_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        assert_eq!(carried(&f("scans_out.pdf")).scales, scales);
+        let mut doc = pdfium.load_pdf_from_file(&f("scans_out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("scans_out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("scans_swapped.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("scans_swapped.pdf"));
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

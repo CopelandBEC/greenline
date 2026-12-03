@@ -51,10 +51,32 @@ pub struct Carried {
 pub struct PageAt {
     pub rotate: u16,
     pub size: [f32; 2],
-    /// How many objects it's drawn with, for a page with scales: with its
-    /// size, how its scales find it again (pages can be moved elsewhere).
+    /// What it's drawn with (`look`), for a page with scales: with its size,
+    /// how its scales find it again (pages can be moved elsewhere).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub objects: Option<usize>,
+    pub look: Option<u64>,
+}
+
+/// What a page is drawn with, to tell it again: each object's kind and place,
+/// an image's stored data, a text's text. 0: drawn with nothing (a blank page).
+pub fn look(page: &PdfPage) -> u64 {
+    let mut bytes = Vec::new();
+    for o in page.objects().iter() {
+        bytes.push(o.object_type() as u8);
+        if let Ok(q) = o.bounds() {
+            let r = q.to_rect();
+            for v in [r.left(), r.bottom(), r.right(), r.top()] {
+                bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
+            }
+        }
+        if let Some(raw) = o.as_image_object().and_then(|im| im.get_raw_image_data().ok()) {
+            bytes.extend(crate::sidecar::fnv(&raw).to_le_bytes());
+        }
+        if let Some(t) = o.as_text_object() {
+            bytes.extend(t.text().as_bytes());
+        }
+    }
+    if bytes.is_empty() { 0 } else { crate::sidecar::fnv(&bytes).max(1) }
 }
 
 impl PageAt {
@@ -247,15 +269,6 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     };
     let mut out = Vec::new();
-    // Where each exported page's stamps are now, and which pages' stamps each page has.
-    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    let mut from: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (k, a) in c.annots.iter().enumerate() {
-        for (pi, _) in at.get(&k).into_iter().flatten() {
-            went.entry(a.page).or_default().insert(*pi);
-            from.entry(*pi).or_default().insert(a.page);
-        }
-    }
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
         for (pi, stamp) in at.get(&k).into_iter().flatten() {
             let Some(m) = maps.get(pi) else { continue };
@@ -276,33 +289,24 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             out.push(b);
         }
     }
-    // Scales stay with their page. It's found again by its stamps (pages that
-    // have only its stamps, a copy of it too) if it still looks the same (its
-    // size and how many objects it's drawn with: a stamp moved on its own
-    // takes no scale along); else as the one page that looks like it. Pages
-    // alike (same-size scans, say) can't be told apart: the scale is let go
-    // rather than put on the wrong sheet.
-    let mut objects: HashMap<usize, usize> = HashMap::new();
+    // Scales stay with their page, found again by its size and what it's drawn
+    // with (where it was, else wherever it or copies of it went); a blank page only where it was. A page changed
+    // in another app (or saved over by one) is no longer told, and its scale
+    // is let go rather than put on the wrong sheet.
+    let mut looks: HashMap<usize, u64> = HashMap::new();
     let mut fits = |p: usize, q: usize| -> bool {
         let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
-        let (Some(want), Some(rot)) = (then.objects, rotation.get(&q)) else { return false };
-        if (upright(*size, *rot) - then.upright()).length() > 0.5 {
+        let (Some(want), Some(rot)) = (then.look, rotation.get(&q)) else { return false };
+        if (upright(*size, *rot) - then.upright()).length() > 0.5 || want == 0 && p != q {
             return false;
         }
-        let got = *objects.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(usize::MAX, |pg| pg.objects().len()));
-        got == want
+        want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
     };
     let n = sizes.len();
     let mut scales = Vec::new();
-    let one = |p: usize| BTreeSet::from([p]);
     for s in &c.scales {
-        let by_stamps: Vec<usize> = went.get(&s.page).into_iter().flatten().copied().filter(|q| from.get(q) == Some(&one(s.page)) && fits(s.page, *q)).collect();
-        let to = if by_stamps.is_empty() {
-            let like: Vec<usize> = (0..n).filter(|&q| fits(s.page, q)).collect();
-            if like.len() == 1 { like } else { Vec::new() }
-        } else {
-            by_stamps
-        };
+        // Where it was, if it's still there (without looking at every page of a big set); else wherever it went.
+        let to: Vec<usize> = if fits(s.page, s.page) { vec![s.page] } else { (0..n).filter(|&q| fits(s.page, q)).collect() };
         for pi in to {
             let mut t = s.clone();
             if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
