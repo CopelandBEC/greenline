@@ -65,7 +65,7 @@ pub fn file_id(path: &Path) -> Option<u64> {
 /// the arrangement are source pages gained since), as far as its look goes:
 /// without its id, or the name a PDF it was inserted from had.
 fn page_ref(layout: Option<&Layout>, page: usize) -> PageRef {
-    let source = |page| PageRef { id: 0, src: Src::Source { page } };
+    let source = |page| PageRef { id: 0, src: Src::Source { page }, rotate: 0 };
     let mut r = match layout {
         None => source(page),
         Some(l) => match l.pages.get(page) {
@@ -640,6 +640,11 @@ mod tests {
             *name = "renamed.pdf".into();
         }
         assert_eq!(page_key(7, Some(&other), 1), page_key(7, Some(&ins), 1));
+        // A turned page is another look; turned back round, the same again.
+        let turned = crate::pages::rotate_pages(&l, &[1], 90);
+        assert_ne!(page_key(7, Some(&turned), 1), page_key(7, None, 1));
+        assert_eq!(page_key(7, Some(&turned), 0), page_key(7, None, 0));
+        assert_eq!(page_key(7, Some(&crate::pages::rotate_pages(&turned, &[1], 270)), 1), page_key(7, None, 1));
     }
 
     #[test]
