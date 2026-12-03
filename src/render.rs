@@ -1604,10 +1604,10 @@ pub(crate) mod tests {
         let mut turned = annots[2].clone();
         turned.turn(90, vec2(600.0, 400.0));
         assert!(near(&c.annots[1], &turned) && near(&c.annots[2], &turned), "turned with its page: {:?} vs {:?}", c.annots[1].kind, turned.kind);
-        // Scales stay with their page, its region turned with it (blank, its copy can't be told from another blank page: none).
+        // Scales stay with their page, its region turned with it, and its copy (found by its stamps) has them too.
         let f90 = |p| crate::annot::turn_point(p, 90, vec2(600.0, 400.0));
         let region90 = Rect::from_two_pos(f90(region.min), f90(region.max));
-        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (0, None)]);
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (2, Some(region90)), (0, None)]);
 
         // A page inserted from another export: its stamp is left as it is, and stays through an export.
         let b_annots = vec![annot(0, Kind::Rect { rect: rect.translate(vec2(100.0, 300.0)) })];
@@ -1742,6 +1742,43 @@ pub(crate) mod tests {
         doc.save_to_file(&f("scans_swapped.pdf")).unwrap();
         drop(doc);
         let c = carried(&f("scans_swapped.pdf"));
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
+
+        // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
+        let mut drawn = pdfium.create_new_pdf().unwrap();
+        for y in [100.0, 200.0] {
+            let mut page = drawn.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            for x in [50.0, 150.0] {
+                let obj = path_object(&drawn, &[pos2(x, y), pos2(x + 20.0, y)], false, Some(([0, 0, 0], 1.0)), None).unwrap();
+                page.objects_mut().add_path_object(obj).unwrap();
+            }
+            // A frame, so each form spans the same box.
+            let frame = path_object(&drawn, &[pos2(1.0, 1.0), pos2(399.0, 1.0), pos2(399.0, 299.0), pos2(1.0, 299.0)], true, Some(([0, 0, 0], 1.0)), None).unwrap();
+            page.objects_mut().add_path_object(frame).unwrap();
+            page.regenerate_content().unwrap();
+        }
+        let sheets: Vec<PdfPage> = drawn.pages().iter().collect();
+        let mut forms = pdfium.create_new_pdf().unwrap();
+        for from in &sheets {
+            let form = from.objects().copy_into_x_object_form_object(&mut forms).unwrap();
+            let mut page = forms.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+            page.objects_mut().add_object(form).unwrap();
+        }
+        forms.save_to_file(&f("forms.pdf")).unwrap();
+        drop(forms);
+        drop(sheets);
+        drop(drawn);
+        export(pdfium, &f("forms.pdf"), None, &f("forms_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        assert_eq!(carried(&f("forms_out.pdf")).scales, scales);
+        let mut doc = pdfium.load_pdf_from_file(&f("forms_out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("forms_out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("forms_swapped.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("forms_swapped.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
         std::fs::remove_dir_all(&dir).ok();
     }

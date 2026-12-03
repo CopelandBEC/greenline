@@ -57,26 +57,36 @@ pub struct PageAt {
     pub look: Option<u64>,
 }
 
-/// What a page is drawn with, to tell it again: each object's kind and place,
-/// an image's stored data, a text's text. 0: drawn with nothing (a blank page).
+/// What a page is drawn with, to tell it again: each object's kind and place
+/// (inside forms too, as CAD sheets often are), an image's stored data, a
+/// text's text. 0: drawn with nothing (a blank page).
 pub fn look(page: &PdfPage) -> u64 {
     let mut bytes = Vec::new();
     for o in page.objects().iter() {
-        bytes.push(o.object_type() as u8);
-        if let Ok(q) = o.bounds() {
-            let r = q.to_rect();
-            for v in [r.left(), r.bottom(), r.right(), r.top()] {
-                bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
-            }
-        }
-        if let Some(raw) = o.as_image_object().and_then(|im| im.get_raw_image_data().ok()) {
-            bytes.extend(crate::sidecar::fnv(&raw).to_le_bytes());
-        }
-        if let Some(t) = o.as_text_object() {
-            bytes.extend(t.text().as_bytes());
-        }
+        look_into(&o, &mut bytes, 0);
     }
     if bytes.is_empty() { 0 } else { crate::sidecar::fnv(&bytes).max(1) }
+}
+
+fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
+    bytes.push(o.object_type() as u8);
+    if let Ok(q) = o.bounds() {
+        let r = q.to_rect();
+        for v in [r.left(), r.bottom(), r.right(), r.top()] {
+            bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
+        }
+    }
+    if let Some(raw) = o.as_image_object().and_then(|im| im.get_raw_image_data().ok()) {
+        bytes.extend(crate::sidecar::fnv(&raw).to_le_bytes());
+    }
+    if let Some(t) = o.as_text_object() {
+        bytes.extend(t.text().as_bytes());
+    }
+    if let Some(form) = o.as_x_object_form_object().filter(|_| depth < 8) {
+        for inner in form.iter() {
+            look_into(&inner, bytes, depth + 1);
+        }
+    }
 }
 
 impl PageAt {
@@ -269,6 +279,13 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     };
     let mut out = Vec::new();
+    // Where each exported page's stamps are now: a page copied elsewhere has them there too.
+    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (k, a) in c.annots.iter().enumerate() {
+        for (pi, _) in at.get(&k).into_iter().flatten() {
+            went.entry(a.page).or_default().insert(*pi);
+        }
+    }
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
         for (pi, stamp) in at.get(&k).into_iter().flatten() {
             let Some(m) = maps.get(pi) else { continue };
@@ -305,8 +322,13 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     let n = sizes.len();
     let mut scales = Vec::new();
     for s in &c.scales {
-        // Where it was, if it's still there (without looking at every page of a big set); else wherever it went.
-        let to: Vec<usize> = if fits(s.page, s.page) { vec![s.page] } else { (0..n).filter(|&q| fits(s.page, q)).collect() };
+        // Where it was, if it's still there, and its copies (pages that have its
+        // stamps), without looking at every page of a big set; else wherever it went.
+        let to: Vec<usize> = if fits(s.page, s.page) {
+            std::iter::once(s.page).chain(went.get(&s.page).into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q)).collect()
+        } else {
+            (0..n).filter(|&q| fits(s.page, q)).collect()
+        };
         for pi in to {
             let mut t = s.clone();
             if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
