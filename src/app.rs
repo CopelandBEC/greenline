@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::proposals::{self, Proposals};
+use crate::quickbar::Action;
 use crate::render::{ExportMode, Layer, Req, Resp, Worker};
 use crate::sidecar;
 use crate::stamps;
@@ -636,6 +637,8 @@ pub struct App {
     edit_needs_focus: bool,
     goto: Option<String>,
     show_help: bool,
+    /// The window for picking "My toolbar" buttons.
+    customize_bar: bool,
     notice: Option<Notice>,
     /// Markups copied (Ctrl+C), with the text put on the clipboard for them.
     clip: Option<(String, Vec<Annot>)>,
@@ -824,6 +827,7 @@ impl App {
             edit_needs_focus: false,
             goto: None,
             show_help: false,
+            customize_bar: false,
             notice: None,
             clip: None,
             clip_steps: 0,
@@ -1564,7 +1568,7 @@ impl App {
             self.toast(format!("{name}: {} pages", self.pages.len()));
             return;
         }
-        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markups", self.pages.len()) } else { format!("{name}: {} pages", self.pages.len()) });
+        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) });
     }
 
     fn file_name(&self) -> String {
@@ -5469,6 +5473,210 @@ impl App {
         self.toast(msg + " · check them in the overview (O)");
     }
 
+    // -----------------------------------------------------------------------
+    // My toolbar
+
+    /// Pages a page button acts on: those picked in the overview, else the one in view.
+    fn action_pages(&self) -> Vec<usize> {
+        if self.overview && !self.page_sel.is_empty() {
+            self.page_sel.iter().copied().collect()
+        } else {
+            vec![self.current_page()]
+        }
+    }
+
+    fn action_tool(a: Action) -> Option<Tool> {
+        Some(match a {
+            Action::Select => Tool::Select,
+            Action::Callout => Tool::Callout,
+            Action::Text => Tool::Text,
+            Action::Cloud => Tool::Cloud,
+            Action::Rect => Tool::Rect,
+            Action::Ellipse => Tool::Ellipse,
+            Action::Highlight => Tool::Highlight,
+            Action::Arrow => Tool::Arrow,
+            Action::Line => Tool::Line,
+            Action::Pen => Tool::Pen,
+            Action::Polyline => Tool::Polyline,
+            Action::Polygon => Tool::Polygon,
+            Action::Length => Tool::Length,
+            Action::Area => Tool::Area,
+            Action::Erase => Tool::Erase,
+            Action::Snapshot => Tool::Snapshot,
+            _ => return None,
+        })
+    }
+
+    /// Whether the button shows as on (its tool or panel is).
+    fn action_on(&self, a: Action) -> bool {
+        match a {
+            Action::Stamps => self.show_stamps,
+            Action::Scale => self.scale_win.open,
+            Action::Split => self.other.is_some(),
+            Action::Overview => self.overview,
+            Action::Find => self.find.open,
+            _ => Self::action_tool(a).is_some_and(|t| t == self.tool),
+        }
+    }
+
+    fn action_enabled(&self, a: Action) -> bool {
+        let doc = !self.pages.is_empty();
+        let sel = !self.selected.is_empty();
+        let pages = doc && self.path.is_some() && !self.read_only;
+        match a {
+            Action::Undo => !self.undo.is_empty(),
+            Action::Redo => !self.redo.is_empty(),
+            Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::InsertPage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
+            Action::DeletePage => pages && self.pages.len() > 1,
+            Action::Export => self.path.is_some(),
+            Action::Stamps => true,
+            _ => doc,
+        }
+    }
+
+    fn run_action(&mut self, a: Action) {
+        if let Some(t) = Self::action_tool(a) {
+            if self.overview {
+                self.toggle_overview();
+            }
+            self.set_tool(t);
+            return;
+        }
+        match a {
+            Action::InsertImage => self.ask = Some(Pick::Picture),
+            Action::Stamps => self.toggle_right_panel(true),
+            Action::Scale => self.scale_win.open = !self.scale_win.open,
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::Flatten => self.set_flat(true),
+            Action::BringToFront => self.restack(Stack::Front),
+            Action::SendToBack => self.restack(Stack::Back),
+            Action::Group => self.group_selected(),
+            Action::Ungroup => self.ungroup_selected(),
+            Action::InsertPage => {
+                let last = *self.action_pages().last().unwrap_or(&0);
+                self.insert_blank(last, true);
+            }
+            Action::DeletePage => {
+                let pages = self.action_pages();
+                self.delete_pages(&pages);
+            }
+            Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => {
+                let deg = match a {
+                    Action::RotateClockwise => 90,
+                    Action::RotateCounterclockwise => -90,
+                    _ => 180,
+                };
+                let pages = self.action_pages();
+                self.rotate_pages(&pages, deg);
+            }
+            Action::Split => self.toggle_split(),
+            Action::Overview => self.toggle_overview(),
+            Action::FitWidth => self.fit_width(),
+            Action::FitPage => self.fit_page(),
+            Action::Find => {
+                self.find.open = true;
+                self.find.focus = true;
+            }
+            Action::Export => self.export(ExportMode::Flatten, false),
+            _ => {}
+        }
+    }
+
+    /// The row of buttons picked in "My toolbar…".
+    fn quick_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for a in self.prefs.toolbar.clone() {
+                if matches!(a, Action::Undo | Action::InsertPage | Action::Split | Action::Erase | Action::Flatten) {
+                    ui.separator();
+                }
+                let b = egui::Button::selectable(self.action_on(a), egui::RichText::new(a.icon()).size(16.0)).min_size(vec2(28.0, 26.0));
+                if ui.add_enabled(self.action_enabled(a), b).on_hover_text(a.name()).on_disabled_hover_text(a.name()).clicked() {
+                    self.run_action(a);
+                }
+            }
+            ui.separator();
+            if ui.small_button("✏").on_hover_text("Change this toolbar").clicked() {
+                self.customize_bar = true;
+            }
+        });
+    }
+
+    /// Picks and orders the buttons on "My toolbar".
+    fn customize_bar_win(&mut self, ctx: &egui::Context) {
+        if !self.customize_bar {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("My toolbar").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+            ui.label("Buttons for the tools and actions you use most, in a row under the main toolbar. Page buttons act on the page in view (or the pages picked in the overview).");
+            ui.separator();
+            let mut bar = self.prefs.toolbar.clone();
+            ui.columns(2, |cols| {
+                cols[0].strong("On the bar");
+                if bar.is_empty() {
+                    cols[0].weak("Nothing yet: add from the list, or start with a suggested set.");
+                    if cols[0].button("Use the suggested set").clicked() {
+                        bar = crate::quickbar::STARTER.to_vec();
+                    }
+                }
+                egui::ScrollArea::vertical().id_salt("bar-on").max_height(380.0).show(&mut cols[0], |ui| {
+                    let mut change: Option<(usize, i32)> = None;
+                    let n = bar.len();
+                    for (i, a) in bar.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Earlier").clicked() {
+                                change = Some((i, -1));
+                            }
+                            if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Later").clicked() {
+                                change = Some((i, 1));
+                            }
+                            if ui.small_button("✖").on_hover_text("Take off the bar").clicked() {
+                                change = Some((i, 0));
+                            }
+                            ui.label(format!("{}  {}", a.icon(), a.name()));
+                        });
+                    }
+                    match change {
+                        Some((i, 0)) => {
+                            bar.remove(i);
+                        }
+                        Some((i, d)) => bar.swap(i, (i as i32 + d) as usize),
+                        None => {}
+                    }
+                });
+                cols[1].strong("Add");
+                egui::ScrollArea::vertical().id_salt("bar-all").max_height(380.0).show(&mut cols[1], |ui| {
+                    for a in Action::ALL {
+                        if bar.contains(&a) {
+                            continue;
+                        }
+                        if ui.button(format!("{}  {}", a.icon(), a.name())).clicked() {
+                            bar.push(a);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off (the bar hides)").clicked() {
+                    bar.clear();
+                }
+                if ui.button("Done").clicked() {
+                    self.customize_bar = false;
+                }
+            });
+            if bar != self.prefs.toolbar {
+                self.prefs.toolbar = bar;
+                self.prefs_dirty = true;
+            }
+        });
+        if !open {
+            self.customize_bar = false;
+        }
+    }
+
     fn toggle_right_panel(&mut self, stamps: bool) {
         self.show_review = false;
         if stamps {
@@ -5969,6 +6177,11 @@ impl App {
                     self.show_review = !self.show_review;
                     ui.close();
                 }
+                ui.separator();
+                if ui.selectable_label(!self.prefs.toolbar.is_empty(), "My toolbar…").on_hover_text("A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page").clicked() {
+                    self.customize_bar = true;
+                    ui.close();
+                }
             });
             // The active tool labels its menu, so what clicks will draw stays in sight.
             let label = match self.tool {
@@ -6321,7 +6534,7 @@ impl App {
                             self.scale_win.open = true;
                         }
                         ui.separator();
-                        ui.label(format!("{} markups", self.annots.len()));
+                        ui.label(match self.annots.len() { 1 => "1 markup".to_string(), n => format!("{n} markups") });
                         ui.separator();
                         if self.selected.len() > 1 {
                             ui.label(format!("{} selected", self.selected.len()));
@@ -7716,6 +7929,9 @@ impl eframe::App for App {
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         self.relabel_proposals();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if !self.prefs.toolbar.is_empty() {
+            egui::Panel::top("quickbar").show(ui, |ui| self.quick_bar(ui));
+        }
         if self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         }
@@ -7831,6 +8047,7 @@ impl eframe::App for App {
         self.page_op();
         self.finish_page_drag(&ctx);
         self.help(&ctx);
+        self.customize_bar_win(&ctx);
         self.notice(&ctx, now);
         self.request_all_renders(&ctx, now);
         self.show_dialog(&ctx, frame);
@@ -10446,6 +10663,35 @@ mod tests {
         assert_eq!(app.pages, sizes);
         let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
         assert_eq!(a, pos2(10.0, 20.0));
+    }
+
+    #[test]
+    fn my_toolbar_buttons_pick_tools_and_act_on_pages() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0), vec2(800.0, 600.0), vec2(600.0, 800.0)]);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        assert!(!app.action_enabled(Action::Undo) && !app.action_enabled(Action::Flatten));
+        app.run_action(Action::Cloud);
+        assert_eq!(app.tool, Tool::Cloud);
+        assert!(app.action_on(Action::Cloud) && !app.action_on(Action::Pen));
+        // Page buttons act on the pages picked in the overview.
+        app.overview = true;
+        app.page_sel = [1].into_iter().collect();
+        app.run_action(Action::RotateClockwise);
+        assert_eq!(app.layout.as_ref().unwrap().pages[1].rotate, 90);
+        assert_eq!(app.pages[1], vec2(600.0, 800.0));
+        app.run_action(Action::InsertPage);
+        assert_eq!(app.pages.len(), 4, "a blank page after the picked one");
+        app.page_sel = [2].into_iter().collect();
+        app.run_action(Action::DeletePage);
+        assert_eq!(app.pages.len(), 3);
+        assert!(app.action_enabled(Action::Undo));
+        app.run_action(Action::Undo);
+        app.run_action(Action::Undo);
+        app.run_action(Action::Undo);
+        assert_eq!(app.pages[1], vec2(800.0, 600.0), "each a step of its own");
+        // Picking a tool from the bar leaves the overview for the sheets.
+        app.run_action(Action::Pen);
+        assert!(!app.overview && app.tool == Tool::Pen);
     }
 
     #[test]

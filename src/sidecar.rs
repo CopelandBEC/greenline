@@ -96,6 +96,9 @@ pub struct Prefs {
     pub units: Units,
     /// Shared folder of Bluebeam line type (.blx) and hatch (.bhx) files, e.g. a firm's standards.
     pub pattern_dir: Option<PathBuf>,
+    /// "My toolbar": the buttons picked for it, in order (empty: not shown).
+    #[serde(deserialize_with = "crate::quickbar::lenient")]
+    pub toolbar: Vec<crate::quickbar::Action>,
 }
 
 impl Default for Prefs {
@@ -109,6 +112,7 @@ impl Default for Prefs {
             theme: egui::ThemePreference::System,
             units: Units::Imperial,
             pattern_dir: None,
+            toolbar: Vec::new(),
         }
     }
 }

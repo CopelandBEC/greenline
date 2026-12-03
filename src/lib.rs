@@ -13,6 +13,7 @@ pub mod pages;
 pub mod patterns;
 pub mod pdf;
 pub mod proposals;
+pub mod quickbar;
 pub mod render;
 pub mod sidecar;
 pub mod stamps;
