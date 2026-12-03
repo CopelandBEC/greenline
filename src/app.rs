@@ -2162,6 +2162,22 @@ impl App {
         (0..self.pages.len()).find(|&i| self.page_doc_rect(i).contains(d))
     }
 
+    /// The page whose markup (or the selected one's handle) is under `screen`,
+    /// even off the sheet (a note running past its edge, a markup dragged off
+    /// it); else the page under `screen`, if any.
+    fn markup_page_at(&self, screen: Pos2) -> Option<usize> {
+        let direct = self.page_at(screen);
+        if self.tool == Tool::Select && self.placing.is_none() {
+            for i in direct.into_iter().chain(self.visible_pages()) {
+                let p = self.screen_to_page(i, screen);
+                if self.hit_handle(i, p).is_some() || self.hit(i, p).is_some() {
+                    return Some(i);
+                }
+            }
+        }
+        direct
+    }
+
     fn visible_pages(&self) -> Vec<usize> {
         let top = self.offset.y;
         let bottom = top + self.canvas.height() / self.zoom;
@@ -3898,7 +3914,7 @@ impl App {
         } else if resp.hovered() {
             let icon = match self.tool {
                 Tool::Select => {
-                    let over = hover.and_then(|h| self.page_at(h).map(|pg| (pg, self.screen_to_page(pg, h))));
+                    let over = hover.and_then(|h| self.markup_page_at(h).map(|pg| (pg, self.screen_to_page(pg, h))));
                     match over {
                         Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
@@ -3920,7 +3936,7 @@ impl App {
             self.drag = Drag::Ignore;
             return;
         }
-        let Some(page) = self.page_at(start) else {
+        let Some(page) = self.markup_page_at(start) else {
             self.drag = Drag::Pan;
             return;
         };
@@ -4055,7 +4071,7 @@ impl App {
         if was_editing {
             self.commit_edit();
         }
-        let Some(page) = self.page_at(screen) else {
+        let Some(page) = self.markup_page_at(screen) else {
             if !was_editing && !mods.add {
                 self.selected.clear();
             }
@@ -7967,6 +7983,23 @@ mod tests {
         app.begin_drag(from, false, mods);
         app.update_drag(to, to - from);
         app.end_drag();
+    }
+
+    #[test]
+    fn markups_off_the_sheet_can_be_picked_and_moved_back() {
+        let mut app = app();
+        let a = rect(&mut app, 650.0, 100.0);
+        let at = app.page_to_screen(0, pos2(700.0, 102.0));
+        assert!(app.page_at(at).is_none(), "off the sheet");
+        app.click(at, false, PLAIN);
+        assert_eq!(app.selected, vec![a]);
+        let to = app.page_to_screen(0, pos2(300.0, 102.0));
+        drag(&mut app, at, to, PLAIN);
+        assert!((app.find(a).unwrap().bounds().min.x - 248.0).abs() < 0.01, "{:?}", app.find(a).unwrap().bounds());
+        // Empty space off the sheet still pans.
+        let empty = app.page_to_screen(0, pos2(900.0, 500.0));
+        app.begin_drag(empty, false, PLAIN);
+        assert!(matches!(app.drag, Drag::Pan));
     }
 
     #[test]
