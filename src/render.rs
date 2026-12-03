@@ -179,6 +179,8 @@ fn run(
     let mut thumbs = Thumbs::default();
     // Fonts for flattened markups' text, loaded once per document (each load adds to it).
     let mut text_fonts: HashMap<u64, TextFonts> = HashMap::new();
+    // Declared after `docs` too: closed before them.
+    let mut flat_pages = FlatPages::default();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // Thumbnails and a search take turns.
     let mut thumb_turn = false;
@@ -211,6 +213,7 @@ fn run(
             Req::Relayout { from, generation, path, layout } => {
                 loaded.forget(from);
                 thumbs.forget(from);
+                flat_pages.forget(from);
                 docs.remove(&from);
                 text_fonts.remove(&from);
                 let _ = thumbs_tx.send(Msg::Close { generation: from });
@@ -246,7 +249,7 @@ fn run(
                     loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 } else {
                     let fonts = text_fonts.entry(generation).or_insert_with(|| TextFonts::for_doc(d));
-                    loaded.get_mut(d, generation, page).and_then(|p| Ok((render_with_flat(d, p, &flat, fonts, scale, origin, size)?, vec2(p.width().value, p.height().value))))
+                    flat_pages.get(d, fonts, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 };
                 match rendered {
                     Ok((image, page_size)) => {
@@ -311,6 +314,7 @@ fn run(
                 let _ = thumbs_tx.send(Msg::Close { generation });
                 loaded.forget(generation);
                 thumbs.forget(generation);
+                flat_pages.forget(generation);
                 docs.remove(&generation);
                 text_fonts.remove(&generation);
                 continue;
@@ -476,23 +480,52 @@ pub fn render_region(doc: &PdfDocument, page: usize, scale: f32, origin: [i32; 2
     render_page_region(&doc.pages().get(page as PdfPageIndex)?, scale, origin, size)
 }
 
-/// Renders as `render_page_region` does, with `flat` (flattened markups and erased
-/// areas) on the sheet: added to the page's objects for the render and taken off
-/// again, its content never rewritten, so the PDF's own comments stay over them
-/// as they do in an export.
-fn render_with_flat<'a>(doc: &mut PdfDocument<'a>, p: &mut PdfPage<'a>, flat: &[Annot], fonts: &mut TextFonts, scale: f32, origin: [i32; 2], size: [usize; 2]) -> anyhow::Result<egui::ColorImage> {
+/// Page `page` of `doc` loaded afresh with `flat` (flattened markups and erased
+/// areas) added to its objects, on the sheet; its content is never rewritten, so
+/// the document stays as it was and the PDF's own comments draw over them, as in
+/// an export. Closing it lets everything they took (decoded images too) go.
+fn page_with_flat<'a>(doc: &mut PdfDocument<'a>, page: usize, flat: &[Annot], fonts: &mut TextFonts) -> anyhow::Result<PdfPage<'a>> {
+    let mut p = doc.pages().get(page as PdfPageIndex)?;
     p.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-    let before = p.objects().len();
     let images = load_images(flat)?;
     let mut images = Images { src: &images, scaled: HashMap::new(), opaque: HashMap::new() };
-    let m = ViewToUser::for_page(p)?;
-    let added = flat.iter().try_for_each(|a| emit_prims(doc, p.objects_mut(), &m, a.prims(), fonts, &mut images));
-    let image = added.and_then(|_| render_page_region(p, scale, origin, size));
-    while p.objects().len() > before {
-        let last = p.objects().len() - 1;
-        p.objects_mut().remove_object_at_index(last)?;
+    let m = ViewToUser::for_page(&p)?;
+    for a in flat {
+        emit_prims(doc, p.objects_mut(), &m, a.prims(), fonts, &mut images)?;
     }
-    image
+    Ok(p)
+}
+
+/// Pages with flattened markups on them (`page_with_flat`), by generation, page and
+/// `flat_key`: made once for a set of them and drawn from at any scale or tile,
+/// so rendering again adds nothing; a few kept, the oldest closed.
+#[derive(Default)]
+struct FlatPages<'a> {
+    pages: Vec<((u64, usize, u64), PdfPage<'a>)>,
+}
+
+const FLAT_PAGES: usize = 2;
+
+impl<'a> FlatPages<'a> {
+    fn get(&mut self, doc: &mut PdfDocument<'a>, fonts: &mut TextFonts, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
+        if let Some(i) = self.pages.iter().position(|(k, _)| *k == key) {
+            let e = self.pages.remove(i);
+            self.pages.push(e);
+        } else {
+            // The page's earlier set of them is done with.
+            self.pages.retain(|(k, _)| (k.0, k.1) != (key.0, key.1));
+            let p = page_with_flat(doc, key.1, flat, fonts)?;
+            if self.pages.len() >= FLAT_PAGES {
+                self.pages.remove(0);
+            }
+            self.pages.push((key, p));
+        }
+        Ok(&self.pages.last().unwrap().1)
+    }
+
+    fn forget(&mut self, generation: u64) {
+        self.pages.retain(|(k, _)| k.0 != generation);
+    }
 }
 
 /// Renders the region `origin..origin+size` (pixels) of `p` drawn at `scale` px/pt.
@@ -548,11 +581,6 @@ impl<'a> Loaded<'a> {
             self.pages.push((key, p));
         }
         Ok(&self.pages.last().unwrap().1)
-    }
-
-    fn get_mut(&mut self, doc: &PdfDocument<'a>, generation: u64, page: usize) -> anyhow::Result<&mut PdfPage<'a>> {
-        self.get(doc, generation, page)?;
-        Ok(&mut self.pages.last_mut().unwrap().1)
     }
 
     fn forget(&mut self, generation: u64) {
@@ -1941,7 +1969,7 @@ pub(crate) mod tests {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
         let mut doc = pdfium.load_pdf_from_byte_slice(&data, None).unwrap();
-        let mut page = doc.pages().get(0).unwrap();
+        let page = doc.pages().get(0).unwrap();
         let mut erase = annot(0, Kind::Poly { pts: vec![pos2(0.0, 0.0), pos2(300.0, 0.0), pos2(300.0, 200.0), pos2(0.0, 200.0)], closed: true });
         erase.style.flat = true;
         erase.style.erase = true;
@@ -1951,15 +1979,27 @@ pub(crate) mod tests {
         assert_eq!(at(&plain, 200, 150), egui::Color32::BLACK, "the sheet");
         assert!(at(&plain, 90, 75).r() > 200 && at(&plain, 90, 75).g() < 50, "the comment");
         let mut fonts = TextFonts::for_doc(&mut doc);
+        let mut flat_pages = FlatPages::default();
         for _ in 0..2 {
-            let img = render_with_flat(&mut doc, &mut page, std::slice::from_ref(&erase), &mut fonts, 1.0, [0, 0], [1000, 1400]).unwrap();
+            // Made once for this set, drawn from again: nothing more added.
+            let p = flat_pages.get(&mut doc, &mut fonts, (1, 0, 7), std::slice::from_ref(&erase)).unwrap();
+            assert_eq!(p.objects().len(), objects + 1);
+            let img = render_page_region(p, 1.0, [0, 0], [1000, 1400]).unwrap();
             assert_eq!(at(&img, 200, 150), egui::Color32::WHITE, "erased");
             let c = at(&img, 90, 75);
             assert!(c.r() > 200 && c.g() < 50, "the comment stays over the erasure: {c:?}");
-            assert_eq!(page.objects().len(), objects, "taken off the page again");
         }
+        assert_eq!(flat_pages.pages.len(), 1);
+        // Another set for the page: the old one closed.
+        flat_pages.get(&mut doc, &mut fonts, (1, 0, 9), &[]).unwrap();
+        assert_eq!(flat_pages.pages.len(), 1);
+        drop(flat_pages);
+        assert_eq!(page.objects().len(), objects, "the page as loaded otherwise untouched");
         let after = render_page_region(&page, 1.0, [0, 0], [1000, 1400]).unwrap();
-        assert_eq!(at(&after, 200, 150), egui::Color32::BLACK, "the page itself untouched");
+        assert_eq!(at(&after, 200, 150), egui::Color32::BLACK);
+        drop(page);
+        let fresh = doc.pages().get(0).unwrap();
+        assert_eq!(fresh.objects().len(), objects, "nor written into the document");
     }
 }
 
