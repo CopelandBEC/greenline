@@ -221,6 +221,7 @@ struct Parked {
     scales: Vec<Scale>,
     layout: Option<Layout>,
     scale_found: HashMap<usize, Vec<(String, f64)>>,
+    scale_found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     scale_asked: HashSet<usize>,
     find: Find,
     find_from: usize,
@@ -460,6 +461,8 @@ struct ScaleWin {
     calib_text: String,
     /// Scales written on each page, from its text.
     found: HashMap<usize, Vec<(String, f64)>>,
+    /// The same, each with where it's written, for checking regions.
+    found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     asked: HashSet<usize>,
 }
 
@@ -898,6 +901,7 @@ impl App {
         swap(&mut self.scales, &mut p.scales);
         swap(&mut self.layout, &mut p.layout);
         swap(&mut self.scale_win.found, &mut p.scale_found);
+        swap(&mut self.scale_win.found_at, &mut p.scale_found_at);
         swap(&mut self.scale_win.asked, &mut p.scale_asked);
         swap(&mut self.find, &mut p.find);
         swap(&mut self.find_from, &mut p.find_from);
@@ -2062,8 +2066,9 @@ impl App {
                     self.find.more |= more;
                     self.on_found(page, hits);
                 }
-                Resp::PageText { generation, page, text } if generation == self.generation => {
+                Resp::PageText { generation, page, text, runs } if generation == self.generation => {
                     self.scale_win.found.insert(page, measure::find_scales(&text));
+                    self.scale_win.found_at.insert(page, measure::find_scales_at(&runs));
                 }
                 _ => {}
             }
@@ -4380,6 +4385,8 @@ impl App {
         let mut open = true;
         let mut apply: Option<(f64, String)> = None;
         let mut remove = None;
+        let mut show = None;
+        let mut fix: Option<(usize, f64, String)> = None;
         let mut copy_all = false;
         egui::Window::new("Scale").open(&mut open).resizable(false).default_pos(self.canvas.right_top() + vec2(-330.0, 20.0)).show(ctx, |ui| {
             ui.set_max_width(300.0);
@@ -4400,6 +4407,19 @@ impl App {
                     }
                 });
             });
+            let found_at = self.scale_win.found_at.get(&page).cloned().unwrap_or_default();
+            // A new region: the scales written inside it first (a detail's title says its scale).
+            let inside = target.map(|r| measure::written_in(&found_at, r)).unwrap_or_default();
+            if !inside.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Written inside it:");
+                    for (label, ratio) in &inside {
+                        if ui.button(egui::RichText::new(label).strong()).on_hover_text("Written inside this region. Use it for the region").clicked() {
+                            apply = Some((Scale::from_ratio(page, None, *ratio, label).per_pt, label.clone()));
+                        }
+                    }
+                });
+            }
             let found = self.scale_win.found.get(&page).cloned().unwrap_or_default();
             if !found.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -4455,14 +4475,31 @@ impl App {
                     self.scale_win.target = None;
                 }
             });
-            let regions: Vec<(usize, String)> = self.scales.iter().enumerate().filter(|(_, s)| s.page == page && s.region.is_some()).map(|(i, s)| (i, s.label.clone())).collect();
-            for (n, (i, label)) in regions.iter().enumerate() {
+            let regions: Vec<(usize, Scale)> = self.scales.iter().enumerate().filter(|(_, s)| s.page == page && s.region.is_some()).map(|(i, s)| (i, s.clone())).collect();
+            for (n, (i, s)) in regions.iter().enumerate() {
+                let r = s.region.unwrap_or(Rect::NOTHING);
                 ui.horizontal(|ui| {
-                    ui.label(format!("Region {}: {label}", n + 1));
+                    ui.label(format!("Region {}: {}", n + 1, s.label));
+                    if ui.small_button("Show").on_hover_text("Zoom to this region: measurements inside it use its scale").clicked() {
+                        show = Some(r);
+                    }
                     if ui.small_button("Remove").clicked() {
                         remove = Some(*i);
                     }
                 });
+                // A region set at one scale round a detail whose title says another.
+                let written = measure::region_mismatch(s, &found_at);
+                if !written.is_empty() {
+                    let names: Vec<&str> = written.iter().map(|(l, _)| l.as_str()).collect();
+                    ui.colored_label(Color32::from_rgb(230, 120, 0), format!("⚠ Written inside region {}: {}. Measurements there use {}.", n + 1, names.join(", "), s.label));
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, ratio) in &written {
+                            if ui.small_button(format!("Use {label} for region {}", n + 1)).clicked() {
+                                fix = Some((*i, *ratio, label.clone()));
+                            }
+                        }
+                    });
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -4500,6 +4537,18 @@ impl App {
             self.snapshot();
             self.scales.remove(i);
             self.changed();
+        }
+        if let Some(r) = show {
+            self.zoom_to(page, r);
+        }
+        if let Some((i, ratio, label)) = fix {
+            if i < self.scales.len() {
+                self.snapshot();
+                let s = &mut self.scales[i];
+                *s = Scale::from_ratio(s.page, s.region, ratio, &label);
+                self.changed();
+                self.toast(format!("Region scale now {label}"));
+            }
         }
         if copy_all {
             if let Some(s) = self.scales.iter().find(|s| s.page == page && s.region.is_none()).cloned() {
@@ -5941,6 +5990,8 @@ impl App {
         follow(&mut self.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
         follow(&mut self.thumbs, |k| to(*k));
         follow(&mut self.scale_win.found, |k| to(*k));
+        // Where it's written moves with its page.
+        follow(&mut self.scale_win.found_at, |k| to(*k));
         self.scale_win.asked = self.scale_win.found.keys().copied().collect();
         self.failed = self.failed.iter().filter_map(|&p| to(p)).collect();
         self.page_sel = self.page_sel.iter().filter_map(|&p| to(p)).collect();

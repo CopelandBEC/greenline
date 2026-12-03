@@ -73,7 +73,8 @@ pub enum Resp {
     RenderFailed { generation: u64, view: u64, page: usize, layer: Layer, error: String },
     /// Output path and the number of characters that had no font.
     Exported(Result<(PathBuf, usize), String>),
-    PageText { generation: u64, page: usize, text: String },
+    /// The page's text, and its runs (one line in one font) with their boxes in view points.
+    PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
     /// A smaller copy written (its path and what was done), or why not.
@@ -239,8 +240,15 @@ fn run(
             }
             Req::PageText { generation, page } => {
                 let Some(d) = docs.get(&generation) else { continue };
-                let text = loaded.get(d, generation, page).ok().and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default();
-                Resp::PageText { generation, page, text }
+                let p = loaded.get(d, generation, page).ok();
+                let text = p.and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default();
+                let runs = p
+                    .and_then(|p| crate::pdf::text_runs(p).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (egui::Rect::from_min_max(pos2(r.rect[0] as f32, r.rect[1] as f32), pos2(r.rect[2] as f32, r.rect[3] as f32)), r.text))
+                    .collect();
+                Resp::PageText { generation, page, text, runs }
             }
             Req::Search { generation, id, mut pages, query } => {
                 let Some(d) = docs.get(&generation) else { continue };
