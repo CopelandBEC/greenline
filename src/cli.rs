@@ -195,7 +195,11 @@ impl Doc {
         let path = dunce::canonicalize(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let (annots, scales, pages) = match sidecar::load(&path)? {
             Some(s) => (s.annots, s.scales, s.pages),
-            None => (Vec::new(), Vec::new(), None),
+            // No markups of its own: those an editable export carries, as the app takes them in.
+            None => match crate::pdf::pdfium().ok().and_then(|p| crate::pages::carried(p, &crate::pages::Held::open(&path).ok()?)) {
+                Some(c) => (c.annots, c.scales, None),
+                None => (Vec::new(), Vec::new(), None),
+            },
         };
         Ok(Self { path, annots, scales, pages })
     }
@@ -596,7 +600,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
         }
         "export" => {
             let mode = if a.has("editable") { ExportMode::Editable } else { ExportMode::Flatten };
-            let (all, _) = markups(doc, a.has("proposals"), units)?;
+            let (all, scales) = markups(doc, a.has("proposals"), units)?;
             let annots: Vec<Annot> = all.into_iter().map(|(x, _)| x).filter(|x| x.text_size().is_none() || !x.text().trim().is_empty()).collect();
             let stem = doc.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
             let suffix = if mode == ExportMode::Editable { "_markup_editable" } else { "_markup" };
@@ -604,7 +608,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
             not_source(&out, &doc.path)?;
             let author = a.get("author").map(str::to_string).unwrap_or_else(|| "Greenline".into());
             let images = render::load_images(&annots)?;
-            let missing = render::export(pdfium, &doc.path, doc.pages.as_ref(), &out, &annots, &images, mode, &author)?;
+            let missing = render::export(pdfium, &doc.path, doc.pages.as_ref(), &out, &annots, &images, mode, &author, &scales)?;
             Ok(json!({ "file": out, "markups": annots.len(), "characters_without_font": missing }))
         }
         "shrink" => {

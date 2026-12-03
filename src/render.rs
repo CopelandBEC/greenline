@@ -38,8 +38,9 @@ pub struct Keep {
 }
 
 pub enum Req {
-    /// Open `path`, arranged as `layout` (`pages::open`).
-    Open { generation: u64, path: PathBuf, layout: Option<Layout> },
+    /// Open `path`, arranged as `layout` (`pages::open`). With `restore`, the
+    /// markups it carries (an editable export's, `carry`) come back with it.
+    Open { generation: u64, path: PathBuf, layout: Option<Layout>, restore: bool },
     /// The document open as `from` arranged anew: it's `generation` from now on.
     Relayout { from: u64, generation: u64, path: PathBuf, layout: Option<Layout> },
     /// Keep a copy of a PDF to insert pages from, and read its page sizes.
@@ -50,7 +51,7 @@ pub enum Req {
     /// with `flat` (the page's flattened markups and erased areas) on the sheet, under the PDF's own
     /// comments as in an export; `flat_key` names that set, and comes back with the render.
     Render { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], size: [usize; 2], layer: Layer, flat: Vec<Annot>, flat_key: u64 },
-    Export { src: PathBuf, layout: Option<Layout>, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String },
+    Export { src: PathBuf, layout: Option<Layout>, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String, scales: Vec<crate::measure::Scale> },
     /// A page's text, for the scales written on it.
     PageText { generation: u64, page: usize },
     /// Write a new PDF of `pages` blank pages, `size` points each.
@@ -68,7 +69,7 @@ pub enum Req {
 
 pub enum Resp {
     /// Its pages' sizes, and how many the source PDF has.
-    Opened { generation: u64, pages: Vec<Vec2>, source: usize },
+    Opened { generation: u64, pages: Vec<Vec2>, source: usize, carried: Option<crate::carry::Carried> },
     /// Arranged anew (`Req::Relayout`): its pages' sizes.
     Relaid { generation: u64, pages: Vec<Vec2> },
     /// Couldn't be arranged anew (the PDF can't be read now): nothing of it is open.
@@ -196,18 +197,19 @@ fn run(
         }
         let Some(req) = next_request(&mut queue, &keep, &mut thumb_turn) else { continue };
         let resp = match req {
-            Req::Open { generation, path, layout } => {
+            Req::Open { generation, path, layout, restore } => {
                 let source = || pdfium.load_pdf_from_file(&path, None).map(|d| d.pages().len() as usize).map_err(|e| anyhow::anyhow!("{e:?}"));
                 let held = crate::pages::Held::open(&path);
                 match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
                     Ok((pages, d, held)) => {
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
+                        let carried = if restore { crate::pages::carried(pdfium, &held) } else { None };
                         docs.insert(generation, d);
                         sources.insert(generation, (held, layout.clone()));
                         // Before the viewer hears of it, so its thumbnails find it.
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
-                        Resp::Opened { generation, pages, source }
+                        Resp::Opened { generation, pages, source, carried }
                     }
                     Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
                 }
@@ -333,9 +335,9 @@ fn run(
             }
             Req::Create { path, size, pages } => Resp::Created(create_blank(pdfium, &path, size, pages).map(|_| path).map_err(|e| e.to_string())),
             Req::Shrink { src, layout, out, dpi } => Resp::Shrunk(shrink(pdfium, &src, layout.as_ref(), &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),
-            Req::Export { src, layout, out, annots, mode, author } => Resp::Exported(
+            Req::Export { src, layout, out, annots, mode, author, scales } => Resp::Exported(
                 load_images(&annots)
-                    .and_then(|images| export(pdfium, &src, layout.as_ref(), &out, &annots, &images, mode, &author))
+                    .and_then(|images| export(pdfium, &src, layout.as_ref(), &out, &annots, &images, mode, &author, &scales))
                     .map(|n| (out, n))
                     .map_err(|e| e.to_string()),
             ),
@@ -1015,7 +1017,7 @@ fn emit_prims<'a>(
 /// A flattened copy of `src` with `annots` drawn in, for the command line's renders.
 pub fn flatten(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, annots: &[Annot]) -> anyhow::Result<usize> {
     let images = load_images(annots)?;
-    export(pdfium, src, layout, out, annots, &images, ExportMode::Flatten, "Greenline")
+    export(pdfium, src, layout, out, annots, &images, ExportMode::Flatten, "Greenline", &[])
 }
 
 /// Writes `annots` onto a copy of `src` (its pages arranged as `layout`) and saves it to `out`. Returns how many
@@ -1031,13 +1033,14 @@ pub fn export(
     images: &HashMap<String, image::RgbaImage>,
     mode: ExportMode,
     author: &str,
+    scales: &[crate::measure::Scale],
 ) -> anyhow::Result<usize> {
     // Unique per process and export so concurrent exports can't share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let arranged = out.with_extension(format!("pdf.{}-{seq}.arranged", std::process::id()));
     let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, &arranged)?;
-    let written = write_export(doc, out, annots, images, mode, author, seq);
+    let written = write_export(doc, out, annots, images, mode, author, scales, seq);
     if let Some(a) = arranged {
         let _ = std::fs::remove_file(a);
     }
@@ -1045,10 +1048,21 @@ pub fn export(
 }
 
 /// `export`'s work on the document opened for it (let go before the arranged copy it was read from is removed).
-fn write_export(mut doc: PdfDocument, out: &Path, annots: &[Annot], images: &HashMap<String, image::RgbaImage>, mode: ExportMode, author: &str, seq: u64) -> anyhow::Result<usize> {
+#[allow(clippy::too_many_arguments)]
+fn write_export(mut doc: PdfDocument, out: &Path, annots: &[Annot], images: &HashMap<String, image::RgbaImage>, mode: ExportMode, author: &str, scales: &[crate::measure::Scale], seq: u64) -> anyhow::Result<usize> {
+    // Markups an earlier editable export of this file carried are ours to
+    // write again (or not), never to keep as well.
+    crate::carry::remove(&mut doc)?;
+    // The stamps made on each page, in order, by the markup each is named for.
+    let mut stamps: Vec<(usize, Vec<String>)> = Vec::new();
+    let n = doc.pages().len();
+    // The markups an editable export carries (`carry`), by index into `annots`: those it makes stamps of.
+    let carried: Vec<usize> = match mode {
+        ExportMode::Editable => (0..annots.len()).filter(|&i| !annots[i].style.flat && (annots[i].page as PdfPageIndex) < n).collect(),
+        ExportMode::Flatten => Vec::new(),
+    };
     let mut fonts = TextFonts::for_doc(&mut doc);
     let mut images = Images { src: images, scaled: HashMap::new(), opaque: HashMap::new() };
-    let n = doc.pages().len();
 
     let mut pages: Vec<usize> = annots.iter().map(|a| a.page).collect();
     pages.sort();
@@ -1063,38 +1077,59 @@ fn write_export(mut doc: PdfDocument, out: &Path, annots: &[Annot], images: &Has
         let m = ViewToUser::for_page(&page)?;
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
-        let on_page = annots.iter().filter(|a| a.page == pi);
-        for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
+        let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
+        for (i, a) in on_page.clone().filter(|(_, a)| a.style.flat).chain(on_page.filter(|(_, a)| !a.style.flat)) {
             match mode {
                 _ if a.style.flat => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Flatten => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Editable => {
-                    let b = a.bounds().expand(a.width + 2.0);
-                    let corners = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()].map(|p| m.map(p));
-                    let (mut lo, mut hi) = (corners[0], corners[0]);
-                    for c in &corners[1..] {
-                        lo = lo.min(*c);
-                        hi = hi.max(*c);
-                    }
                     let mut stamp = page.annotations_mut().create_stamp_annotation()?;
-                    stamp.set_bounds(PdfRect::new(PdfPoints::new(lo.y), PdfPoints::new(lo.x), PdfPoints::new(hi.y), PdfPoints::new(hi.x)))?;
+                    stamp.set_bounds(stamp_bounds(a, &m))?;
                     stamp.set_creator(author)?;
                     stamp.set_is_printed(true)?;
                     stamp.set_contents(a.label().trim())?;
                     emit_prims(&mut doc, stamp.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?;
+                    // Named for where its markup is in the carried list (ids needn't be unique: proposals').
+                    let name = crate::carry::name(carried.iter().position(|&c| c == i).unwrap_or(usize::MAX));
+                    match stamps.last_mut() {
+                        Some((p, names)) if *p == pi => names.push(name),
+                        _ => stamps.push((pi, vec![name])),
+                    }
                 }
             }
         }
         page.regenerate_content()?;
     }
+    // The markups go along, to come back as markups when the file is opened again.
+    if !carried.is_empty() {
+        let carried: Vec<Annot> = carried.iter().map(|&i| annots[i].clone()).collect();
+        crate::carry::attach(&mut doc, &carried, scales)?;
+    }
 
     let tmp = out.with_extension(format!("pdf.{}-{seq}.part", std::process::id()));
-    let saved = doc.save_to_file(&tmp).map_err(anyhow::Error::from).and_then(|_| Ok(std::fs::rename(&tmp, out)?));
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    // PDFium's wrapper can't name an annotation: the stamps are named in a second pass, written to `named`.
+    let named = out.with_extension(format!("pdf.{}-{seq}.named", std::process::id()));
+    let saved = doc
+        .save_to_file(&tmp)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| if stamps.is_empty() { Ok(&tmp) } else { crate::pages::name_stamps(&tmp, &named, &stamps).map(|_| &named) })
+        .and_then(|f| Ok(std::fs::rename(f, out)?));
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&named);
     saved?;
     Ok(fonts.missing)
+}
+
+/// The rectangle (PDF user space) an editable export's stamp for `a` takes.
+pub fn stamp_bounds(a: &Annot, m: &ViewToUser) -> PdfRect {
+    let b = a.bounds().expand(a.width + 2.0);
+    let corners = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()].map(|p| m.map(p));
+    let (mut lo, mut hi) = (corners[0], corners[0]);
+    for c in &corners[1..] {
+        lo = lo.min(*c);
+        hi = hi.max(*c);
+    }
+    PdfRect::new(PdfPoints::new(lo.y), PdfPoints::new(lo.x), PdfPoints::new(hi.y), PdfPoints::new(hi.x))
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,7 +1458,7 @@ pub(crate) mod tests {
             annots.push(annot(p, Kind::Text { pos: pos2(40.0, 200.0), box_w: 300.0, text: "WWWWWWWWWWWWWWWWWW".into(), size: 14.0 }));
         }
         for mode in [ExportMode::Flatten, ExportMode::Editable] {
-        export(pdfium, &src, None, &out, &annots, &HashMap::new(), mode, "test").unwrap();
+        export(pdfium, &src, None, &out, &annots, &HashMap::new(), mode, "test", &[]).unwrap();
 
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         for p in 0..4 {
@@ -1450,6 +1485,84 @@ pub(crate) mod tests {
             assert!(ink(50, 250, 230, 280) < 10, "page {p}: ink below text line");
         }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An editable export opened again gives its markups back: from the file
+    /// alone (`carry`), where its stamps are now (one moved, one deleted in
+    /// another app), with those stamps left out of the page as shown. Exporting
+    /// it again writes its markups once, and a flattened export carries none.
+    #[test]
+    fn editable_export_carries_its_markups() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-carry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out, moved, again, flat) = (dir.join("src.pdf"), dir.join("out.pdf"), dir.join("moved.pdf"), dir.join("again.pdf"), dir.join("flat.pdf"));
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for r in [PdfPageRenderRotation::None, PdfPageRenderRotation::Degrees90] {
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+            page.set_rotation(r);
+        }
+        doc.save_to_file(&src).unwrap();
+        drop(doc);
+
+        let rect = Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0));
+        let mut annots = vec![
+            annot(0, Kind::Highlight { rect }),
+            annot(0, Kind::Text { pos: pos2(40.0, 200.0), box_w: 300.0, text: "Check flashing".into(), size: 14.0 }),
+            annot(1, Kind::Rect { rect }),
+            annot(1, Kind::Rect { rect: rect.translate(vec2(0.0, 200.0)) }),
+        ];
+        // Ids needn't be unique (proposals'), and a flattened one is burned in, not carried.
+        annots[1].id = 7;
+        annots[2].id = 7;
+        annots[3].style.flat = true;
+        let named = |doc: &PdfDocument, page: usize| -> Vec<String> { doc.pages().get(page as PdfPageIndex).unwrap().annotations().iter().filter_map(|a| a.name()).collect() };
+
+        export(pdfium, &src, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let held = crate::pages::Held::open(&out).unwrap();
+        let c = crate::pages::carried(pdfium, &held).expect("carried markups");
+        assert_eq!(c.annots.len(), 3);
+        for (got, want) in c.annots.iter().zip(&annots) {
+            assert_eq!((got.page, got.id), (want.page, want.id));
+            assert!((got.bounds().center() - want.bounds().center()).length() < 0.01, "{:?} vs {:?}", got.kind, want.kind);
+        }
+        // As shown: the stamps are left out (the markups are drawn instead).
+        let shown = crate::pages::open(pdfium, &out, None).unwrap();
+        assert_eq!((named(&shown, 0).len(), named(&shown, 1).len()), (0, 0));
+        drop(shown);
+
+        // Moved and deleted elsewhere.
+        let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+        assert_eq!(named(&doc, 0), ["greenline:0", "greenline:1"]);
+        {
+            let mut page = doc.pages().get(0).unwrap();
+            let annots = page.annotations_mut();
+            let mut first = annots.get(0).unwrap();
+            let b = first.bounds().unwrap();
+            first.set_bounds(PdfRect::new(b.bottom(), b.left() + PdfPoints::new(20.0), b.top(), b.right() + PdfPoints::new(20.0))).unwrap();
+            let second = annots.get(1).unwrap();
+            annots.delete_annotation(second).unwrap();
+        }
+        doc.save_to_file(&moved).unwrap();
+        drop(doc);
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&moved).unwrap()).unwrap();
+        assert_eq!(c.annots.len(), 2, "the deleted one is gone");
+        let d = c.annots[0].bounds().center() - annots[0].bounds().center();
+        assert!((d - vec2(20.0, 0.0)).length() < 0.01, "moved with its stamp: {d:?}");
+        assert!((c.annots[1].bounds().center() - annots[2].bounds().center()).length() < 0.01, "on the turned page too");
+
+        // Exported again from the export: its markups once, not twice.
+        export(pdfium, &out, None, &again, &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let doc = pdfium.load_pdf_from_file(&again, None).unwrap();
+        assert_eq!((named(&doc, 0).len(), named(&doc, 1).len()), (2, 1));
+        assert_eq!(doc.attachments().iter().filter(|a| a.name() == crate::carry::MARKUPS).count(), 1);
+        drop(doc);
+        export(pdfium, &out, None, &flat, &annots, &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
+        let doc = pdfium.load_pdf_from_file(&flat, None).unwrap();
+        assert!(!crate::carry::carries(&doc) && named(&doc, 0).is_empty(), "a flattened export carries nothing");
+        drop(doc);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1480,7 +1593,7 @@ pub(crate) mod tests {
             annots.push(annot(p, Kind::Image { rect, image: "ab.png".into(), name: "Seal".into() }));
         }
         for mode in [ExportMode::Flatten, ExportMode::Editable] {
-            export(pdfium, &src, None, &out, &annots, &images, mode, "test").unwrap();
+            export(pdfium, &src, None, &out, &annots, &images, mode, "test", &[]).unwrap();
             let size = std::fs::metadata(&out).unwrap().len();
             assert!(size < 40_000, "{mode:?}: image stored uncompressed? {size} bytes");
             let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
@@ -1501,7 +1614,7 @@ pub(crate) mod tests {
             }
         }
         let missing = annot(0, Kind::Image { rect, image: "ab.png".into(), name: "Seal".into() });
-        assert!(export(pdfium, &src, None, &out, &[missing], &HashMap::new(), ExportMode::Flatten, "test").is_err(), "missing image must fail");
+        assert!(export(pdfium, &src, None, &out, &[missing], &HashMap::new(), ExportMode::Flatten, "test", &[]).is_err(), "missing image must fail");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1528,7 +1641,7 @@ pub(crate) mod tests {
         let images = HashMap::from([("photo.jpg".to_string(), photo)]);
         let rect = Rect::from_min_max(pos2(50.0, 100.0), pos2(350.0, 300.0));
         let a = annot(0, Kind::Image { rect, image: "photo.jpg".into(), name: "Site photo".into() });
-        export(pdfium, &src, None, &out, &[a], &images, ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &[a], &images, ExportMode::Flatten, "test", &[]).unwrap();
         let size = std::fs::metadata(&out).unwrap().len();
         assert!(size < 400_000, "a photo stored as pixels? {size} bytes");
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
@@ -1693,7 +1806,7 @@ pub(crate) mod tests {
         ];
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\"")];
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
-        export(pdfium, &src, None, &out, &annots, &HashMap::new(), ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &annots, &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
         let text = page.text().unwrap().all();
@@ -1723,7 +1836,7 @@ pub(crate) mod tests {
         let poly = annot(0, Kind::Poly { pts: vec![pos2(50.0, 400.0), pos2(350.0, 400.0), pos2(200.0, 550.0)], closed: false });
         let mut hatched = annot(0, Kind::Rect { rect: egui::Rect::from_min_max(pos2(20.0, 280.0), pos2(380.0, 380.0)) });
         hatched.style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches()[2].clone()), scale: 1.0 });
-        export(pdfium, &src, None, &out, &[cloud, poly, hatched], &HashMap::new(), ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &[cloud, poly, hatched], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let img = render_region(&doc, 0, 1.0, [0, 0], [400, 600]).unwrap();
         let px = |x: usize, y: usize| img.pixels[y * 400 + x];
@@ -1741,7 +1854,7 @@ pub(crate) mod tests {
         dotted.style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types()[1].clone()));
         assert!(dotted.prims().len() > 2000, "{}", dotted.prims().len());
         let t = std::time::Instant::now();
-        export(pdfium, &src, None, &out, &[dotted], &HashMap::new(), ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &[dotted], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
         assert!(t.elapsed().as_secs_f32() < 2.0, "{:?}", t.elapsed());
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         assert!(doc.pages().get(0).unwrap().objects().len() < 5);
@@ -1858,7 +1971,7 @@ pub(crate) mod tests {
         b.style.bold = true;
         let mut i = annot(0, Kind::Text { pos: pos2(40.0, 140.0), box_w: 300.0, text: "Italic note".into(), size: 14.0 });
         i.style.italic = true;
-        export(pdfium, &src, None, &out, &[b, i], &HashMap::new(), ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &[b, i], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
         let fonts: Vec<String> = page.objects().iter().filter_map(|o| o.as_text_object().map(|t| t.font().name())).collect();
@@ -1870,7 +1983,7 @@ pub(crate) mod tests {
         let mut f = vec![crate::annot::Fmt::default(); 13];
         f[5..8].iter_mut().for_each(|x| x.bold = true);
         w.style.set_fmts(&f);
-        export(pdfium, &src, None, &out, &[w], &HashMap::new(), ExportMode::Flatten, "test").unwrap();
+        export(pdfium, &src, None, &out, &[w], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
         let runs: Vec<(String, String)> = page.objects().iter().filter_map(|o| o.as_text_object().map(|t| (t.text(), t.font().name()))).collect();
@@ -1951,7 +2064,7 @@ pub(crate) mod tests {
         let (src, out) = (dir.join("src.pdf"), dir.join("out.pdf"));
         std::fs::write(&src, &data).unwrap();
         let note = annot(0, Kind::Text { pos: pos2(300.0, 300.0), box_w: 400.0, text: "Δ ≥ 5\u{a0}mm, ⌀ 25 ☐ ok".into(), size: 20.0 });
-        assert_eq!(export(pdfium, &src, None, &out, &[note], &HashMap::new(), ExportMode::Flatten, "test").unwrap(), 0);
+        assert_eq!(export(pdfium, &src, None, &out, &[note], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap(), 0);
 
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
@@ -2070,7 +2183,7 @@ mod sample {
         ];
         for (mode, out) in [(ExportMode::Flatten, out.clone()), (ExportMode::Editable, src.with_file_name("sample_markup_editable.pdf"))] {
             let t = std::time::Instant::now();
-            export(pdfium, &src, None, &out, &annots, &HashMap::new(), mode, "test").unwrap();
+            export(pdfium, &src, None, &out, &annots, &HashMap::new(), mode, "test", &[]).unwrap();
             eprintln!("{mode:?}: exported {} in {:?}", out.display(), t.elapsed());
         }
     }
@@ -2186,7 +2299,7 @@ mod open_bench {
         let w = Worker::spawn(egui::Context::default()).unwrap();
         for (round, generation) in [("first open", 1u64), ("re-open", 2)] {
             let t = Instant::now();
-            w.send(Req::Open { generation, path: src.clone(), layout: None });
+            w.send(Req::Open { generation, path: src.clone(), layout: None, restore: false });
             let pages = loop {
                 match w.rx.recv().unwrap() {
                     Resp::Opened { pages, .. } => break pages,

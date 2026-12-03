@@ -252,7 +252,16 @@ impl Held {
         Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf() })
     }
 
+    /// The document as Greenline shows it: stamps standing for markups it
+    /// carries (`carry`) left out, as the markups are drawn instead.
     fn load<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
+        let doc = self.load_whole(pdfium)?;
+        crate::carry::strip(&doc)?;
+        Ok(doc)
+    }
+
+    /// The document as the file has it.
+    fn load_whole<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
         let len = self.file.metadata()?.len();
         pdfium.load_pdf_from_reader(At { file: self.file.clone(), pos: 0, len }, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))
     }
@@ -286,6 +295,11 @@ impl std::io::Seek for At {
         self.pos = pos.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"))?;
         Ok(self.pos)
     }
+}
+
+/// The markups the held file carries (`carry::read`), if any.
+pub fn carried(pdfium: &Pdfium, src: &Held) -> Option<crate::carry::Carried> {
+    crate::carry::read(&src.load_whole(pdfium).ok()?)
 }
 
 /// `open`, with inserted PDFs kept in `files`.
@@ -422,9 +436,10 @@ pub fn bind(lib: &Path) -> Result<Pdfium, PdfiumError> {
 /// copy): pages are moved, not copied as `open` does, so the PDF's own links
 /// and bookmarks to them still lead there. Arranged, it's read from a file
 /// written at `tmp`, returned for removing once the document is let go.
+/// Markups it carries stay as they are (`carry`): an export takes them out itself.
 pub fn open_to_write<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, tmp: &Path) -> anyhow::Result<(PdfDocument<'a>, Option<PathBuf>)> {
     match layout.filter(|l| fingerprint(Some(l)) != 0) {
-        None => Ok((open(pdfium, src, None)?, None)),
+        None => Ok((Held::open(src)?.load_whole(pdfium)?, None)),
         Some(l) => {
             arrange_file(src, l, tmp, &dir()).inspect_err(|_| {
                 let _ = std::fs::remove_file(tmp);
@@ -562,6 +577,44 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
         let now = unsafe { b.FPDFPage_GetRotation(page) }.max(0);
         unsafe { b.FPDFPage_SetRotation(page, (now + (p.rotate / 90) as c_int) % 4) };
         unsafe { b.FPDF_ClosePage(page) };
+    }
+    let mut sink = Box::new(Sink { write: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: std::io::BufWriter::new(std::fs::File::create(out)?), failed: false });
+    let saved = b.is_true(unsafe { b.FPDF_SaveAsCopy(doc.1, &mut sink.write, 0) });
+    let flushed = std::io::Write::flush(&mut sink.out);
+    if !saved || sink.failed {
+        anyhow::bail!("couldn't write {}", out.display());
+    }
+    flushed?;
+    Ok(())
+}
+
+/// Copies the PDF at `src` to `out` with the last annotations of pages named:
+/// for each `(page, names)`, the page's last `names.len()` annotations (an
+/// export's stamps, just added) get those names (`/NM`) in order.
+pub fn name_stamps(src: &Path, out: &Path, stamps: &[(usize, Vec<String>)]) -> anyhow::Result<()> {
+    let b: &dyn PdfiumLibraryBindings = RAW.get().map(|b| b.as_ref()).ok_or_else(|| anyhow::anyhow!("PDFium isn't loaded"))?;
+    let doc = raw_open(b, src).ok_or_else(|| anyhow::anyhow!("{}: couldn't read it", src.display()))?;
+    for (pi, names) in stamps {
+        let page = unsafe { b.FPDF_LoadPage(doc.1, *pi as std::ffi::c_int) };
+        if page.is_null() {
+            anyhow::bail!("couldn't name the stamps on page {}", pi + 1);
+        }
+        let count = unsafe { b.FPDFPage_GetAnnotCount(page) }.max(0) as usize;
+        let first = count.saturating_sub(names.len());
+        let mut ok = count >= names.len();
+        for (k, name) in names.iter().enumerate().take(count - first) {
+            let annot = unsafe { b.FPDFPage_GetAnnot(page, (first + k) as std::ffi::c_int) };
+            if annot.is_null() {
+                ok = false;
+                continue;
+            }
+            ok &= b.is_true(unsafe { b.FPDFAnnot_SetStringValue_str(annot, "NM", name) });
+            unsafe { b.FPDFPage_CloseAnnot(annot) };
+        }
+        unsafe { b.FPDF_ClosePage(page) };
+        if !ok {
+            anyhow::bail!("couldn't name the stamps on page {}", pi + 1);
+        }
     }
     let mut sink = Box::new(Sink { write: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: std::io::BufWriter::new(std::fs::File::create(out)?), failed: false });
     let saved = b.is_true(unsafe { b.FPDF_SaveAsCopy(doc.1, &mut sink.write, 0) });

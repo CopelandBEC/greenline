@@ -31,7 +31,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Goes into every key: a change to how thumbnails are made starts afresh.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The cache is trimmed to three quarters of this, oldest used first, when it grows past it.
 const CAP: u64 = 160 << 20;
