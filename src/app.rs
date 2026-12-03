@@ -625,6 +625,8 @@ pub struct App {
     notice: Option<Notice>,
     /// Markups copied (Ctrl+C), with the text put on the clipboard for them.
     clip: Option<(String, Vec<Annot>)>,
+    /// Pastes of them made beside where they were, each a step further on.
+    clip_steps: u32,
 
     library: stamps::Library,
     /// Library images as textures, by stored name; `tex_failed` ones won't load.
@@ -801,6 +803,7 @@ impl App {
             show_help: false,
             notice: None,
             clip: None,
+            clip_steps: 0,
             library: stamps::Library::default(),
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
@@ -3368,10 +3371,30 @@ impl App {
         ctx.copy_text(text.clone());
         let n = copies.len();
         self.clip = Some((text, copies));
+        self.clip_steps = 0;
         if cut {
             self.delete_selected();
         }
-        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+    }
+
+    /// Ctrl+Shift+V: markups copied here go back where they were on their page,
+    /// onto the page under the pointer (else the one in view); copied from
+    /// several pages, each onto its own. Text from elsewhere pastes as with Ctrl+V.
+    fn paste_in_place(&mut self, text: String, at: Option<Pos2>) {
+        if !self.clip.as_ref().is_some_and(|c| c.0 == text) {
+            return self.paste(text, at);
+        }
+        self.commit_edit();
+        if let Some(p) = at {
+            self.activate_pane_at(p);
+        }
+        let Some((_, copies)) = self.clip.clone() else { return };
+        let one_page = copies.iter().all(|a| a.page == copies[0].page);
+        let page = at.filter(|p| self.canvas.contains(*p)).and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
+        self.add_copies(copies, one_page.then_some(page), Vec2::ZERO);
+        let n = self.selected.len();
+        self.toast(format!("Pasted {n} markup{} in place", if n == 1 { "" } else { "s" }));
     }
 
     /// Ctrl+V: markups copied here go where the pointer is (top left at it),
@@ -3391,11 +3414,10 @@ impl App {
             match target {
                 Some((page, p)) if one_page => self.add_copies(copies, Some(page), p - bb.min),
                 _ => {
-                    let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
-                    // Each paste a step further on, so they don't stack.
-                    if let Some(c) = self.clip.as_mut() {
-                        c.1.iter_mut().for_each(|a| a.translate_whole(d));
-                    }
+                    // Each paste a step further on, so they don't stack (the copies
+                    // themselves stay where they were, for pasting in place).
+                    self.clip_steps += 1;
+                    let d = vec2(12.0, 12.0) / self.zoom.max(0.1) * self.clip_steps as f32;
                     self.add_copies(copies, None, d);
                 }
             }
@@ -3553,7 +3575,14 @@ impl App {
                 match e {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
-                    egui::Event::Paste(text) => self.paste(text, at),
+                    // Ctrl+Shift+V: in place, where they were copied from.
+                    egui::Event::Paste(text) => {
+                        if ctx.input(|i| i.modifiers.shift) {
+                            self.paste_in_place(text, at);
+                        } else {
+                            self.paste(text, at);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -7031,6 +7060,7 @@ impl App {
                     ("Arrange ⏷ (toolbar)", "Align the selected markups' left, center, right, top, middle or bottom edges (one on its own, or one group: to the page), or center them on the page"),
                     ("Del", "Delete selection   ·   Ctrl+D duplicate"),
                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste markups (pasted where the pointer is, also into another tab); text copied from another program pastes as a note"),
+                    ("Ctrl+Shift+V", "Paste in place: the markups where they were copied from, on the page under the pointer"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
                     ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
@@ -9007,6 +9037,29 @@ mod tests {
         let Kind::Text { pos, size, .. } = a.kind else { panic!() };
         let first_line_mid = pos + vec2(annot::pad(size), annot::pad(size) + annot::line_h(size) / 2.0);
         assert!((first_line_mid - at).length() < 0.01);
+    }
+
+    #[test]
+    fn paste_in_place_lands_where_they_were_copied_from() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.pages = vec![vec2(600.0, 800.0), vec2(600.0, 800.0)];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 2000.0));
+        let a = rect(&mut app, 100.0, 100.0);
+        app.selected = vec![a];
+        app.copy_selection(&ctx, false);
+        let text = app.clip.clone().unwrap().0;
+        let bb = app.find(a).unwrap().bounds();
+        // A step-beside paste first doesn't move where "in place" is.
+        app.paste(text.clone(), None);
+        // Onto the second page, under the pointer: same spot on that page.
+        let at = app.page_to_screen(1, pos2(400.0, 500.0));
+        app.paste_in_place(text, Some(at));
+        let b = app.find(app.selected[0]).unwrap();
+        assert_eq!(b.page, 1);
+        assert!((b.bounds().min - bb.min).length() < 0.01, "{:?} vs {:?}", b.bounds(), bb);
     }
 
     #[test]
