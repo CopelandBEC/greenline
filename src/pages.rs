@@ -257,9 +257,27 @@ fn turned(r: PdfPageRenderRotation, degrees: u16) -> PdfPageRenderRotation {
     }
 }
 
+/// `open`, for drawing just page `page` of the arrangement: only that page turned
+/// as the layout says (turning every turned page costs time on a big set).
+pub fn open_page<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, page: usize) -> anyhow::Result<PdfDocument<'a>> {
+    open_page_in(pdfium, src, layout, page, &dir())
+}
+
+fn open_page_in<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, page: usize, files_dir: &Path) -> anyhow::Result<PdfDocument<'a>> {
+    let doc = arrange_in(pdfium, src, layout, files_dir)?;
+    if let Some(l) = layout {
+        turn_pages_where(&doc, l, |t| t == page)?;
+    }
+    Ok(doc)
+}
+
 /// Turns the arranged pages of `doc` as `layout` says (counted as arranged).
 fn turn_pages(doc: &PdfDocument, layout: &Layout) -> anyhow::Result<()> {
-    for (t, p) in layout.pages.iter().enumerate().filter(|(_, p)| p.rotate % 360 != 0) {
+    turn_pages_where(doc, layout, |_| true)
+}
+
+fn turn_pages_where(doc: &PdfDocument, layout: &Layout, only: impl Fn(usize) -> bool) -> anyhow::Result<()> {
+    for (t, p) in layout.pages.iter().enumerate().filter(|(t, p)| p.rotate % 360 != 0 && only(*t)) {
         if let Ok(mut page) = doc.pages().get(t as PdfPageIndex) {
             let r = turned(page.rotation()?, p.rotate);
             page.set_rotation(r);
@@ -698,6 +716,9 @@ mod tests {
         let doc = open_in(pdfium, &src, Some(&l), &dir).unwrap();
         assert_eq!(sizes(&doc), [(100.0, 200.0), (400.0, 300.0)]);
         drop(doc);
+        // Opened for drawing one page: that one turned, no other.
+        assert_eq!(sizes(&open_page_in(pdfium, &src, Some(&l), 1, &dir).unwrap()), [(100.0, 200.0), (400.0, 300.0)]);
+        assert_eq!(sizes(&open_page_in(pdfium, &src, Some(&l), 0, &dir).unwrap()), [(100.0, 200.0), (300.0, 400.0)]);
         // Moved and turned, and written out: the same.
         let l = move_pages(&rotate_pages(&Layout::identity(2), &[0], 180), &[1], 0);
         let l = rotate_pages(&l, &[0], -90);

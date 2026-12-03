@@ -179,8 +179,8 @@ fn run(
     let mut thumbs = Thumbs::default();
     // Declared after `docs` too: closed before them.
     let mut flat_pages = FlatPages::default();
-    // Where each document comes from, to open it again with flattened markups on a page.
-    let mut sources: HashMap<u64, (PathBuf, Option<crate::pages::Layout>)> = HashMap::new();
+    // Where each document comes from (and the file as it was then), to open it again with flattened markups on a page.
+    let mut sources: HashMap<u64, (PathBuf, Option<Layout>, Option<FileId>)> = HashMap::new();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // Thumbnails and a search take turns.
     let mut thumb_turn = false;
@@ -203,7 +203,7 @@ fn run(
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
                         docs.insert(generation, d);
-                        sources.insert(generation, (path.clone(), layout.clone()));
+                        sources.insert(generation, (path.clone(), layout.clone(), FileId::of(&path)));
                         // Before the viewer hears of it, so its thumbnails find it.
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Opened { generation, pages, source }
@@ -221,7 +221,7 @@ fn run(
                 match crate::pages::open(pdfium, &path, layout.as_ref()).and_then(|d| Ok((page_sizes(&d)?, d))) {
                     Ok((pages, d)) => {
                         docs.insert(generation, d);
-                        sources.insert(generation, (path.clone(), layout.clone()));
+                        sources.insert(generation, (path.clone(), layout.clone(), FileId::of(&path)));
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Relaid { generation, pages }
                     }
@@ -250,9 +250,16 @@ fn run(
                 let rendered = if flat.is_empty() {
                     loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 } else {
-                    let open = || {
-                        let (path, layout) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
-                        crate::pages::open(pdfium, path, layout.as_ref())
+                    let open = || -> anyhow::Result<(PdfDocument, usize)> {
+                        let (path, layout, id) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
+                        if id.is_some() && FileId::of(path) == *id {
+                            return Ok((crate::pages::open_page(pdfium, path, layout.as_ref(), page)?, page));
+                        }
+                        // The file has been replaced since: the page as shown (from the worker's own copy),
+                        // in a document of its own, rather than another version of it.
+                        let mut copy = pdfium.create_new_pdf()?;
+                        copy.pages_mut().copy_page_from_document(d, page as PdfPageIndex, 0)?;
+                        Ok((copy, 0))
                     };
                     flat_pages.get(open, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 };
@@ -487,13 +494,14 @@ pub fn render_region(doc: &PdfDocument, page: usize, scale: f32, origin: [i32; 2
 
 /// Page `page` of `doc` with `flat` (flattened markups and erased areas) on the
 /// sheet: `doc` is the document opened again just for this (as the worker opened
-/// it, so its hidden layers, form fields and the rest draw just as they do), with
+/// it, so its hidden layers, form fields and the rest draw just as they do; `page`
+/// counted in it), with
 /// them added to the page's objects (never written into its content), so the PDF's
 /// own comments draw over them as in an export. Everything they take (fonts, images
 /// and their masks) is that document's, let go with it; the worker's own copy is
 /// never touched. A markup whose picture can't be read is left out (it's missing
 /// on the canvas too).
-fn page_with_flat<'a>(mut doc: PdfDocument<'a>, page: usize, flat: &[Annot]) -> anyhow::Result<FlatPage<'a>> {
+fn page_with_flat<'a>((mut doc, page): (PdfDocument<'a>, usize), flat: &[Annot]) -> anyhow::Result<FlatPage<'a>> {
     let mut fonts = TextFonts::for_doc(&mut doc);
     let mut pictures = HashMap::new();
     for a in flat {
@@ -515,6 +523,17 @@ fn page_with_flat<'a>(mut doc: PdfDocument<'a>, page: usize, flat: &[Annot]) -> 
     Ok(FlatPage { page: p, _doc: doc })
 }
 
+/// A file as it was when opened (size and last change), to tell whether it's been replaced since.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileId(u64, std::time::SystemTime);
+
+impl FileId {
+    fn of(path: &Path) -> Option<FileId> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(FileId(m.len(), m.modified().ok()?))
+    }
+}
+
 /// A page with flattened markups on it, and the copy of the document it's in.
 struct FlatPage<'a> {
     // Before the document: a page closes before its document.
@@ -534,14 +553,14 @@ const FLAT_PAGES: usize = 3;
 
 impl<'a> FlatPages<'a> {
     /// `open` opens the page's document again, when this set isn't kept.
-    fn get(&mut self, open: impl FnOnce() -> anyhow::Result<PdfDocument<'a>>, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
+    fn get(&mut self, open: impl FnOnce() -> anyhow::Result<(PdfDocument<'a>, usize)>, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
         if let Some(i) = self.pages.iter().position(|(k, _)| *k == key) {
             let e = self.pages.remove(i);
             self.pages.push(e);
         } else {
             // The page's earlier set of them is done with.
             self.pages.retain(|(k, _)| (k.0, k.1) != (key.0, key.1));
-            let p = page_with_flat(open()?, key.1, flat)?;
+            let p = page_with_flat(open()?, flat)?;
             if self.pages.len() >= FLAT_PAGES {
                 self.pages.remove(0);
             }
@@ -2002,8 +2021,9 @@ pub(crate) mod tests {
 
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
-        let open = || pdfium.load_pdf_from_byte_slice(&data, None).map_err(|e| anyhow::anyhow!("{e:?}"));
-        let doc = open().unwrap();
+        let load = || pdfium.load_pdf_from_byte_slice(&data, None).map_err(|e| anyhow::anyhow!("{e:?}"));
+        let open = || load().map(|d| (d, 0));
+        let doc = load().unwrap();
         let page = doc.pages().get(0).unwrap();
         let mut erase = annot(0, Kind::Poly { pts: vec![pos2(0.0, 0.0), pos2(300.0, 0.0), pos2(300.0, 200.0), pos2(0.0, 200.0)], closed: true });
         erase.style.flat = true;
