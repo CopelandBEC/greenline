@@ -629,6 +629,8 @@ pub struct App {
     clip: Option<(String, Vec<Annot>)>,
     /// Pastes of them made beside where they were, each a step further on.
     clip_steps: u32,
+    /// A tab dragged down onto a split-screen pane (its index, where dropped).
+    tab_to_pane: Option<(usize, Pos2)>,
 
     library: stamps::Library,
     /// Library images as textures, by stored name; `tex_failed` ones won't load.
@@ -807,6 +809,7 @@ impl App {
             notice: None,
             clip: None,
             clip_steps: 0,
+            tab_to_pane: None,
             library: stamps::Library::default(),
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
@@ -1365,6 +1368,15 @@ impl App {
                 // Where a dragged tab would land: before the first tab whose middle is right of the pointer.
                 let Some(from) = dragging.or(dropped) else { return };
                 let Some(p) = ui.input(|i| i.pointer.interact_pos()) else { return };
+                // Dragged down onto a pane of the split screen: shown there.
+                if p.y > ui.clip_rect().bottom() + 8.0 && self.other.is_some() {
+                    if dropped.is_some() {
+                        self.tab_to_pane = Some((from, p));
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    return;
+                }
                 let slot = spans.iter().filter(|s| s.center().x < p.x).count();
                 // Counted with the dragged tab taken out.
                 let to = if slot > from { slot - 1 } else { slot };
@@ -2649,6 +2661,29 @@ impl App {
         let other = self.with_other(|o| o.canvas).is_some_and(|r| r.contains(pos));
         if other && !self.canvas.contains(pos) && !self.overview {
             self.activate_other();
+        }
+    }
+
+    /// The strip over a split screen: each pane's document by its left edge,
+    /// and ⇄ between them to swap the two sides.
+    fn split_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        let mid = bar.center().x.round();
+        let mine = self.file_name();
+        let other = self.with_other(|a| a.file_name()).unwrap_or_default();
+        let (left_name, right_name) = if self.active_left { (mine, other) } else { (other, mine) };
+        ui.painter_at(bar).rect_filled(bar, 0.0, ui.visuals().panel_fill);
+        let accent = crate::theme::accent(ui.visuals());
+        let weak = ui.visuals().weak_text_color();
+        let font = FontId::proportional(12.5);
+        let halves = [(bar.min.x + 8.0, mid - 22.0, left_name, self.active_left), (mid + 26.0, bar.max.x - 4.0, right_name, !self.active_left)];
+        for (x0, x1, name, active) in halves {
+            let p = ui.painter_at(Rect::from_x_y_ranges(x0..=x1, bar.y_range()));
+            p.text(pos2(x0, bar.center().y), Align2::LEFT_CENTER, name, font.clone(), if active { accent } else { weak });
+        }
+        let b = Rect::from_center_size(pos2(mid, bar.center().y), vec2(36.0, 20.0));
+        let r = ui.put(b, egui::Button::new("⇄").small()).on_hover_text("Swap the two sides (or drag a tab onto a side to show it there)");
+        if r.clicked() {
+            self.active_left = !self.active_left;
         }
     }
 
@@ -7497,6 +7532,14 @@ impl eframe::App for App {
         } else {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.max_rect();
+            // Split screen: each pane's document named over it, and a button to swap them.
+            let full = if self.other.is_some() {
+                let bar = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 22.0));
+                self.split_bar(ui, bar);
+                Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max)
+            } else {
+                full
+            };
             // Split screen: the active pane and the other, each with an id by its side.
             let (left, right) = if self.other.is_some() {
                 let mid = (full.center().x).round();
@@ -7504,6 +7547,18 @@ impl eframe::App for App {
             } else {
                 (full, None)
             };
+            // A tab dropped on a pane: that pane shows it.
+            if let Some((i, at)) = self.tab_to_pane.take() {
+                if let Some(right) = right {
+                    let other_rect = if self.active_left { right } else { left };
+                    if other_rect.contains(at) {
+                        self.activate_other();
+                    }
+                    if i < self.tabs.len() && i != self.cur_tab {
+                        self.switch_tab(i);
+                    }
+                }
+            }
             let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
             // Pointing into the other pane (a press, a scroll or a zoom) makes it the active one.
             if let Some(right) = right {
