@@ -44,10 +44,6 @@ pub struct Carried {
     /// Each page as exported, for stamps on a page turned since.
     #[serde(default)]
     pub pages: Vec<PageAt>,
-    /// Each markup's stamp as exported (PDF user space: left, bottom, right, top),
-    /// to tell how far it was moved since.
-    #[serde(default)]
-    pub rects: Vec<[f32; 4]>,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -55,6 +51,25 @@ pub struct Carried {
 pub struct PageAt {
     pub rotate: u16,
     pub size: [f32; 2],
+    /// How many objects it's drawn with, for a page with scales: with its
+    /// size, how its scales find it again (pages can be moved elsewhere).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<usize>,
+}
+
+impl PageAt {
+    /// Its size unturned.
+    fn upright(&self) -> egui::Vec2 {
+        upright(egui::vec2(self.size[0], self.size[1]), self.rotate)
+    }
+}
+
+fn upright(size: egui::Vec2, rotate: u16) -> egui::Vec2 {
+    if rotate % 180 == 90 {
+        egui::vec2(size.y, size.x)
+    } else {
+        size
+    }
 }
 
 /// A new export's token: no two exports share one.
@@ -223,6 +238,7 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             }
         }
     }
+    let sizes: Vec<egui::Vec2> = crate::render::page_sizes(doc).ok()?;
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     // How far each page has turned since (degrees), and the size it had.
     let turned = |page: usize, pi: usize| -> Option<(i32, egui::Vec2)> {
@@ -231,20 +247,19 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     };
     let mut out = Vec::new();
-    // Where each exported page's stamps are now (a page copied elsewhere: more than one).
-    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
-    for (k, a) in c.annots.iter().enumerate() {
+    for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
         for (pi, stamp) in at.get(&k).into_iter().flatten() {
-            went.entry(a.page).or_default().insert(*pi);
-            let Some(m) = maps.get(pi).filter(|_| usable(a)) else { continue };
+            let Some(m) = maps.get(pi) else { continue };
             let mut b = a.clone();
-            // Its page turned since: turned with it, about the page as it was.
+            // Where its stamp's center was shown (the center of what it was made
+            // from), on its page turned as this one is now.
+            let mut was = a.bounds().center();
             if let Some((d, size)) = turned(a.page, *pi) {
                 b.turn(d, size);
+                was = crate::annot::turn_point(was, d, size);
             }
-            // Moved since: by as far as its stamp was (a page's turn doesn't move a stamp in user space).
-            let was = c.rects.get(k).map_or_else(|| crate::render::stamp_bounds(&b, m), |r| PdfRect::new(PdfPoints::new(r[1]), PdfPoints::new(r[0]), PdfPoints::new(r[3]), PdfPoints::new(r[2])));
-            let d = m.unmap(center(stamp)) - m.unmap(center(&was));
+            // Shown elsewhere now (moved, perhaps to another page): it goes along.
+            let d = m.unmap(center(stamp)) - was;
             if d.length() > 0.01 {
                 b.translate_whole(d);
             }
@@ -252,19 +267,29 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             out.push(b);
         }
     }
-    // Scales go where their page's stamps went. A page with no stamps can be
-    // told only while no page has gone elsewhere; otherwise its scale is let go
-    // rather than put on the wrong sheet.
-    let n = doc.pages().len() as usize;
-    let unmoved = n == c.pages.len() && went.iter().all(|(p, to)| to.len() == 1 && to.contains(p));
+    // Scales stay with their page, found again by its size and how many objects
+    // it's drawn with: where it was, or else the one other page like it. With
+    // none, or several, it's let go rather than put on the wrong sheet.
+    let mut objects: HashMap<usize, usize> = HashMap::new();
+    let mut fits = |p: usize, q: usize| -> bool {
+        let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
+        let (Some(want), Some(rot)) = (then.objects, rotation.get(&q)) else { return false };
+        if (upright(*size, *rot) - then.upright()).length() > 0.5 {
+            return false;
+        }
+        let got = *objects.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(usize::MAX, |pg| pg.objects().len()));
+        got == want
+    };
+    let n = sizes.len();
     let mut scales = Vec::new();
     for s in &c.scales {
-        let to: Vec<usize> = match went.get(&s.page) {
-            Some(to) => to.iter().copied().collect(),
-            None if unmoved && s.page < n => vec![s.page],
-            None => Vec::new(),
+        let to = if fits(s.page, s.page) {
+            Some(s.page)
+        } else {
+            let like: Vec<usize> = (0..n).filter(|&q| q != s.page && fits(s.page, q)).collect();
+            (like.len() == 1).then(|| like[0])
         };
-        for pi in to {
+        if let Some(pi) = to {
             let mut t = s.clone();
             if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
                 let f = |p| crate::annot::turn_point(p, d, size);
