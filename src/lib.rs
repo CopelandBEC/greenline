@@ -17,3 +17,4 @@ pub mod render;
 pub mod sidecar;
 pub mod stamps;
 pub mod theme;
+pub mod thumbs;

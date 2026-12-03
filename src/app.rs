@@ -2511,6 +2511,10 @@ impl App {
         wanted.base.extend(want.iter().map(|&i| (self.view_id, i)));
         if thumbs {
             let mut thumbs_wanted = std::mem::take(&mut self.thumbs_wanted);
+            // Pages in view not rendered yet first: their thumbnails stand in
+            // meanwhile, and ones kept on disk (`thumbs`) come at once.
+            let stand_in: Vec<usize> = want.iter().copied().filter(|i| !self.base.contains_key(i) && !thumbs_wanted.contains(i)).collect();
+            thumbs_wanted.splice(0..0, stand_in);
             thumbs_wanted.retain(|&i| i < self.pages.len());
             wanted.thumbs.extend(thumbs_wanted.iter().copied());
             wanted.thumbs_missing.extend(thumbs_wanted.iter().copied().filter(|i| !self.thumbs.contains_key(i)));
