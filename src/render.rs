@@ -179,6 +179,8 @@ fn run(
     let mut thumbs = Thumbs::default();
     // Declared after `docs` too: closed before them.
     let mut flat_pages = FlatPages::default();
+    // Where each document comes from, to open it again with flattened markups on a page.
+    let mut sources: HashMap<u64, (PathBuf, Option<crate::pages::Layout>)> = HashMap::new();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // Thumbnails and a search take turns.
     let mut thumb_turn = false;
@@ -201,6 +203,7 @@ fn run(
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
                         docs.insert(generation, d);
+                        sources.insert(generation, (path.clone(), layout.clone()));
                         // Before the viewer hears of it, so its thumbnails find it.
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Opened { generation, pages, source }
@@ -213,10 +216,12 @@ fn run(
                 thumbs.forget(from);
                 flat_pages.forget(from);
                 docs.remove(&from);
+                sources.remove(&from);
                 let _ = thumbs_tx.send(Msg::Close { generation: from });
                 match crate::pages::open(pdfium, &path, layout.as_ref()).and_then(|d| Ok((page_sizes(&d)?, d))) {
                     Ok((pages, d)) => {
                         docs.insert(generation, d);
+                        sources.insert(generation, (path.clone(), layout.clone()));
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Relaid { generation, pages }
                     }
@@ -245,7 +250,11 @@ fn run(
                 let rendered = if flat.is_empty() {
                     loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 } else {
-                    flat_pages.get(pdfium, d, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
+                    let open = || {
+                        let (path, layout) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
+                        crate::pages::open(pdfium, path, layout.as_ref())
+                    };
+                    flat_pages.get(open, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 };
                 match rendered {
                     Ok((image, page_size)) => {
@@ -312,6 +321,7 @@ fn run(
                 thumbs.forget(generation);
                 flat_pages.forget(generation);
                 docs.remove(&generation);
+                sources.remove(&generation);
                 continue;
             }
             Req::Snapshot { generation, page, outline, scale, flat } => {
@@ -475,15 +485,15 @@ pub fn render_region(doc: &PdfDocument, page: usize, scale: f32, origin: [i32; 2
     render_page_region(&doc.pages().get(page as PdfPageIndex)?, scale, origin, size)
 }
 
-/// Page `page` of `src` with `flat` (flattened markups and erased areas) on the
-/// sheet, in a document of its own: a copy of the page with them added to its
-/// objects (never written into its content), so the PDF's own comments draw over
-/// them as in an export. Everything they take (fonts, images and their masks) is
-/// that document's, let go with it; `src` is never touched. A markup whose
-/// picture can't be read is left out (it's missing on the canvas too).
-fn page_with_flat<'a>(pdfium: &'a Pdfium, src: &PdfDocument<'a>, page: usize, flat: &[Annot]) -> anyhow::Result<FlatPage<'a>> {
-    let mut doc = pdfium.create_new_pdf()?;
-    doc.pages_mut().copy_page_from_document(src, page as PdfPageIndex, 0)?;
+/// Page `page` of `doc` with `flat` (flattened markups and erased areas) on the
+/// sheet: `doc` is the document opened again just for this (as the worker opened
+/// it, so its hidden layers, form fields and the rest draw just as they do), with
+/// them added to the page's objects (never written into its content), so the PDF's
+/// own comments draw over them as in an export. Everything they take (fonts, images
+/// and their masks) is that document's, let go with it; the worker's own copy is
+/// never touched. A markup whose picture can't be read is left out (it's missing
+/// on the canvas too).
+fn page_with_flat<'a>(mut doc: PdfDocument<'a>, page: usize, flat: &[Annot]) -> anyhow::Result<FlatPage<'a>> {
     let mut fonts = TextFonts::for_doc(&mut doc);
     let mut pictures = HashMap::new();
     for a in flat {
@@ -496,7 +506,7 @@ fn page_with_flat<'a>(pdfium: &'a Pdfium, src: &PdfDocument<'a>, page: usize, fl
         }
     }
     let mut images = Images { src: &pictures, scaled: HashMap::new(), opaque: HashMap::new() };
-    let mut p = doc.pages().get(0)?;
+    let mut p = doc.pages().get(page as PdfPageIndex)?;
     p.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
     let m = ViewToUser::for_page(&p)?;
     for a in flat.iter().filter(|a| !matches!(&a.kind, crate::annot::Kind::Image { image, .. } if !pictures.contains_key(image))) {
@@ -505,7 +515,7 @@ fn page_with_flat<'a>(pdfium: &'a Pdfium, src: &PdfDocument<'a>, page: usize, fl
     Ok(FlatPage { page: p, _doc: doc })
 }
 
-/// A page with flattened markups on it, and the document of its own it's in.
+/// A page with flattened markups on it, and the copy of the document it's in.
 struct FlatPage<'a> {
     // Before the document: a page closes before its document.
     page: PdfPage<'a>,
@@ -523,14 +533,15 @@ struct FlatPages<'a> {
 const FLAT_PAGES: usize = 3;
 
 impl<'a> FlatPages<'a> {
-    fn get(&mut self, pdfium: &'a Pdfium, src: &PdfDocument<'a>, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
+    /// `open` opens the page's document again, when this set isn't kept.
+    fn get(&mut self, open: impl FnOnce() -> anyhow::Result<PdfDocument<'a>>, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
         if let Some(i) = self.pages.iter().position(|(k, _)| *k == key) {
             let e = self.pages.remove(i);
             self.pages.push(e);
         } else {
             // The page's earlier set of them is done with.
             self.pages.retain(|(k, _)| (k.0, k.1) != (key.0, key.1));
-            let p = page_with_flat(pdfium, src, key.1, flat)?;
+            let p = page_with_flat(open()?, key.1, flat)?;
             if self.pages.len() >= FLAT_PAGES {
                 self.pages.remove(0);
             }
@@ -1953,19 +1964,26 @@ pub(crate) mod tests {
 
     /// The canvas's renders with flattened markups on the sheet: an erased area
     /// whites out the sheet but not the PDF's own comment over it, as in an
-    /// export, and nothing stays on the page after.
+    /// export; a layer switched off stays hidden and a form field stays drawn;
+    /// and nothing stays on the page after.
     #[test]
     fn renders_put_erasures_under_the_pdfs_own_comments() {
-        // A black block of sheet (view 0..300 x 0..200) with a red square comment over part of it (view 40..140 x 50..100).
-        let content = b"0 0 0 rg 0 1200 300 200 re f";
+        // A black block of sheet (view 0..300 x 0..200) with a red square comment over part of it (view 40..140 x 50..100),
+        // a green block on a layer that's off (view 600..700 x 1300..1400) and a blue form field (view 800..900 x 50..100).
+        let content = b"0 0 0 rg 0 1200 300 200 re f /OC /oc1 BDC 0 1 0 rg 600 0 100 100 re f EMC";
         let ap = b"1 0 0 rg 0 0 100 50 re f";
+        let field = b"0 0 1 rg 0 0 100 50 re f";
+        let form = |body: &[u8]| [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << >> /Length {} >>\nstream\n", body.len()).as_bytes(), body, b"\nendstream"].concat();
         let objs: Vec<Vec<u8>> = vec![
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> /AcroForm << /Fields [8 0 R] >> >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 1000 1400] >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /Resources << >> /Contents 6 0 R /Annots [4 0 R] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Properties << /oc1 7 0 R >> >> /Contents 6 0 R /Annots [4 0 R 8 0 R] >>".to_vec(),
             b"<< /Type /Annot /Subtype /Square /Rect [40 1300 140 1350] /F 4 /AP << /N 5 0 R >> >>".to_vec(),
-            [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << >> /Length {} >>\nstream\n", ap.len()).as_bytes(), ap, b"\nendstream"].concat(),
+            form(ap),
             [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat(),
+            b"<< /Type /OCG /Name (Hidden) >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (field) /V (Filled) /Rect [800 1300 900 1350] /P 3 0 R /F 4 /AP << /N 9 0 R >> >>".to_vec(),
+            form(field),
         ];
         let mut data = b"%PDF-1.7\n".to_vec();
         let mut offsets = Vec::new();
@@ -1976,15 +1994,16 @@ pub(crate) mod tests {
             data.extend(b"\nendobj\n");
         }
         let xref = data.len();
-        data.extend(b"xref\n0 7\n0000000000 65535 f \n");
+        data.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
         for o in offsets {
             data.extend(format!("{o:010} 00000 n \n").as_bytes());
         }
-        data.extend(format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").as_bytes());
+        data.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objs.len() + 1).as_bytes());
 
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
-        let doc = pdfium.load_pdf_from_byte_slice(&data, None).unwrap();
+        let open = || pdfium.load_pdf_from_byte_slice(&data, None).map_err(|e| anyhow::anyhow!("{e:?}"));
+        let doc = open().unwrap();
         let page = doc.pages().get(0).unwrap();
         let mut erase = annot(0, Kind::Poly { pts: vec![pos2(0.0, 0.0), pos2(300.0, 0.0), pos2(300.0, 200.0), pos2(0.0, 200.0)], closed: true });
         erase.style.flat = true;
@@ -1994,22 +2013,27 @@ pub(crate) mod tests {
         let plain = render_page_region(&page, 1.0, [0, 0], [1000, 1400]).unwrap();
         assert_eq!(at(&plain, 200, 150), egui::Color32::BLACK, "the sheet");
         assert!(at(&plain, 90, 75).r() > 200 && at(&plain, 90, 75).g() < 50, "the comment");
+        assert_eq!(at(&plain, 650, 1350), egui::Color32::WHITE, "the hidden layer");
+        let blue = |c: egui::Color32| c.b() > 200 && c.r() < 50 && c.g() < 50;
+        assert!(blue(at(&plain, 850, 75)), "the form field: {:?}", at(&plain, 850, 75));
         let mut flat_pages = FlatPages::default();
         // A picture that can't be read is left out; the rest still drawn.
         let gone = annot(0, Kind::Image { rect: Rect::from_min_size(pos2(500.0, 500.0), vec2(50.0, 50.0)), image: "no-such-picture.png".into(), name: "Gone".into() });
         let flat = [erase.clone(), Annot { style: erase.style.clone(), ..gone }];
         for _ in 0..2 {
             // Made once for this set, drawn from again: nothing more added.
-            let p = flat_pages.get(pdfium, &doc, (1, 0, 7), &flat).unwrap();
+            let p = flat_pages.get(open, (1, 0, 7), &flat).unwrap();
             assert_eq!(p.objects().len(), objects + 1);
             let img = render_page_region(p, 1.0, [0, 0], [1000, 1400]).unwrap();
             assert_eq!(at(&img, 200, 150), egui::Color32::WHITE, "erased");
             let c = at(&img, 90, 75);
             assert!(c.r() > 200 && c.g() < 50, "the comment stays over the erasure: {c:?}");
+            assert_eq!(at(&img, 650, 1350), egui::Color32::WHITE, "the hidden layer stays hidden");
+            assert!(blue(at(&img, 850, 75)), "the form field stays: {:?}", at(&img, 850, 75));
         }
         assert_eq!(flat_pages.pages.len(), 1);
         // Another set for the page: the old one closed.
-        flat_pages.get(pdfium, &doc, (1, 0, 9), &[]).unwrap();
+        flat_pages.get(open, (1, 0, 9), &[]).unwrap();
         assert_eq!(flat_pages.pages.len(), 1);
         drop(flat_pages);
         assert_eq!(page.objects().len(), objects, "the document's own page untouched");
