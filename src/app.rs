@@ -7084,6 +7084,15 @@ impl eframe::App for App {
                 }
             }
         }
+        // Files another launch handed over (`instance`): each opens in a tab, and the window comes forward.
+        if let Some(paths) = crate::instance::received() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            for p in paths {
+                self.open(p);
+            }
+        }
 
         // Measurements read from the scales as they are now (cheap: measurements only).
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);

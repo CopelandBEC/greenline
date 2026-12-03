@@ -11,6 +11,7 @@ Because the installer isn't code-signed yet, Windows may show "Windows protected
 - **Shift keeps it straight.** Lines, arrows, measurements, a line's ends and moves go across, up and down, or at 45°.
 - **Copy and paste markups.** `Ctrl+C` / `Ctrl+X` / `Ctrl+V`, pasted where the pointer is, also into another tab. Text copied from another program pastes as a note.
 - **Open a page in a new tab or split view.** Right-click a page in the thumbnails or overview. A new tab is another view of the same document, sharing its markups; tabs on one document show their page.
+- **One window.** Opening a PDF while Greenline is running (double-click, Open with, or Google Drive's **Open with Greenline**) opens it in a new tab of the window already open, which comes to the front, so files straight from Drive can sit side by side in split view. `greenline --new-window <file>` still opens a separate window.
 - **Exports say they're done.** A notice in the corner names the file, with **Open** and **Show in folder** (PDF exports, smaller copies, comment and measurement lists). A failed export stays up until closed.
 - **`Shift+I` inserts an image.**
 - A note placed with a click (`T`) starts its text at the click, not below it.
