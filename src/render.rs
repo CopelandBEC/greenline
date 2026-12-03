@@ -179,8 +179,8 @@ fn run(
     let mut thumbs = Thumbs::default();
     // Declared after `docs` too: closed before them.
     let mut flat_pages = FlatPages::default();
-    // Where each document comes from (and the file as it was then), to open it again with flattened markups on a page.
-    let mut sources: HashMap<u64, (PathBuf, Option<Layout>, Option<FileId>)> = HashMap::new();
+    // Each document's source, held open as it was read, to open it again with flattened markups on a page.
+    let mut sources: HashMap<u64, (crate::pages::Held, Option<Layout>)> = HashMap::new();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // Thumbnails and a search take turns.
     let mut thumb_turn = false;
@@ -198,13 +198,13 @@ fn run(
         let resp = match req {
             Req::Open { generation, path, layout } => {
                 let source = || pdfium.load_pdf_from_file(&path, None).map(|d| d.pages().len() as usize).map_err(|e| anyhow::anyhow!("{e:?}"));
-                let (opened, id) = FileId::across(&path, || crate::pages::open(pdfium, &path, layout.as_ref()));
-                match opened.and_then(|d| Ok((page_sizes(&d)?, d))) {
-                    Ok((pages, d)) => {
+                let held = crate::pages::Held::open(&path);
+                match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
+                    Ok((pages, d, held)) => {
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
                         docs.insert(generation, d);
-                        sources.insert(generation, (path.clone(), layout.clone(), id));
+                        sources.insert(generation, (held, layout.clone()));
                         // Before the viewer hears of it, so its thumbnails find it.
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Opened { generation, pages, source }
@@ -219,11 +219,11 @@ fn run(
                 docs.remove(&from);
                 sources.remove(&from);
                 let _ = thumbs_tx.send(Msg::Close { generation: from });
-                let (opened, id) = FileId::across(&path, || crate::pages::open(pdfium, &path, layout.as_ref()));
-                match opened.and_then(|d| Ok((page_sizes(&d)?, d))) {
-                    Ok((pages, d)) => {
+                let held = crate::pages::Held::open(&path);
+                match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
+                    Ok((pages, d, held)) => {
                         docs.insert(generation, d);
-                        sources.insert(generation, (path.clone(), layout.clone(), id));
+                        sources.insert(generation, (held, layout.clone()));
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Relaid { generation, pages }
                     }
@@ -253,18 +253,8 @@ fn run(
                     loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 } else {
                     let open = || -> anyhow::Result<(PdfDocument, usize)> {
-                        let (path, layout, id) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
-                        if id.is_some() {
-                            let (again, now) = FileId::across(path, || crate::pages::open_page(pdfium, path, layout.as_ref(), page));
-                            if now == *id {
-                                return Ok((again?, page));
-                            }
-                        }
-                        // The file has been replaced since: the page as shown (from the worker's own copy),
-                        // in a document of its own, rather than another version of it.
-                        let mut copy = pdfium.create_new_pdf()?;
-                        copy.pages_mut().copy_page_from_document(d, page as PdfPageIndex, 0)?;
-                        Ok((copy, 0))
+                        let (held, layout) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
+                        Ok((crate::pages::open_page(pdfium, held, layout.as_ref(), page)?, page))
                     };
                     flat_pages.get(open, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
                 };
@@ -526,39 +516,6 @@ fn page_with_flat<'a>((mut doc, page): (PdfDocument<'a>, usize), flat: &[Annot])
         emit_prims(&mut doc, p.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?;
     }
     Ok(FlatPage { page: p, _doc: doc })
-}
-
-/// A file as it was when opened, to tell whether it's been replaced since: its size
-/// and last change, and which file it is (inode and status change on Unix, which
-/// copying and restoring can't keep; creation time on Windows).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FileId(u64, std::time::SystemTime, u64, i64);
-
-impl FileId {
-    fn of(path: &Path) -> Option<FileId> {
-        let m = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        let which = {
-            use std::os::unix::fs::MetadataExt;
-            (m.ino(), m.ctime().wrapping_mul(1_000_000_000).wrapping_add(m.ctime_nsec()))
-        };
-        #[cfg(windows)]
-        let which = {
-            use std::os::windows::fs::MetadataExt;
-            (m.creation_time(), 0)
-        };
-        #[cfg(not(any(unix, windows)))]
-        let which = (0, 0);
-        Some(FileId(m.len(), m.modified().ok()?, which.0, which.1))
-    }
-
-    /// `open`, and the file it opened: none when it changed while being opened.
-    fn across<R>(path: &Path, open: impl FnOnce() -> R) -> (R, Option<FileId>) {
-        let before = FileId::of(path);
-        let r = open();
-        let after = FileId::of(path);
-        (r, if before == after { before } else { None })
-    }
 }
 
 /// A page with flattened markups on it, and the copy of the document it's in.
@@ -2005,34 +1962,6 @@ pub(crate) mod tests {
         // Square appearance: user (40..140, 50..100) => view y = 1400 - user y.
         let c = img.pixels[1325 * 1000 + 90];
         assert!(c.r() > 200 && c.g() < 50, "existing annotation missing: {c:?}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A source PDF replaced on disk is told from the one opened: even with the same
-    /// size and last change, and when replaced while being opened.
-    #[test]
-    fn a_replaced_file_is_told_from_the_one_opened() {
-        let dir = std::env::temp_dir().join(format!("greenline-fileid-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("set.pdf");
-        std::fs::write(&src, b"version A").unwrap();
-        let (_, id) = FileId::across(&src, || ());
-        assert!(id.is_some() && FileId::of(&src) == id);
-        // Same length, last change set back to the first one's, put in its place (told apart by
-        // its inode on Unix; Windows may hand a file put in another's place the other's creation time).
-        #[cfg(unix)]
-        {
-            let other = dir.join("other.pdf");
-            std::fs::write(&other, b"version B").unwrap();
-            let f = std::fs::File::options().write(true).open(&other).unwrap();
-            f.set_modified(std::fs::metadata(&src).unwrap().modified().unwrap()).unwrap();
-            drop(f);
-            std::fs::rename(&other, &src).unwrap();
-            assert_ne!(FileId::of(&src), id);
-        }
-        // Replaced while being opened: no file to trust.
-        let (_, id) = FileId::across(&src, || std::fs::write(&src, b"version C, longer").unwrap());
-        assert_eq!(id, None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
