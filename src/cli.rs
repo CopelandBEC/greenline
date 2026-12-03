@@ -166,6 +166,11 @@ pub fn run(args: Vec<String>) -> anyhow::Result<Value> {
             crate::mcp::serve();
             Ok(Value::Null)
         }
+        // Not for agents: the app runs a few of these to make thumbnails (`thumbs`).
+        "thumbs-helper" => {
+            crate::thumbs::serve(std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok(Value::Null)
+        }
         "info" | "text" | "paths" | "snap" | "render" | "list" | "measurements" | "apply" | "proposals" | "withdraw" | "export" | "shrink" => {
             let file = a.pos.get(1).ok_or_else(|| anyhow::anyhow!("{cmd} needs a PDF path"))?;
             let doc = Doc::open(Path::new(file))?;

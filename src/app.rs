@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::proposals::{self, Proposals};
+use crate::quickbar::Action;
 use crate::render::{ExportMode, Layer, Req, Resp, Worker};
 use crate::sidecar;
 use crate::stamps;
@@ -62,6 +63,8 @@ pub enum Tool {
     Text,
     Cloud,
     Rect,
+    /// Ellipse (Shift: circle).
+    Ellipse,
     Highlight,
     Arrow,
     Line,
@@ -78,15 +81,20 @@ pub enum Tool {
     Calibrate,
     /// Drag a box round a detail that has its own scale (from the scale window).
     ScaleRegion,
+    /// Erase part of the sheet (not the markups on it): drag a box, or click out an outline.
+    Erase,
+    /// Copy part of the sheet to the clipboard as a picture: drag a box, or click out an outline.
+    Snapshot,
 }
 
 /// Polygon shares N with Polyline, taken with Shift.
-const TOOLS: [(Tool, &str, Key); 13] = [
+const TOOLS: [(Tool, &str, Key); 14] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Callout, "Callout", Key::C),
     (Tool::Text, "Text", Key::T),
     (Tool::Cloud, "Cloud", Key::K),
     (Tool::Rect, "Rect", Key::R),
+    (Tool::Ellipse, "Ellipse", Key::B),
     (Tool::Highlight, "Highlight", Key::H),
     (Tool::Arrow, "Arrow", Key::A),
     (Tool::Line, "Line", Key::L),
@@ -97,9 +105,24 @@ const TOOLS: [(Tool, &str, Key); 13] = [
     (Tool::Area, "Area", Key::E),
 ];
 
+/// Resolution snapshots are taken at.
+const SNAPSHOT_DPI: f32 = 200.0;
+
+/// A fingerprint of an RGBA picture's opaque pixels, to know a snapshot again
+/// when it comes back from the clipboard (see-through ones may not come back the same).
+fn pixel_print(rgba: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for px in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
+        for &b in &px[..3] {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
 const COLOR_KEYS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
-const TEXT_SIZES: [f32; 6] = [8.0, 10.0, 12.0, 14.0, 18.0, 24.0];
-/// Colour of placed dates.
+const TEXT_SIZES: [f32; 12] = [4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 18.0, 24.0, 32.0, 40.0, 54.0, 72.0];
+/// Color of placed dates.
 const DATE_COLOR: Rgb = COLORS[3].0;
 
 struct PageTex {
@@ -107,6 +130,8 @@ struct PageTex {
     scale: f32,
     origin: [i32; 2],
     size: [usize; 2],
+    /// The page's flattened markups drawn into it (`App::flat_key`; 0: none).
+    flat: u64,
 }
 
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
@@ -124,6 +149,10 @@ enum Handle {
     /// Rect corner; holds the fixed opposite corner.
     Corner(Pos2),
     BoxWidth,
+    /// A note box's bottom edge: sets its height.
+    BoxHeight,
+    /// A note box's bottom-right corner: width and height.
+    BoxSize,
     Anchor,
     /// Tip of a callout's extra leader, by index in its `leaders`.
     Leader(usize),
@@ -139,7 +168,8 @@ enum Drag {
     Create { page: usize, start: Pos2, cur: Pos2 },
     Pen { page: usize, pts: Vec<Pos2> },
     /// Moves the selected markups on `page` together.
-    Move { page: usize, ids: Vec<u64>, last: Pos2, before: Vec<Annot>, moved: bool },
+    /// `start`: where it began (Shift keeps the move straight from there); `last`: where the markups were last moved to.
+    Move { page: usize, ids: Vec<u64>, start: Pos2, last: Pos2, before: Vec<Annot>, moved: bool },
     Handle { id: u64, handle: Handle, before: Vec<Annot> },
     /// Rubber-band selection; adds whatever it crosses on release.
     Marquee { page: usize, start: Pos2, cur: Pos2 },
@@ -167,7 +197,7 @@ struct Mods {
     /// Ctrl (Cmd) without Shift: with one callout selected, clicking empty
     /// space adds a leader there.
     ctrl: bool,
-    /// Shift: square a measurement's next point to the last one.
+    /// Shift: keep a line, a measurement's next point or a move straight: across, up and down, or at 45°.
     shift: bool,
 }
 
@@ -192,7 +222,8 @@ fn cli_path() -> Option<PathBuf> {
 type Decoded = (String, Result<egui::ColorImage, String>);
 
 /// A stored image (stored name, file name, pixels) or why not, where it was dropped, and the placing epoch it began in.
-type PictureDone = (Result<(String, String, Vec2), String>, Option<(usize, Pos2)>, u64);
+/// The stored image, where it goes, its epoch, and whether it keeps its size exactly (a snapshot pasted back).
+type PictureDone = (Result<(String, String, Vec2), String>, Option<(usize, Pos2)>, u64, bool);
 
 /// A document in a background tab: everything that belongs to it, parked while
 /// another tab is shown, with its view. The worker keeps the PDF open under
@@ -216,6 +247,7 @@ struct Parked {
     scales: Vec<Scale>,
     layout: Option<Layout>,
     scale_found: HashMap<usize, Vec<(String, f64)>>,
+    scale_found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     scale_asked: HashSet<usize>,
     find: Find,
     find_from: usize,
@@ -282,6 +314,19 @@ struct Pane {
     doc: Option<u64>,
     /// Its view of the shown document (unused while it shows another tab).
     view: View,
+    /// A page to bring into view when it's next drawn (after fitting a new view).
+    page: Option<usize>,
+}
+
+/// A finished export (or one that failed), shown in the window's corner.
+struct Notice {
+    title: String,
+    body: String,
+    /// The file written, to open or show in its folder.
+    file: Option<PathBuf>,
+    ok: bool,
+    /// When it goes: NaN until first shown; failures stay until closed.
+    until: f64,
 }
 
 /// Where pages are to be inserted: before or after this page (found again by
@@ -302,9 +347,14 @@ struct PageDrag {
 /// A change asked for from a page's menu, made once the thumbnails are drawn
 /// (they're drawn from the page list it changes).
 enum PageOp {
+    /// Open the page in a tab of its own / in split view.
+    Tab(usize),
+    Split(usize),
     Blank(usize, bool),
     FromFile(usize, bool),
     Delete(Vec<usize>),
+    /// Turn the pages clockwise by this many degrees (90, 180, -90).
+    Rotate(Vec<usize>, i32),
 }
 
 /// The window for picking which pages of another PDF to insert.
@@ -355,9 +405,15 @@ struct Wanted {
     reqs: Vec<Req>,
 }
 
-/// An open document's place in the tab strip; the shown tab's state is in `App`.
+/// A place in the tab strip; the shown tab's state is in `App`. A document
+/// may have several tabs, each its own view of it: its state is with the one
+/// shown, or else with one of them (`parked`), the others holding only their
+/// view (`view_of`).
+#[derive(Default)]
 struct Tab {
     parked: Option<Box<Parked>>,
+    /// Another tab's document (by generation), seen from a place of its own.
+    view_of: Option<(u64, View)>,
 }
 
 /// Moves `m`'s entries to new keys (`None`: dropped).
@@ -433,6 +489,8 @@ struct ScaleWin {
     calib_text: String,
     /// Scales written on each page, from its text.
     found: HashMap<usize, Vec<(String, f64)>>,
+    /// The same, each with where it's written, for checking regions.
+    found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     asked: HashSet<usize>,
 }
 
@@ -550,7 +608,7 @@ pub struct App {
 
     tool: Tool,
     tool_color: HashMap<Tool, usize>,
-    /// Fill chosen per tool: a colour index (`COLORS`, then white) or none.
+    /// Fill chosen per tool: a color index (`COLORS`, then white) or none.
     /// Absent: the markup's own default (callouts white, areas a tint, others none).
     tool_fill: HashMap<Tool, Option<usize>>,
     /// Opacity of new fills, 0..=255.
@@ -561,10 +619,14 @@ pub struct App {
     hatch_scale_pending: Option<f32>,
     /// Line type per tool (absent or `None`: solid).
     tool_line: HashMap<Tool, Arc<LineType>>,
+    /// Callout and arrow ends chosen per tool (arrowheads otherwise).
+    tool_end: HashMap<Tool, annot::End>,
     /// Hatch per tool (absent: none).
     tool_hatch: HashMap<Tool, HatchFill>,
     /// Bold, italic, underline for new notes.
     text_format: [bool; 3],
+    /// Alignment for new notes: across, and up and down.
+    text_align: (annot::HAlign, annot::VAlign),
     /// The characters selected in the note being typed (the cursor, when equal).
     edit_sel: Option<std::ops::Range<usize>>,
     /// Formatting for what's typed next at the cursor (B / I / U with nothing selected).
@@ -583,13 +645,29 @@ pub struct App {
     cli_done: (mpsc::Sender<CliDone>, mpsc::Receiver<CliDone>),
     width: f32,
     text_size: f32,
-    /// Selected markup ids; the last one is the lead whose colour/size the toolbar shows.
+    /// Selected markup ids; the last one is the lead whose color/size the toolbar shows.
     selected: Vec<u64>,
     drag: Drag,
     editing: Option<u64>,
     edit_needs_focus: bool,
     goto: Option<String>,
     show_help: bool,
+    /// The window for picking "My toolbar" buttons.
+    customize_bar: bool,
+    notice: Option<Notice>,
+    /// Markups copied (Ctrl+C), with the text put on the clipboard for them.
+    clip: Option<(String, Vec<Annot>)>,
+    /// Pastes of them made beside where they were, each a step further on.
+    clip_steps: u32,
+    /// A tab dragged down onto a split-screen pane (its index, where dropped).
+    tab_to_pane: Option<(usize, Pos2)>,
+    /// The last snapshot copied (its pixel size) and its size in points: a
+    /// picture that size pasted back comes in at that size.
+    grab: Option<([usize; 2], Vec2, u64)>,
+    /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
+    /// press comes as a paste event (text on the clipboard) or nothing at all
+    /// (a picture alone): so V coming up after neither reads a picture.
+    v_key: (bool, bool),
 
     library: stamps::Library,
     /// Library images as textures, by stored name; `tex_failed` ones won't load.
@@ -726,7 +804,7 @@ impl App {
             queued_pictures: Default::default(),
             picture_epoch: 0,
             pictures_in_flight: 0,
-            tabs: vec![Tab { parked: None }],
+            tabs: vec![Tab::default()],
             cur_tab: 0,
             title_dirty: false,
             last_generation: 0,
@@ -745,8 +823,10 @@ impl App {
             fill_pending: None,
             hatch_scale_pending: None,
             tool_line: HashMap::new(),
+            tool_end: HashMap::new(),
             tool_hatch: HashMap::new(),
             text_format: [false; 3],
+            text_align: Default::default(),
             edit_sel: None,
             typing: None,
             patterns: patterns::Library::builtins(),
@@ -763,6 +843,13 @@ impl App {
             edit_needs_focus: false,
             goto: None,
             show_help: false,
+            customize_bar: false,
+            notice: None,
+            clip: None,
+            clip_steps: 0,
+            tab_to_pane: None,
+            grab: None,
+            v_key: (false, false),
             library: stamps::Library::default(),
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
@@ -863,6 +950,7 @@ impl App {
         swap(&mut self.scales, &mut p.scales);
         swap(&mut self.layout, &mut p.layout);
         swap(&mut self.scale_win.found, &mut p.scale_found);
+        swap(&mut self.scale_win.found_at, &mut p.scale_found_at);
         swap(&mut self.scale_win.asked, &mut p.scale_asked);
         swap(&mut self.find, &mut p.find);
         swap(&mut self.find_from, &mut p.find_from);
@@ -932,6 +1020,12 @@ impl App {
     /// Lets go of rendered pages kept for background tabs beyond the latest
     /// `TEX_TABS` (not the one split screen's other pane shows).
     fn trim_parked_tex(&mut self) {
+        // Other views of documents not shown render again when they're shown.
+        let current = self.generation;
+        for (_, v) in self.tabs.iter_mut().filter_map(|t| t.view_of.as_mut()).filter(|v| v.0 != current) {
+            v.base.clear();
+            v.patch.clear();
+        }
         let shown = self.other.as_ref().and_then(|p| p.doc);
         let has = |p: &Parked| !p.view.base.is_empty() || !p.view.patch.is_empty() || !p.thumbs.is_empty();
         let mut seqs: Vec<u64> = self.tabs.iter().filter_map(|t| t.parked.as_deref()).filter(|p| has(p) && Some(p.generation) != shown).map(|p| p.parked_seq).collect();
@@ -946,10 +1040,90 @@ impl App {
         }
     }
 
+    /// The document tab `i` shows, by generation (`None` for an empty tab).
+    fn tab_doc(&self, i: usize) -> Option<u64> {
+        if i == self.cur_tab {
+            return self.path.as_ref().map(|_| self.generation);
+        }
+        let t = self.tabs.get(i)?;
+        t.parked.as_ref().map(|p| p.generation).or(t.view_of.as_ref().map(|v| v.0))
+    }
+
+    /// Whether tabs `i` and `k` show one document. (Of a document's tabs, one
+    /// holds it and the others are views of it, so one of the two is a view.)
+    fn same_doc(&self, i: usize, k: usize) -> bool {
+        let view = |t: usize| self.tabs.get(t).is_some_and(|t| t.view_of.is_some());
+        i != k && (view(i) || view(k)) && self.tab_doc(i).is_some() && self.tab_doc(i) == self.tab_doc(k)
+    }
+
+    /// A background document's state, by generation.
+    fn parked_doc(&self, g: u64) -> Option<&Parked> {
+        self.tabs.iter().filter_map(|t| t.parked.as_deref()).find(|p| p.generation == g)
+    }
+
+    /// Opens page `page` of the shown document in a tab of its own, beside
+    /// this one: another view of it, sharing its markups.
+    fn open_page_in_tab(&mut self, page: usize) {
+        if self.path.is_none() || page >= self.pages.len() {
+            return;
+        }
+        let id = self.new_view_id();
+        let view = View { id, zoom: self.zoom, offset: self.offset, canvas: self.canvas, ..Default::default() };
+        self.tabs.insert(self.cur_tab + 1, Tab { parked: None, view_of: Some((self.generation, view)) });
+        self.trade_view(self.cur_tab + 1);
+        self.goto_page(page);
+    }
+
+    /// Shows tab `i`, another view of the shown document: the two trade
+    /// views, this one keeping only its view.
+    fn trade_view(&mut self, i: usize) {
+        if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
+            self.end_drag();
+        }
+        self.commit_edit();
+        let Some((g, mut v)) = self.tabs[i].view_of.take() else { return };
+        self.swap_view(&mut v);
+        // Renders on their way for the view left are dropped: asked for again when it's shown.
+        v.req_base.clear();
+        v.req_patch.clear();
+        self.tabs[self.cur_tab].view_of = Some((g, v));
+        self.cur_tab = i;
+        self.drag = Drag::None;
+        self.building = None;
+        self.overview = false;
+        self.sidebar_synced = None;
+        self.set_title();
+    }
+
+    /// Tab `i` (another view of a background document) takes that document's
+    /// state from the tab holding it, which keeps only its view.
+    fn take_doc_for(&mut self, i: usize) {
+        let Some(g) = self.tabs[i].view_of.as_ref().map(|v| v.0) else { return };
+        let Some(k) = self.tabs.iter().position(|t| t.parked.as_ref().is_some_and(|p| p.generation == g)) else { return };
+        let (Some(mut p), Some((_, mut v))) = (self.tabs[k].parked.take(), self.tabs[i].view_of.take()) else { return };
+        std::mem::swap(&mut p.view, &mut v);
+        v.req_base.clear();
+        v.req_patch.clear();
+        self.tabs[k].view_of = Some((g, v));
+        self.tabs[i].parked = Some(p);
+    }
+
     /// Shows tab `i` (in the active pane; if the other pane shows it, that pane becomes the active one).
     fn switch_tab(&mut self, i: usize) {
         if i == self.cur_tab || i >= self.tabs.len() {
             return;
+        }
+        // Another view of a document.
+        if let Some(g) = self.tabs[i].view_of.as_ref().map(|v| v.0) {
+            // In the other pane: that pane becomes the active one, then takes this tab's view.
+            if self.other.as_ref().is_some_and(|p| p.doc == Some(g)) {
+                self.activate_other();
+            }
+            if g == self.generation && self.path.is_some() {
+                self.trade_view(i);
+                return;
+            }
+            self.take_doc_for(i);
         }
         let g = self.tabs[i].parked.as_ref().map(|p| p.generation);
         if g.is_some() && self.other.as_ref().is_some_and(|p| p.doc == g) {
@@ -972,6 +1146,28 @@ impl App {
     fn close_tab(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
+        }
+        // Its document has another tab: only this view goes.
+        if self.tab_doc(i).is_some() {
+            if let Some(k) = (0..self.tabs.len()).find(|&k| self.same_doc(i, k)) {
+                if i == self.cur_tab {
+                    // The other tab is shown instead, this one left holding only its view.
+                    self.trade_view(k);
+                } else if let Some(mut p) = self.tabs[i].parked.take() {
+                    // It holds the document's state: hand that on, the other tab keeping its
+                    // own view (split screen's other pane, if it showed this tab, shows that).
+                    if let Some((_, v)) = self.tabs[k].view_of.take() {
+                        p.view = v;
+                    }
+                    self.tabs[k].parked = Some(p);
+                }
+                self.tabs.remove(i);
+                if i < self.cur_tab {
+                    self.cur_tab -= 1;
+                }
+                self.set_title();
+                return;
+            }
         }
         // A background save still on its way may yet fail: know before letting a document go.
         self.settle_saves();
@@ -1000,7 +1196,7 @@ impl App {
             // Split screen on another document: that one takes over, in its pane.
             let beside = self.other.as_ref().and_then(|o| o.doc).and_then(|g| self.tabs.iter().position(|t| t.parked.as_ref().is_some_and(|p| p.generation == g)));
             if self.tabs.is_empty() {
-                self.tabs.push(Tab { parked: None });
+                self.tabs.push(Tab::default());
                 self.cur_tab = 0;
                 self.last_generation += 1;
                 self.generation = self.last_generation;
@@ -1008,6 +1204,7 @@ impl App {
                 self.status_until = f64::INFINITY;
             } else {
                 self.cur_tab = beside.unwrap_or(i.min(self.tabs.len() - 1));
+                self.take_doc_for(self.cur_tab);
                 if let Some(p) = self.tabs[self.cur_tab].parked.take() {
                     self.unpark(p);
                 }
@@ -1031,7 +1228,7 @@ impl App {
             if let (Some(p), Some(w)) = (tab.parked, &self.worker) {
                 if p.dirty && !p.read_only {
                     // Bring it back to save it properly, then close it as the shown tab.
-                    self.tabs.insert(i, Tab { parked: Some(p) });
+                    self.tabs.insert(i, Tab { parked: Some(p), view_of: None });
                     if i <= self.cur_tab {
                         self.cur_tab += 1;
                     }
@@ -1102,7 +1299,13 @@ impl App {
 
     /// A tab's label: its file name.
     fn tab_name(&self, i: usize) -> String {
-        let path = if i == self.cur_tab { self.path.as_ref() } else { self.tabs[i].parked.as_ref().and_then(|p| p.path.as_ref()) };
+        let path = if i == self.cur_tab || self.same_doc(i, self.cur_tab) {
+            self.path.as_ref()
+        } else if let Some(p) = self.tabs.get(i).and_then(|t| t.parked.as_ref()) {
+            p.path.as_ref()
+        } else {
+            self.tab_doc(i).and_then(|g| self.parked_doc(g)).and_then(|p| p.path.as_ref())
+        };
         path.and_then(|p| p.file_name()).map_or_else(|| "New tab".into(), |f| f.to_string_lossy().into_owned())
     }
 
@@ -1127,6 +1330,21 @@ impl App {
         self.tab_scroll = true;
     }
 
+    /// The page tab `i` is on, when its document has other tabs too (to tell them apart).
+    fn tab_page(&self, i: usize) -> Option<usize> {
+        let g = self.tab_doc(i)?;
+        if !(0..self.tabs.len()).any(|k| self.same_doc(i, k)) {
+            return None;
+        }
+        if i == self.cur_tab {
+            return Some(self.current_page());
+        }
+        let t = &self.tabs[i];
+        let v = t.view_of.as_ref().map(|v| &v.1).or(t.parked.as_ref().map(|p| &p.view))?;
+        let page_y = if g == self.generation && self.path.is_some() { &self.page_y } else { &self.parked_doc(g)?.page_y };
+        Some(page_in_middle(page_y, v.offset, v.canvas, v.zoom))
+    }
+
     /// The tab strip, shown once two or more documents are open. Tabs drag to reorder.
     fn tab_strip(&mut self, ui: &mut Ui) {
         let mut switch = None;
@@ -1139,9 +1357,15 @@ impl App {
                 let mut dragging = None;
                 let mut dropped = None;
                 for i in 0..self.tabs.len() {
-                    let name = self.tab_name(i);
+                    let mut name = self.tab_name(i);
                     let mut short: String = if name.chars().count() > 28 { format!("{}…", name.chars().take(27).collect::<String>()) } else { name.clone() };
-                    let unsaved = self.tabs[i].parked.as_ref().is_some_and(|p| p.dirty && !p.read_only);
+                    // Two tabs on one document: told apart by page.
+                    if let Some(p) = self.tab_page(i) {
+                        short += &format!(" · p {}", p + 1);
+                        name += &format!(", page {}", p + 1);
+                    }
+                    let doc = self.tabs[i].parked.as_deref().or_else(|| if self.same_doc(i, self.cur_tab) { None } else { self.tab_doc(i).and_then(|g| self.parked_doc(g)) });
+                    let unsaved = i != self.cur_tab && doc.is_some_and(|p| p.dirty && !p.read_only);
                     if unsaved {
                         short.insert_str(0, "● ");
                     }
@@ -1184,6 +1408,15 @@ impl App {
                 // Where a dragged tab would land: before the first tab whose middle is right of the pointer.
                 let Some(from) = dragging.or(dropped) else { return };
                 let Some(p) = ui.input(|i| i.pointer.interact_pos()) else { return };
+                // Dragged down onto a pane of the split screen: shown there.
+                if p.y > ui.clip_rect().bottom() + 8.0 && self.other.is_some() {
+                    if dropped.is_some() {
+                        self.tab_to_pane = Some((from, p));
+                    } else {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    return;
+                }
                 let slot = spans.iter().filter(|s| s.center().x < p.x).count();
                 // Counted with the dragged tab taken out.
                 let to = if slot > from { slot - 1 } else { slot };
@@ -1253,7 +1486,7 @@ impl App {
             self.leaving_shown_doc(&mut parked);
             self.tabs[self.cur_tab].parked = Some(parked);
             self.trim_parked_tex();
-            self.tabs.insert(self.cur_tab + 1, Tab { parked: None });
+            self.tabs.insert(self.cur_tab + 1, Tab::default());
             self.cur_tab += 1;
         }
         self.commit_edit();
@@ -1351,7 +1584,7 @@ impl App {
             self.toast(format!("{name}: {} pages", self.pages.len()));
             return;
         }
-        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markups", self.pages.len()) } else { format!("{name}: {} pages", self.pages.len()) });
+        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) });
     }
 
     fn file_name(&self) -> String {
@@ -1466,18 +1699,30 @@ impl App {
         }
     }
 
+    /// Shows how an export went in the corner, and clears "Exporting…" from the status line.
+    fn notify(&mut self, title: &str, body: String, file: Option<PathBuf>, ok: bool) {
+        let until = if ok { f64::NAN } else { f64::INFINITY };
+        self.notice = Some(Notice { title: title.into(), body, file, ok, until });
+        self.status_until = 0.0;
+    }
+
     fn exported(&mut self, r: Result<(PathBuf, usize), String>) {
-        self.toast(match r {
-            Ok((p, 0)) => format!("Exported → {}", p.display()),
-            Ok((p, missing)) => format!("Exported → {}  ({missing} character(s) had no font and became '?')", p.display()),
-            Err(e) => format!("Export failed: {e}"),
-        });
+        match r {
+            Ok((p, missing)) => {
+                let mut body = file_and_folder(&p);
+                if missing > 0 {
+                    body += &format!("\n{missing} character(s) had no font and became '?'");
+                }
+                self.notify("Export complete", body, Some(p), true);
+            }
+            Err(e) => self.notify("Export failed", e, None, false),
+        }
     }
 
     fn shrunk(&mut self, r: Result<(PathBuf, crate::render::Shrunk), String>) {
         let (p, r) = match r {
             Ok(x) => x,
-            Err(e) => return self.toast(format!("Smaller copy failed: {e}")),
+            Err(e) => return self.notify("Smaller copy failed", e, None, false),
         };
         let mb = |b: u64| b as f64 / 1_048_576.0;
         let check = if r.check_pages.is_empty() {
@@ -1485,11 +1730,12 @@ impl App {
         } else {
             format!("; check page{} {}", if r.check_pages.len() == 1 { "" } else { "s" }, r.check_pages.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "))
         };
-        self.toast(if r.recompressed == 0 {
-            format!("Nothing to make smaller: no big scans or photos ({})", p.display())
+        let body = if r.recompressed == 0 {
+            format!("{}\nNothing to make smaller: no big scans or photos", file_and_folder(&p))
         } else {
-            format!("Smaller copy → {}: {:.1} MB → {:.1} MB ({} images){check}", p.display(), mb(r.before), mb(r.after), r.recompressed)
-        });
+            format!("{}\n{:.1} MB → {:.1} MB ({} images){check}", file_and_folder(&p), mb(r.before), mb(r.after), r.recompressed)
+        };
+        self.notify("Smaller copy made", body, Some(p), true);
     }
 
     fn export_to(&mut self, mode: ExportMode, out: PathBuf) {
@@ -1675,14 +1921,14 @@ impl App {
         let epoch = self.picture_epoch;
         self.pictures_in_flight += 1;
         std::thread::spawn(move || {
-            tx.send((stamps::store_picture(&src).map_err(|e| e.to_string()), target, epoch)).ok();
+            tx.send((stamps::store_picture(&src).map_err(|e| e.to_string()), target, epoch, false)).ok();
         });
         self.toast("Adding the image…".into());
     }
 
     /// An image stored by `place_picture`: placed where it was dropped, or
     /// ready to place with the next click.
-    fn picture_ready(&mut self, stored: Result<(String, String, Vec2), String>, target: Option<(usize, Pos2)>, epoch: u64) {
+    fn picture_ready(&mut self, stored: Result<(String, String, Vec2), String>, target: Option<(usize, Pos2)>, epoch: u64, exact: bool) {
         // Cancelled since (Esc, another tool, another document): let it go.
         if epoch != self.picture_epoch || self.pages.is_empty() {
             return;
@@ -1692,10 +1938,10 @@ impl App {
             Err(e) => return self.toast(format!("Could not add the image: {e}")),
         };
         let aspect = px.x / px.y.max(1.0);
-        // As if at 150 dpi, but within 60% of the page either way.
+        // As if at 150 dpi, but within 60% of the page either way (a snapshot: its own size, its scale).
         let page = target.map_or(self.current_page(), |t| t.0).min(self.pages.len() - 1);
         let ps = self.pages[page];
-        let width = (px.x / 150.0 * 72.0).max(24.0).min(ps.x * 0.6).min(ps.y * 0.6 * aspect);
+        let width = if exact { (px.x / 150.0 * 72.0).max(1.0) } else { (px.x / 150.0 * 72.0).max(24.0).min(ps.x * 0.6).min(ps.y * 0.6 * aspect) };
         let place = Place::Image { image, name, aspect, width };
         // Several without a spot (dropped on the overview): placed one after another.
         if target.is_none() && self.placing.is_some() {
@@ -1704,7 +1950,7 @@ impl App {
         }
         self.start_placing(place);
         if let Some((page, p)) = target {
-            // Centred on the drop, kept on the sheet.
+            // Centered on the drop, kept on the sheet.
             let half = vec2(width, width / aspect) / 2.0;
             let p = pos2(p.x.clamp(half.x, (ps.x - half.x).max(half.x)), p.y.clamp(half.y, (ps.y - half.y).max(half.y)));
             self.place(page, p, p);
@@ -1849,7 +2095,7 @@ impl App {
                     self.status = format!("Could not open: {error}");
                     self.path = None;
                 }
-                Resp::Rendered { generation, view, page, scale, origin, layer, image } => self.route_render(ctx, generation, view, page, scale, origin, layer, image),
+                Resp::Rendered { generation, view, page, scale, origin, layer, image, flat_key } => self.route_render(ctx, generation, view, page, scale, origin, layer, image, flat_key),
                 Resp::RenderFailed { generation, view, page, layer, error } => {
                     if generation == self.generation && view == self.view_id {
                         self.render_failed(page, layer, error);
@@ -1870,6 +2116,7 @@ impl App {
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
+                Resp::Snapshot(r) => self.snapshot_taken(ctx, r),
                 Resp::Created(Err(e)) => {
                     self.creating = None;
                     self.toast(format!("Could not create the document: {e}"));
@@ -1878,8 +2125,9 @@ impl App {
                     self.find.more |= more;
                     self.on_found(page, hits);
                 }
-                Resp::PageText { generation, page, text } if generation == self.generation => {
+                Resp::PageText { generation, page, text, runs } if generation == self.generation => {
                     self.scale_win.found.insert(page, measure::find_scales(&text));
+                    self.scale_win.found_at.insert(page, measure::find_scales_at(&runs));
                 }
                 _ => {}
             }
@@ -1890,24 +2138,26 @@ impl App {
     /// or split screen's other pane (thumbnails go by document). One for a view
     /// no longer shown is dropped.
     #[allow(clippy::too_many_arguments)]
-    fn route_render(&mut self, ctx: &egui::Context, generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>) {
+    #[allow(clippy::too_many_arguments)]
+    fn route_render(&mut self, ctx: &egui::Context, generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat: u64) {
         if generation == self.generation && (view == self.view_id || layer == Layer::Thumb) {
-            self.take_render(ctx, page, scale, origin, layer, image);
+            self.take_render(ctx, page, scale, origin, layer, image, flat);
         } else {
             self.with_other(|app| {
                 if generation == app.generation && (view == app.view_id || layer == Layer::Thumb) {
-                    app.take_render(ctx, page, scale, origin, layer, image);
+                    app.take_render(ctx, page, scale, origin, layer, image, flat);
                 }
             });
         }
     }
 
     /// A render for the shown view arrived: into its textures.
-    fn take_render(&mut self, ctx: &egui::Context, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>) {
+    #[allow(clippy::too_many_arguments)]
+    fn take_render(&mut self, ctx: &egui::Context, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat: u64) {
         let size = image.size;
         let opts = TextureOptions::LINEAR;
         let tex = ctx.load_texture(format!("p{page}{layer:?}"), image, opts);
-        let t = PageTex { tex, scale, origin, size };
+        let t = PageTex { tex, scale, origin, size, flat };
         match layer {
             Layer::Patch => {
                 let key = (page, origin, scale.to_bits());
@@ -1925,6 +2175,31 @@ impl App {
                 self.thumbs.insert(page, t);
             }
         }
+    }
+
+    /// Page `page`'s flattened markups and erased areas, in drawing order.
+    fn flat_on(&self, page: usize) -> Vec<Annot> {
+        self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect()
+    }
+
+    /// Names the flattened markups on page `page` as they are now (0: none), so a
+    /// render with them drawn in is known from one with others, or none.
+    fn flat_key(&self, page: usize) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut any = false;
+        for a in self.annots.iter().filter(|a| a.page == page && a.style.flat) {
+            any = true;
+            (a.id, a.fingerprint()).hash(&mut h);
+        }
+        if any { h.finish() | 1 } else { 0 }
+    }
+
+    /// Whether what's shown of page `page` (its whole-page render and the tiles
+    /// over it) has its flattened markups as they are now drawn in.
+    fn flat_rendered(&self, page: usize) -> bool {
+        let key = self.flat_key(page);
+        self.base.get(&page).is_some_and(|t| t.flat == key) && self.patch.iter().filter(|(k, _)| k.0 == page).all(|(_, t)| t.flat == key)
     }
 
     fn render_failed(&mut self, page: usize, layer: Layer, error: String) {
@@ -1970,6 +2245,22 @@ impl App {
         (0..self.pages.len()).find(|&i| self.page_doc_rect(i).contains(d))
     }
 
+    /// The page whose markup (or the selected one's handle) is under `screen`,
+    /// even off the sheet (a note running past its edge, a markup dragged off
+    /// it); else the page under `screen`, if any.
+    fn markup_page_at(&self, screen: Pos2) -> Option<usize> {
+        let direct = self.page_at(screen);
+        if self.tool == Tool::Select && self.placing.is_none() {
+            for i in direct.into_iter().chain(self.visible_pages()) {
+                let p = self.screen_to_page(i, screen);
+                if self.hit_handle(i, p).is_some() || self.hit(i, p).is_some() {
+                    return Some(i);
+                }
+            }
+        }
+        direct
+    }
+
     fn visible_pages(&self) -> Vec<usize> {
         let top = self.offset.y;
         let bottom = top + self.canvas.height() / self.zoom;
@@ -1977,8 +2268,7 @@ impl App {
     }
 
     fn current_page(&self) -> usize {
-        let mid = self.offset.y + self.canvas.height() / (2.0 * self.zoom);
-        (0..self.pages.len()).rev().find(|&i| self.page_y[i] - GAP <= mid).unwrap_or(0)
+        page_in_middle(&self.page_y, self.offset, self.canvas, self.zoom)
     }
 
     fn zoom_at(&mut self, factor: f32, screen: Pos2) {
@@ -2037,7 +2327,7 @@ impl App {
         self.zoom_to(page, r);
     }
 
-    /// Centres the current match, zooming in only if its text would be too small to read.
+    /// Centers the current match, zooming in only if its text would be too small to read.
     fn show_hit(&mut self) {
         let Some((page, rects)) = self.find.cur.and_then(|i| self.find.hits.get(i)).cloned() else { return };
         let r = rects.iter().fold(Rect::NOTHING, |a, b| a.union(*b));
@@ -2287,6 +2577,10 @@ impl App {
         wanted.base.extend(want.iter().map(|&i| (self.view_id, i)));
         if thumbs {
             let mut thumbs_wanted = std::mem::take(&mut self.thumbs_wanted);
+            // Pages in view not rendered yet first: their thumbnails stand in
+            // meanwhile, and ones kept on disk (`thumbs`) come at once.
+            let stand_in: Vec<usize> = want.iter().copied().filter(|i| !self.base.contains_key(i) && !thumbs_wanted.contains(i)).collect();
+            thumbs_wanted.splice(0..0, stand_in);
             thumbs_wanted.retain(|&i| i < self.pages.len());
             wanted.thumbs.extend(thumbs_wanted.iter().copied());
             wanted.thumbs_missing.extend(thumbs_wanted.iter().copied().filter(|i| !self.thumbs.contains_key(i)));
@@ -2296,7 +2590,7 @@ impl App {
                     continue;
                 }
                 let (scale, size) = crate::render::thumb_size(self.pages[i]);
-                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb });
+                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
                 self.req_thumb.insert(i);
             }
             if self.thumbs.len() > MAX_THUMBS {
@@ -2327,10 +2621,12 @@ impl App {
             if self.failed.contains(&i) {
                 continue;
             }
-            let have = self.base.get(&i).map(|t| t.scale);
+            let flat_key = self.flat_key(i);
+            // A render without the flattened markups there are now is redone (and shown till then).
+            let have = self.base.get(&i).filter(|t| t.flat == flat_key).map(|t| t.scale);
             if have != Some(scale) && self.req_base.get(&i) != Some(&scale) {
                 let size = [(s.x * scale).round().max(1.0) as usize, (s.y * scale).round().max(1.0) as usize];
-                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base });
+                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base, flat: self.flat_on(i), flat_key });
                 self.req_base.insert(i, scale);
             }
         }
@@ -2348,8 +2644,26 @@ impl App {
             return;
         }
         let view = View { id: self.new_view_id(), zoom: self.zoom, offset: self.offset, canvas: self.canvas, ..Default::default() };
-        self.other = Some(Pane { doc: None, view });
+        self.other = Some(Pane { doc: None, view, page: None });
         self.active_left = true;
+    }
+
+    /// Shows page `page` of the shown document in split screen's other pane,
+    /// splitting the screen if need be (the active pane stays as it is).
+    fn open_page_in_split(&mut self, page: usize) {
+        if self.path.is_none() || page >= self.pages.len() {
+            return;
+        }
+        match self.other.as_ref().map(|o| o.doc) {
+            None => self.toggle_split(),
+            Some(Some(_)) => self.reset_other_view(),
+            Some(None) => {}
+        }
+        // The overview covers both panes: back to the sheets, to see it.
+        self.overview = false;
+        if let Some(o) = self.other.as_mut() {
+            o.page = Some(page);
+        }
     }
 
     /// Makes split screen's other pane the active one: keys, tools and the
@@ -2424,14 +2738,63 @@ impl App {
         }
     }
 
+    /// The strip over a split screen: each pane's document by its left edge,
+    /// and ⇄ between them to swap the two sides.
+    fn split_bar(&mut self, ui: &mut Ui, bar: Rect) {
+        let mid = bar.center().x.round();
+        let mine = self.file_name();
+        let other = self.with_other(|a| a.file_name()).unwrap_or_default();
+        let (left_name, right_name) = if self.active_left { (mine, other) } else { (other, mine) };
+        ui.painter_at(bar).rect_filled(bar, 0.0, ui.visuals().panel_fill);
+        let accent = crate::theme::accent(ui.visuals());
+        let weak = ui.visuals().weak_text_color();
+        let font = FontId::proportional(12.5);
+        let halves = [(bar.min.x + 8.0, mid - 22.0, left_name, self.active_left), (mid + 26.0, bar.max.x - 4.0, right_name, !self.active_left)];
+        for (x0, x1, name, active) in halves {
+            let p = ui.painter_at(Rect::from_x_y_ranges(x0..=x1, bar.y_range()));
+            p.text(pos2(x0, bar.center().y), Align2::LEFT_CENTER, name, font.clone(), if active { accent } else { weak });
+        }
+        let b = Rect::from_center_size(pos2(mid, bar.center().y), vec2(36.0, 20.0));
+        let r = ui.put(b, egui::Button::new("⇄").small()).on_hover_text("Swap the two sides (or drag a tab onto a side to show it there)");
+        if r.clicked() {
+            self.active_left = !self.active_left;
+        }
+    }
+
+    /// A tab dropped on a side of split screen (`on_other`: the side not active) shows there.
+    /// One already showing on the other side trades places with it.
+    fn drop_tab_on_pane(&mut self, i: usize, on_other: bool) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        // The tab whose document the other side shows (not another view of it, a page tab:
+        // that one goes where its document is, taking that side's view as switching to it does).
+        let shown_here = i == self.cur_tab;
+        let shown_there = self.tabs[i].parked.as_ref().is_some_and(|p| self.other.as_ref().is_some_and(|o| o.doc == Some(p.generation)));
+        if shown_here || shown_there {
+            if shown_here == on_other {
+                self.active_left = !self.active_left;
+            }
+            return;
+        }
+        if on_other {
+            self.activate_other();
+        }
+        self.switch_tab(i);
+    }
+
     /// Draws split screen's other pane into `r`, and keeps its view in bounds.
     fn paint_other(&mut self, ui: &mut Ui, r: Rect, now: f64) {
+        let page = self.other.as_mut().and_then(|o| o.page.take());
         self.with_other(|app| {
             app.inactive = true;
             app.canvas = r;
             if app.fit_pending && !app.pages.is_empty() && r.width() > 50.0 {
                 app.fit_pending = false;
                 app.fit_width();
+            }
+            if let Some(i) = page {
+                app.goto_page(i);
             }
             app.clamp_offset();
             if app.zoom != app.view_key.0 {
@@ -2513,8 +2876,9 @@ impl App {
             return;
         }
         for (key, size, _, _) in wanted {
-            if !self.patch.contains_key(&key) && !self.req_patch.contains_key(&key) {
-                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch });
+            let flat_key = self.flat_key(key.0);
+            if self.patch.get(&key).is_none_or(|t| t.flat != flat_key) && !self.req_patch.contains_key(&key) {
+                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch, flat: self.flat_on(key.0), flat_key });
                 self.req_patch.insert(key, need);
             }
         }
@@ -2602,8 +2966,12 @@ impl App {
         if a.hatchable() {
             a.style.hatch = self.tool_hatch.get(&self.tool).cloned();
         }
+        if a.takes_end() {
+            a.style.end = self.tool_end.get(&self.tool).copied().unwrap_or_default();
+        }
         if a.text_size().is_some() && !matches!(a.kind, Kind::Measure { .. }) {
             [a.style.bold, a.style.italic, a.style.underline] = self.text_format;
+            (a.style.align, a.style.valign) = self.text_align;
         }
     }
 
@@ -2705,6 +3073,58 @@ impl App {
         }
     }
 
+    /// A callout's or arrow's end: the selected ones', and the tool's for new ones.
+    fn set_end(&mut self, end: annot::End) {
+        if self.tool != Tool::Select {
+            self.tool_end.insert(self.tool, end);
+        }
+        if self.annots.iter().any(|a| self.selected.contains(&a.id) && a.takes_end()) {
+            self.edit_selected(|a| {
+                if a.takes_end() {
+                    a.style.end = end;
+                }
+            });
+        }
+    }
+
+    /// The end the toolbar shows, and whether to show it at all: for a
+    /// selected callout or arrow, or while drawing one.
+    fn shown_end(&self) -> Option<annot::End> {
+        match self.selected.iter().rev().filter_map(|&id| self.find(id)).find(|a| a.takes_end()) {
+            Some(a) => Some(a.style.end),
+            None if matches!(self.tool, Tool::Callout | Tool::Arrow) => Some(self.tool_end.get(&self.tool).copied().unwrap_or_default()),
+            None => None,
+        }
+    }
+
+    /// The end button beside the line type: a sample of the end; opens the list.
+    fn end_button(&mut self, ui: &mut Ui) {
+        let Some(shown) = self.shown_end() else { return };
+        let ink = ui.visuals().strong_text_color();
+        let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+        paint_end_sample(ui.painter(), rect.shrink2(vec2(4.0, 0.0)), shown, ink);
+        if resp.hovered() {
+            ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, ui.visuals().widgets.hovered.bg_stroke.color), egui::StrokeKind::Inside);
+        }
+        let resp = resp.on_hover_text(format!("Arrow end: {}", shown.name()));
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            for end in annot::End::ALL {
+                let picked = ui
+                    .horizontal(|ui| {
+                        let (r, sample) = ui.allocate_exact_size(vec2(60.0, 18.0), Sense::click());
+                        paint_end_sample(ui.painter(), r.shrink2(vec2(4.0, 0.0)), end, ink);
+                        sample_hover(ui, &sample);
+                        ui.selectable_label(end == shown, end.name()).clicked() || sample.clicked()
+                    })
+                    .inner;
+                if picked {
+                    self.set_end(end);
+                    ui.close();
+                }
+            }
+        });
+    }
+
     /// The line type the toolbar shows: the lead selected markup's, else the tool's.
     fn shown_line_type(&self) -> Option<Arc<LineType>> {
         match self.selected.iter().rev().filter_map(|&id| self.find(id)).find(|a| a.takes_line_type()) {
@@ -2787,7 +3207,8 @@ impl App {
     fn hit(&self, page: usize, p: Pos2) -> Option<u64> {
         let tol = HIT_PX / self.zoom;
         // The box round a markup first: only the few near the pointer are measured.
-        let mut hits = self.annots.iter().rev().filter(|a| a.page == page && a.bounds().expand(tol).contains(p) && a.distance(p) <= tol);
+        // Flattened ones are part of the sheet: picked from the markup list only.
+        let mut hits = self.annots.iter().rev().filter(|a| a.page == page && !a.style.flat && a.bounds().expand(tol).contains(p) && a.distance(p) <= tol);
         // Prefer a selected one, then topmost.
         hits.clone().find(|a| self.selected.contains(&a.id)).or_else(|| hits.next()).map(|a| a.id)
     }
@@ -2821,7 +3242,7 @@ impl App {
     fn with_group(&self, id: u64, single: bool) -> Vec<u64> {
         match self.find(id) {
             Some(a) if !single && a.group.is_some() => {
-                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group).map(|b| b.id).collect()
+                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && b.style.flat == a.style.flat).map(|b| b.id).collect()
             }
             Some(_) => vec![id],
             None => vec![],
@@ -2872,19 +3293,19 @@ impl App {
 
     fn handles(a: &Annot) -> Vec<(Handle, Pos2)> {
         match &a.kind {
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => {
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => {
                 let c = annot::rect_pts(*rect);
                 (0..4).map(|i| (Handle::Corner(c[(i + 2) % 4]), c[i])).collect()
             },
             Kind::Callout { anchor, leaders, .. } => {
                 let r = a.text_box().unwrap();
-                let mut hs = vec![(Handle::Anchor, *anchor), (Handle::BoxWidth, pos2(r.max.x, r.center().y))];
+                let mut hs = vec![(Handle::Anchor, *anchor), (Handle::BoxWidth, pos2(r.max.x, r.center().y)), (Handle::BoxHeight, pos2(r.center().x, r.max.y)), (Handle::BoxSize, r.max)];
                 hs.extend(leaders.iter().enumerate().map(|(i, tip)| (Handle::Leader(i), *tip)));
                 hs
             }
             Kind::Text { .. } => {
                 let r = a.text_box().unwrap();
-                vec![(Handle::BoxWidth, pos2(r.max.x, r.center().y))]
+                vec![(Handle::BoxWidth, pos2(r.max.x, r.center().y)), (Handle::BoxHeight, pos2(r.center().x, r.max.y)), (Handle::BoxSize, r.max)]
             }
             Kind::Arrow { a: p, b } | Kind::Line { a: p, b } => vec![(Handle::A, *p), (Handle::B, *b)],
             Kind::Pen { .. } => vec![],
@@ -2902,8 +3323,18 @@ impl App {
     }
 
     fn apply_handle(a: &mut Annot, h: Handle, p: Pos2) {
+        // A note box's height: set by hand, it keeps its size (no shrinking to the text).
+        if let (Some(r), Some(size), Handle::BoxHeight | Handle::BoxSize) = (a.text_box(), a.text_size(), h) {
+            if matches!(h, Handle::BoxSize) {
+                Self::apply_handle(a, Handle::BoxWidth, p);
+            }
+            let min_h = 2.0 * annot::pad(size) + annot::line_h(size);
+            a.style.box_h = Some((p.y - r.min.y).max(min_h));
+            a.wrap_w = a.text_box().map(|r| r.width());
+            return;
+        }
         match (&mut a.kind, h) {
-            (Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect }, Handle::Corner(opposite)) => {
+            (Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect }, Handle::Corner(opposite)) => {
                 *rect = Rect::from_two_pos(opposite, p);
             }
             (Kind::Image { rect, .. }, Handle::Corner(opposite)) => {
@@ -3014,7 +3445,7 @@ impl App {
         self.edit_selected(|a| a.color = COLORS[idx].0);
     }
 
-    /// Fill for the tool and the selected markups that take one: a colour
+    /// Fill for the tool and the selected markups that take one: a color
     /// index (`COLORS`, then white) or none.
     fn set_fill(&mut self, idx: Option<usize>) {
         // With Select it's an edit of the selection, not a default for what's placed next.
@@ -3022,7 +3453,7 @@ impl App {
             self.tool_fill.insert(self.tool, idx);
         }
         let alpha = self.fill_alpha;
-        // A recoloured fill keeps its opacity.
+        // A recolored fill keeps its opacity.
         self.edit_fills(|a| {
             let keep = a.effective_fill().map_or(alpha, |f| f.alpha);
             a.set_fill(idx.map(|i| Fill { color: fill_color(i), alpha: keep }));
@@ -3088,12 +3519,13 @@ impl App {
 
     fn step_text_size(&mut self, dir: i32) {
         let cur = self.lead_text_size().unwrap_or(self.text_size);
-        let i = TEXT_SIZES.iter().position(|&s| s >= cur).unwrap_or(TEXT_SIZES.len() - 1) as i32;
-        let next = TEXT_SIZES[(i + dir).clamp(0, TEXT_SIZES.len() as i32 - 1) as usize];
-        self.set_text_size(next);
+        // To the next preset size up or down (from one in between, the nearest that way).
+        let next = if dir > 0 { TEXT_SIZES.iter().copied().find(|&s| s > cur) } else { TEXT_SIZES.iter().rev().copied().find(|&s| s < cur) };
+        self.set_text_size(next.unwrap_or(cur));
     }
 
     fn set_text_size(&mut self, s: f32) {
+        let s = s.clamp(annot::TEXT_SIZE_MIN, annot::TEXT_SIZE_MAX);
         self.text_size = s;
         if self.lead_text_size().is_some() {
             self.edit_selected(|a| {
@@ -3101,6 +3533,411 @@ impl App {
                     *size = s;
                 }
             });
+        }
+    }
+
+    /// Adds copies of `src`, moved by `d` (and onto `page`, if given), and
+    /// selects them; copies of a group form a new group. One undo step.
+    fn add_copies(&mut self, src: Vec<Annot>, page: Option<usize>, d: Vec2) {
+        if src.is_empty() {
+            return;
+        }
+        self.snapshot();
+        self.selected.clear();
+        let mut groups = HashMap::new();
+        let mut next_group = self.next_group();
+        let last = self.pages.len().saturating_sub(1);
+        for a in src {
+            let id = self.next_id;
+            self.next_id += 1;
+            let group = a.group.map(|g| {
+                *groups.entry(g).or_insert_with(|| {
+                    next_group += 1;
+                    next_group - 1
+                })
+            });
+            let mut b = Annot { id, group, ..a };
+            // Into another document: onto a page it has.
+            b.page = page.unwrap_or(b.page).min(last);
+            b.translate_whole(d);
+            self.annots.push(b);
+            self.selected.push(id);
+        }
+        self.changed();
+    }
+
+    /// Ctrl+C / Ctrl+X: the selected markups, to paste here or in another tab,
+    /// and their text (notes' words, else what they are) for other programs.
+    fn copy_selection(&mut self, ctx: &egui::Context, cut: bool) {
+        let mut copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
+        if copies.is_empty() {
+            return;
+        }
+        copies.sort_by_key(page_order);
+        let text = copies.iter().map(|a| a.label().trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        ctx.copy_text(text.clone());
+        let n = copies.len();
+        self.clip = Some((text, copies));
+        self.clip_steps = 0;
+        if cut {
+            self.delete_selected();
+        }
+        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+    }
+
+    /// Ctrl+V with a picture on the clipboard (a snapshot, or from another
+    /// program): placed as an image where the pointer is. A snapshot comes in
+    /// at its own size; anything else as if at 150 dpi.
+    fn paste_picture(&mut self, at: Option<Pos2>) {
+        if let Some(p) = at {
+            self.activate_pane_at(p);
+        }
+        let target = at.filter(|s| self.canvas.contains(*s)).and_then(|s| self.page_at(s).map(|pg| (pg, self.screen_to_page(pg, s))));
+        // Placing happens in Select; switched to first, as switching cancels what's on its way.
+        if self.tool != Tool::Select {
+            self.set_tool(Tool::Select);
+        }
+        let (tx, grab, epoch) = (self.pictures.0.clone(), self.grab, self.picture_epoch);
+        self.pictures_in_flight += 1;
+        std::thread::spawn(move || {
+            let got = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|e| match e {
+                arboard::Error::ContentNotAvailable => "nothing to paste: copy markups, text or a picture first".to_string(),
+                e => e.to_string(),
+            });
+            let mut exact = false;
+            let stored = got.and_then(|img| {
+                let size = [img.width, img.height];
+                let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
+                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly.
+                // Known by its pixels, not only its size: another picture the same size isn't it.
+                let ours = grab.filter(|g| g.0 == size && g.2 == pixel_print(&img.bytes));
+                exact = ours.is_some();
+                let px = ours.map_or(px, |g| g.1 / 72.0 * 150.0);
+                Ok((image, name, px))
+            });
+            tx.send((stored, target, epoch, exact)).ok();
+        });
+    }
+
+    /// Ctrl+Shift+V: markups copied here go back where they were on their page,
+    /// onto the page under the pointer (else the one in view); copied from
+    /// several pages, each onto its own. Text from elsewhere pastes as with Ctrl+V.
+    fn paste_in_place(&mut self, text: String, at: Option<Pos2>) {
+        if !self.clip.as_ref().is_some_and(|c| c.0 == text) {
+            return self.paste(text, at);
+        }
+        self.commit_edit();
+        if let Some(p) = at {
+            self.activate_pane_at(p);
+        }
+        let Some((_, copies)) = self.clip.clone() else { return };
+        let one_page = copies.iter().all(|a| a.page == copies[0].page);
+        let page = at.filter(|p| self.canvas.contains(*p)).and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
+        self.add_copies(copies, one_page.then_some(page), Vec2::ZERO);
+        let n = self.selected.len();
+        self.toast(format!("Pasted {n} markup{} in place", if n == 1 { "" } else { "s" }));
+    }
+
+    /// Ctrl+V: markups copied here go where the pointer is (top left at it),
+    /// or just beside where they were; text from elsewhere becomes a note.
+    fn paste(&mut self, text: String, at: Option<Pos2>) {
+        self.commit_edit();
+        // Split screen: into the pane the pointer is over, whichever is active.
+        if let Some(p) = at {
+            self.activate_pane_at(p);
+        }
+        let target = at.filter(|p| self.canvas.contains(*p)).and_then(|p| self.page_at(p).map(|page| (page, self.screen_to_page(page, p))));
+        // What's on the clipboard is still what was copied here: the markups.
+        if let Some((_, copies)) = self.clip.as_ref().filter(|c| c.0 == text) {
+            let copies = copies.clone();
+            let one_page = copies.iter().all(|a| a.page == copies[0].page);
+            let bb = copies.iter().map(|a| a.bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
+            match target {
+                Some((page, p)) if one_page => self.add_copies(copies, Some(page), p - bb.min),
+                _ => {
+                    // Each paste a step further on, so they don't stack (the copies
+                    // themselves stay where they were, for pasting in place).
+                    self.clip_steps += 1;
+                    let d = vec2(12.0, 12.0) / self.zoom.max(0.1) * self.clip_steps as f32;
+                    self.add_copies(copies, None, d);
+                }
+            }
+            return;
+        }
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        // Text from another program: a note, its first line where the pointer is (else mid-view).
+        let (page, p) = target.unwrap_or_else(|| {
+            let page = self.current_page();
+            (page, self.screen_to_page(page, self.canvas.center()))
+        });
+        let size = self.text_size;
+        let box_w = annot::default_box_w(size);
+        let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
+        let at = p - vec2(annot::pad(size), annot::pad(size) + annot::line_h(size) / 2.0);
+        let pos = pos2(at.x.clamp(0.0, (bounds.max.x - box_w).max(0.0)), at.y.clamp(0.0, bounds.max.y.max(0.0)));
+        self.snapshot();
+        let id = self.add(page, Kind::Text { pos, box_w, text, size });
+        if let Some(a) = self.find_mut(id) {
+            a.fit_box_w();
+        }
+        self.set_tool(Tool::Select);
+        self.selected = vec![id];
+        self.changed();
+    }
+
+    /// What arranging moves: the selected markups on the lead one's page, a
+    /// group as one, with their bounds.
+    fn arrange_units(&self) -> Vec<(Vec<u64>, Rect)> {
+        let Some(page) = self.lead().map(|a| a.page) else { return Vec::new() };
+        let mut units: Vec<(Option<u64>, Vec<u64>, Rect)> = Vec::new();
+        for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)) {
+            // A callout lines up by its box: its arrows point where they point.
+            let r = if matches!(a.kind, Kind::Callout { .. }) { a.text_box().unwrap_or_else(|| a.bounds()) } else { a.bounds() };
+            match units.iter_mut().find(|u| u.0.is_some() && u.0 == a.group) {
+                Some(u) => {
+                    u.1.push(a.id);
+                    u.2 = u.2.union(r);
+                }
+                None => units.push((a.group, vec![a.id], r)),
+            }
+        }
+        units.into_iter().map(|(_, ids, r)| (ids, r)).collect()
+    }
+
+    /// Lines the selected markups up: several with each other (left edges to
+    /// the leftmost, say), one (or one group) with its page; or centers the
+    /// whole selection on its page. One undo step.
+    fn arrange_markups(&mut self, how: Arrange) {
+        let mut units = self.arrange_units();
+        let Some(page) = self.lead().map(|a| a.page).filter(|&p| p < self.pages.len()) else { return };
+        let sheet = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
+        if how == Arrange::PageCenter {
+            let all = units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1));
+            units = vec![(units.into_iter().flat_map(|u| u.0).collect(), all)];
+        }
+        if units.is_empty() {
+            return;
+        }
+        let to = if units.len() == 1 { sheet } else { units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1)) };
+        self.snapshot();
+        for (ids, b) in units {
+            let d = match how {
+                Arrange::Left => vec2(to.min.x - b.min.x, 0.0),
+                Arrange::Center => vec2(to.center().x - b.center().x, 0.0),
+                Arrange::Right => vec2(to.max.x - b.max.x, 0.0),
+                Arrange::Top => vec2(0.0, to.min.y - b.min.y),
+                Arrange::Middle => vec2(0.0, to.center().y - b.center().y),
+                Arrange::Bottom => vec2(0.0, to.max.y - b.max.y),
+                Arrange::PageCenter => to.center() - b.center(),
+            };
+            for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
+                // Lining up moves a callout's box, its arrow tips staying on what
+                // they point at; centering on the page moves the whole of it.
+                if how == Arrange::PageCenter {
+                    a.translate_whole(d);
+                } else {
+                    a.translate(d);
+                }
+            }
+        }
+        self.changed();
+    }
+
+    /// Right-click on a markup: it's selected (unless it already is) and a menu
+    /// of what can be done with the selection opens. Right-dragging still pans.
+    fn markup_menu(&mut self, resp: &egui::Response) {
+        if resp.secondary_clicked() && self.tool == Tool::Select && self.editing.is_none() {
+            let hit = resp.interact_pointer_pos().and_then(|s| self.markup_page_at(s).and_then(|pg| self.hit(pg, self.screen_to_page(pg, s))));
+            match hit {
+                Some(id) if !self.selected.contains(&id) => self.selected = self.with_group(id, false),
+                Some(_) => {}
+                None => self.selected.clear(),
+            }
+        }
+        egui::Popup::context_menu(resp).show(|ui| {
+            if self.selected.is_empty() {
+                ui.close();
+                return;
+            }
+            let ctx = ui.ctx().clone();
+            if ui.add(egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+                self.copy_selection(&ctx, true);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+                self.copy_selection(&ctx, false);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Delete").shortcut_text("Del")).clicked() {
+                self.delete_selected();
+                ui.close();
+            }
+            ui.separator();
+            self.stack_buttons(ui);
+            ui.separator();
+            let (flat, live) = self.selected.iter().filter_map(|&id| self.find(id)).fold((0, 0), |(f, l), a| if a.style.flat { (f + 1, l) } else { (f, l + 1) });
+            if live > 0 && ui.button("Flatten").on_hover_text("Make it part of the sheet: drawn under the other markups, no longer picked on the sheet, erasable, and in snapshots (the PDF itself is still untouched)").clicked() {
+                self.set_flat(true);
+                ui.close();
+            }
+            if flat > 0 && ui.button("Unflatten").on_hover_text("A markup again, over the sheet").clicked() {
+                self.set_flat(false);
+                ui.close();
+            }
+            if self.selected.len() > 1 && ui.add(egui::Button::new("Group").shortcut_text("Ctrl+G")).clicked() {
+                self.group_selected();
+                ui.close();
+            }
+            if self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.group.is_some()) && ui.add(egui::Button::new("Ungroup").shortcut_text("Ctrl+Shift+G")).clicked() {
+                self.ungroup_selected();
+                ui.close();
+            }
+            // How to add to what's selected: done on the sheet, so said here.
+            match self.sole().map(|a| &a.kind) {
+                Some(Kind::Callout { .. }) => {
+                    ui.weak("Ctrl+click the sheet: another leader");
+                }
+                Some(Kind::Poly { .. } | Kind::Measure { .. }) => {
+                    ui.weak("Ctrl+click: add a corner (on a corner: take it away)");
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Flattens the selected markups into the sheet, or makes them markups again
+    /// (erased areas stay as they are). One undo step.
+    fn set_flat(&mut self, flat: bool) {
+        let n = self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.style.flat != flat && !a.style.erase).count();
+        if n == 0 {
+            return;
+        }
+        self.edit_selected(|a| {
+            if !a.style.erase {
+                a.style.flat = flat;
+            }
+        });
+        if flat {
+            // Part of the sheet now: not picked there.
+            self.selected.clear();
+            self.toast(format!("Flattened {n} markup{} into the sheet · Ctrl+Z to undo", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    /// Bring to front, forward, backward, send to back: for the Arrange and right-click menus.
+    fn stack_buttons(&mut self, ui: &mut Ui) {
+        for (how, name, keys) in [
+            (Stack::Front, "Bring to front", "Ctrl+Shift+]"),
+            (Stack::Forward, "Bring forward", "Ctrl+]"),
+            (Stack::Backward, "Send backward", "Ctrl+["),
+            (Stack::Back, "Send to back", "Ctrl+Shift+["),
+        ] {
+            if ui.add(egui::Button::new(name).shortcut_text(keys)).clicked() {
+                self.restack(how);
+                ui.close();
+            }
+        }
+    }
+
+    /// Moves the selected markups up or down the stack (later ones are drawn
+    /// over earlier ones, and picked first). A step goes past the next
+    /// markup on the same page that overlaps it, so it shows. One undo step.
+    fn restack(&mut self, how: Stack) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let before = self.annots.iter().map(|a| a.id).collect::<Vec<_>>();
+        let sel = |a: &Annot| self.selected.contains(&a.id);
+        let mut order: Vec<Annot> = std::mem::take(&mut self.annots);
+        match how {
+            Stack::Front | Stack::Back => {
+                let (picked, rest): (Vec<Annot>, Vec<Annot>) = order.into_iter().partition(sel);
+                order = if how == Stack::Front { rest.into_iter().chain(picked).collect() } else { picked.into_iter().chain(rest).collect() };
+            }
+            Stack::Forward => {
+                for i in (0..order.len()).rev() {
+                    if !sel(&order[i]) {
+                        continue;
+                    }
+                    let b = order[i].bounds();
+                    let page = order[i].page;
+                    if let Some(j) = (i + 1..order.len()).find(|&j| !sel(&order[j]) && order[j].page == page && order[j].bounds().intersects(b)) {
+                        let a = order.remove(i);
+                        order.insert(j, a);
+                    }
+                }
+            }
+            Stack::Backward => {
+                for i in 0..order.len() {
+                    if !sel(&order[i]) {
+                        continue;
+                    }
+                    let b = order[i].bounds();
+                    let page = order[i].page;
+                    if let Some(j) = (0..i).rev().find(|&j| !sel(&order[j]) && order[j].page == page && order[j].bounds().intersects(b)) {
+                        let a = order.remove(i);
+                        order.insert(j, a);
+                    }
+                }
+            }
+        }
+        self.annots = order;
+        if self.annots.iter().map(|a| a.id).ne(before.iter().copied()) {
+            // Undo goes back to the old order.
+            let mut old = self.annots.clone();
+            old.sort_by_key(|a| before.iter().position(|&id| id == a.id));
+            let now = std::mem::replace(&mut self.annots, old);
+            self.snapshot();
+            self.annots = now;
+            self.changed();
+        }
+    }
+
+    /// The alignment the toolbar shows: the lead selected note's, else new notes'.
+    fn shown_align(&self) -> (annot::HAlign, annot::VAlign) {
+        self.selected.iter().rev().filter_map(|&id| self.find(id)).find(|a| a.text_box().is_some()).map_or(self.text_align, |a| (a.style.align, a.style.valign))
+    }
+
+    /// Aligns the selected notes' text (and new notes'): across, or up and down.
+    fn set_align(&mut self, h: Option<annot::HAlign>, v: Option<annot::VAlign>) {
+        if let Some(h) = h {
+            self.text_align.0 = h;
+        }
+        if let Some(v) = v {
+            self.text_align.1 = v;
+        }
+        if self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.text_box().is_some()) {
+            self.edit_selected(|a| {
+                if a.text_box().is_some() {
+                    a.style.align = h.unwrap_or(a.style.align);
+                    a.style.valign = v.unwrap_or(a.style.valign);
+                }
+            });
+        }
+        if self.editing.is_some() {
+            self.edit_needs_focus = true;
+        }
+    }
+
+    /// Sizes the selected notes' text to fill their boxes' width.
+    fn fit_text_to_box(&mut self) {
+        let notes = self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.text_box().is_some() && !text_of(a).trim().is_empty()).count();
+        if notes == 0 {
+            self.toast("Select a note or callout with text to fit its text to its box".into());
+            return;
+        }
+        self.edit_selected(|a| {
+            a.fit_text_to_box();
+        });
+        if let Some(size) = self.lead_text_size() {
+            self.text_size = size;
+        }
+        // The note being typed: what's typed so far is fitted, and it stays being typed.
+        if self.editing.is_some() {
+            self.edit_needs_focus = true;
         }
     }
 
@@ -3130,6 +3967,36 @@ impl App {
             self.goto_keys(ctx);
             return;
         }
+        // Copy, cut and paste come as events of their own (not key presses).
+        if !self.overview && !self.pages.is_empty() {
+            let (events, at) = ctx.input(|i| (i.events.clone(), i.pointer.hover_pos()));
+            for e in events {
+                match e {
+                    egui::Event::Copy => self.copy_selection(ctx, false),
+                    egui::Event::Cut => self.copy_selection(ctx, true),
+                    egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_key.0 = true,
+                    // Shift+Insert (Windows) pastes text too: what it pasted isn't a Ctrl+V's.
+                    egui::Event::Key { key: Key::Insert, pressed: false, .. } => self.v_key = (false, false),
+                    // Ctrl+V with a picture alone on the clipboard: no paste event, only its key coming up
+                    // (whichever of Ctrl and V comes up first).
+                    egui::Event::Key { key: Key::V, pressed: false, .. } => {
+                        if std::mem::take(&mut self.v_key) == (false, false) {
+                            self.paste_picture(at);
+                        }
+                    }
+                    // Ctrl+Shift+V: in place, where they were copied from.
+                    egui::Event::Paste(text) => {
+                        self.v_key.1 = true;
+                        if ctx.input(|i| i.modifiers.shift) {
+                            self.paste_in_place(text, at);
+                        } else {
+                            self.paste(text, at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let (cmd, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         if cmd {
@@ -3153,29 +4020,20 @@ impl App {
             if pressed(Key::G) {
                 if shift { self.ungroup_selected() } else { self.group_selected() }
             }
+            // Ctrl+] / Ctrl+[: forward / backward; with Shift, to the front / back.
+            let (fwd, back) = (pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket), pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket));
+            if fwd || back {
+                self.restack(match (fwd, shift) {
+                    (true, true) => Stack::Front,
+                    (true, false) => Stack::Forward,
+                    (false, false) => Stack::Backward,
+                    (false, true) => Stack::Back,
+                });
+            }
             if pressed(Key::D) && !self.selected.is_empty() {
-                self.snapshot();
                 let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
                 let copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
-                self.selected.clear();
-                // Copies of a group form a new group.
-                let mut groups = HashMap::new();
-                let mut next_group = self.next_group();
-                for a in copies {
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    let group = a.group.map(|g| {
-                        *groups.entry(g).or_insert_with(|| {
-                            next_group += 1;
-                            next_group - 1
-                        })
-                    });
-                    let mut b = Annot { id, group, ..a };
-                    b.translate(d);
-                    self.annots.push(b);
-                    self.selected.push(id);
-                }
-                self.changed();
+                self.add_copies(copies, None, d);
             }
             if pressed(Key::A) && self.overview {
                 self.page_sel = (0..self.pages.len()).collect();
@@ -3183,7 +4041,7 @@ impl App {
             if pressed(Key::A) && !self.pages.is_empty() && !self.overview {
                 let page = self.current_page();
                 self.set_tool(Tool::Select);
-                self.selected = self.annots.iter().filter(|a| a.page == page).map(|a| a.id).collect();
+                self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
             }
             if pressed(Key::Num0) {
                 self.fit_width();
@@ -3224,7 +4082,10 @@ impl App {
         if pressed(Key::M) {
             self.toggle_right_panel(false);
         }
-        if pressed(Key::I) {
+        // Shift+I: insert an image; I alone: the stamps panel.
+        if pressed(Key::I) && shift && !self.pages.is_empty() {
+            self.ask = Some(Pick::Picture);
+        } else if pressed(Key::I) {
             self.toggle_right_panel(true);
         }
         if pressed(Key::Y) {
@@ -3457,12 +4318,12 @@ impl App {
         } else if resp.hovered() {
             let icon = match self.tool {
                 Tool::Select => {
-                    let over = hover.and_then(|h| self.page_at(h).map(|pg| (pg, self.screen_to_page(pg, h))));
+                    let over = hover.and_then(|h| self.markup_page_at(h).map(|pg| (pg, self.screen_to_page(pg, h))));
                     match over {
                         Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
                         // Ctrl+click on empty space drops a leader on the selected callout.
-                        Some((pg, _)) if mods.ctrl && self.sole_callout(pg).is_some() => CursorIcon::Crosshair,
+                        Some((pg, _)) if mods.ctrl && (self.sole_callout(pg).is_some() || self.sole_outline(pg).is_some()) => CursorIcon::Crosshair,
                         _ => CursorIcon::Default,
                     }
                 }
@@ -3479,7 +4340,7 @@ impl App {
             self.drag = Drag::Ignore;
             return;
         }
-        let Some(page) = self.page_at(start) else {
+        let Some(page) = self.markup_page_at(start) else {
             self.drag = Drag::Pan;
             return;
         };
@@ -3508,7 +4369,7 @@ impl App {
                     }
                     // Markups selected on other pages stay put.
                     let ids = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)).map(|a| a.id).collect();
-                    Drag::Move { page, ids, last: p, before: self.annots.clone(), moved: false }
+                    Drag::Move { page, ids, start: p, last: p, before: self.annots.clone(), moved: false }
                 } else {
                     if !mods.add {
                         self.selected.clear();
@@ -3539,9 +4400,10 @@ impl App {
                     pts.push(p);
                 }
             }
-            Drag::Move { ids, last, moved, .. } => {
-                let d = p - *last;
-                *last = p;
+            Drag::Move { ids, start, last, moved, .. } => {
+                let to = if self.shift { straight(*start, p) } else { p };
+                let d = to - *last;
+                *last = to;
                 *moved = true;
                 for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
                     a.translate(d);
@@ -3549,7 +4411,16 @@ impl App {
             }
             Drag::Handle { id, handle, .. } => {
                 let (id, h) = (*id, *handle);
+                let shift = self.shift;
+                let size = page.and_then(|pg| self.pages.get(pg).copied()).unwrap_or(Vec2::splat(f32::INFINITY));
                 if let Some(a) = self.annots.iter_mut().find(|a| a.id == id) {
+                    // Shift: a line's end kept straight from its other end; a rectangle square.
+                    let p = match (&a.kind, h) {
+                        (Kind::Arrow { b, .. } | Kind::Line { b, .. }, Handle::A) if shift => straight(*b, p),
+                        (Kind::Arrow { a, .. } | Kind::Line { a, .. }, Handle::B) if shift => straight(*a, p),
+                        (Kind::Rect { .. } | Kind::Ellipse { .. } | Kind::Cloud { .. } | Kind::Highlight { .. }, Handle::Corner(fixed)) if shift => square_on(size, fixed, p),
+                        _ => p,
+                    };
                     Self::apply_handle(a, h, p);
                 }
             }
@@ -3591,7 +4462,7 @@ impl App {
             }
             Drag::Marquee { page, start, cur } => {
                 let r = Rect::from_two_pos(start, cur);
-                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && a.touches(r)).map(|a| a.id).collect();
+                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && a.touches(r)).map(|a| a.id).collect();
                 for id in hits {
                     self.select_more(self.with_group(id, false));
                 }
@@ -3606,7 +4477,7 @@ impl App {
         if was_editing {
             self.commit_edit();
         }
-        let Some(page) = self.page_at(screen) else {
+        let Some(page) = self.markup_page_at(screen) else {
             if !was_editing && !mods.add {
                 self.selected.clear();
             }
@@ -3619,7 +4490,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
             self.measure_point(page, p, double, mods.shift);
             return;
         }
@@ -3632,6 +4503,12 @@ impl App {
         // ends typing and right after placing a callout with C.
         if mods.ctrl && self.hit(page, p).is_none() && self.sole_callout(page).is_some() {
             self.add_leader_at(page, p);
+            return;
+        }
+        // The same with one polyline, polygon or measurement selected adds a
+        // corner on its nearest side (Ctrl+click a corner takes it away).
+        if mods.ctrl && self.sole_outline(page).is_some_and(|id| self.hit(page, p).is_none_or(|h| h == id)) {
+            self.add_vertex_at(page, p);
             return;
         }
         // The click that ends typing is otherwise swallowed.
@@ -3674,6 +4551,65 @@ impl App {
         self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Callout { .. })).map(|a| a.id)
     }
 
+    /// The selected markup when it's one polyline, polygon or measurement on `page`.
+    fn sole_outline(&self, page: usize) -> Option<u64> {
+        self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Poly { .. } | Kind::Measure { .. })).map(|a| a.id)
+    }
+
+    /// Ctrl+click with one polyline, polygon or measurement selected: a corner
+    /// at `p`, put into its side nearest `p`; on one of its corners, that
+    /// corner taken away (while it keeps enough to be what it is).
+    fn add_vertex_at(&mut self, page: usize, p: Pos2) {
+        let Some(id) = self.sole_outline(page) else { return };
+        let tol = HIT_PX / self.zoom;
+        let Some(a) = self.find(id) else { return };
+        let (pts, closed) = match &a.kind {
+            Kind::Poly { pts, closed } => (pts.clone(), *closed),
+            Kind::Measure { pts, area, .. } => (pts.clone(), *area),
+            _ => return,
+        };
+        let least = if closed { 3 } else { 2 };
+        let corner = pts.iter().position(|q| (*q - p).length() <= tol);
+        let mut new = pts.clone();
+        match corner {
+            Some(_) if pts.len() <= least => {
+                self.toast(format!("A {} needs at least {least} corners", if closed { "closed shape" } else { "line" }));
+                return;
+            }
+            Some(i) => {
+                new.remove(i);
+            }
+            None => {
+                let n = pts.len();
+                let sides = if closed { n } else { n.saturating_sub(1) };
+                let Some(i) = (0..sides).min_by(|&i, &j| {
+                    let d = |k: usize| annot::seg_dist(pts[k], pts[(k + 1) % n], p);
+                    d(i).total_cmp(&d(j))
+                }) else {
+                    return;
+                };
+                new.insert(i + 1, p);
+            }
+        }
+        // As with dragging a corner: a closed outline mustn't cross itself.
+        if closed && measure::not_simple(&new) {
+            self.toast("That would make the outline cross itself".into());
+            return;
+        }
+        self.snapshot();
+        if let Some(a) = self.find_mut(id) {
+            match &mut a.kind {
+                Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => *pts = new,
+                _ => {}
+            }
+        }
+        self.set_tool(Tool::Select);
+        self.changed();
+        if corner.is_none() {
+            self.toast("Corner added — drag it into place · Ctrl+click a corner to take it away".into());
+        }
+    }
+
     /// Ctrl+click on empty space with one callout selected: a new leader whose
     /// arrowhead sits at `tip` and whose tail meets the first leader's bend.
     /// Switches to Select so its tip can be dragged straight away.
@@ -3692,8 +4628,16 @@ impl App {
 
     fn create(&mut self, page: usize, start: Pos2, end: Pos2, dragged: bool) {
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
-        let end = bounds.clamp(end);
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon) {
+        // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
+        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
+        let end = if self.shift && straightened {
+            straight_on(self.pages[page], start, end)
+        } else if self.shift && squares(self.tool) && self.building.is_none() {
+            square_on(self.pages[page], start, end)
+        } else {
+            bounds.clamp(end)
+        };
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
             self.create_measure(page, start, end);
             return;
         }
@@ -3721,17 +4665,24 @@ impl App {
                 Kind::Callout { anchor: start, pos, box_w, text: String::new(), size, leaders: Vec::new() }
             }
             Tool::Text => {
-                let box_w = if dragged && rect.width() > 4.0 * size { rect.width() } else { annot::default_box_w(size) };
-                let x = rect.min.x.clamp(0.0, (bounds.max.x - box_w).max(0.0));
-                Kind::Text { pos: pos2(x, rect.min.y), box_w, text: String::new(), size }
+                let drawn = dragged && rect.width() > 4.0 * size;
+                let box_w = if drawn { rect.width() } else { annot::default_box_w(size) };
+                // A drawn box is where it was drawn; a click puts the first line's
+                // text where it was clicked (the box's padding round it).
+                let at = if drawn { rect.min } else { start - vec2(annot::pad(size), annot::pad(size) + annot::line_h(size) / 2.0) };
+                let h = annot::box_rect(Pos2::ZERO, box_w, "", size).height();
+                let x = at.x.clamp(0.0, (bounds.max.x - box_w).max(0.0));
+                let y = at.y.clamp(0.0, (bounds.max.y - h).max(0.0));
+                Kind::Text { pos: pos2(x, y), box_w, text: String::new(), size }
             }
             _ if tiny => return,
             Tool::Cloud => Kind::Cloud { rect },
             Tool::Rect => Kind::Rect { rect },
+            Tool::Ellipse => Kind::Ellipse { rect },
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -3742,6 +4693,10 @@ impl App {
         let id = self.add(page, kind);
         if let Some(a) = self.find_mut(id) {
             a.wrap_w = explicit_w;
+            // A box drawn taller than a line keeps the height drawn.
+            if explicit_w.is_some() && rect.height() > 2.0 * annot::pad(size) + annot::line_h(size) {
+                a.style.box_h = Some(rect.height());
+            }
         }
         if is_text {
             self.start_edit(id);
@@ -3757,7 +4712,7 @@ impl App {
     fn measure_point(&mut self, page: usize, p: Pos2, double: bool, shift: bool) {
         let p = Rect::from_min_size(Pos2::ZERO, self.pages[page]).clamp(p);
         let tol = HIT_PX / self.zoom;
-        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon), self.tool == Tool::Calibrate);
+        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), self.tool == Tool::Calibrate);
         let Some((pg, pts)) = &mut self.building else {
             self.building = Some((page, vec![p]));
             if !calibrating {
@@ -3773,7 +4728,7 @@ impl App {
             return;
         }
         let last = *pts.last().unwrap();
-        let p = if shift { square(last, p) } else { p };
+        let p = if shift { straight_on(self.pages[page], last, p) } else { p };
         // egui counts any two clicks within 0.3 s as a double-click, wherever they
         // land: clicking corners out quickly would finish the line and start
         // another. Only a second click on the point just placed finishes it.
@@ -3821,6 +4776,13 @@ impl App {
             }
             Tool::Polygon if pts.len() >= 3 => self.add_poly(page, pts, true),
             Tool::Polygon => self.toast("A polygon needs at least three points".into()),
+            Tool::Erase | Tool::Snapshot if pts.len() >= 3 && measure::not_simple(&pts) => {
+                self.building = Some((page, pts));
+                self.toast("The outline crosses itself: Backspace to take back a point, or Esc to drop it".into());
+            }
+            Tool::Erase if pts.len() >= 3 => self.add_erase(page, pts),
+            Tool::Snapshot if pts.len() >= 3 => self.take_snapshot(page, pts),
+            Tool::Erase | Tool::Snapshot => self.toast("An outline needs at least three points".into()),
             _ => {}
         }
     }
@@ -3838,7 +4800,7 @@ impl App {
             }
             return;
         }
-        let squared = if self.shift { square(start, end) } else { end };
+        let squared = if self.shift { straight_on(self.pages[page], start, end) } else { end };
         match self.tool {
             Tool::Length => self.add_measure(page, vec![start, squared], false),
             Tool::Area => {
@@ -3852,6 +4814,16 @@ impl App {
                 let r = Rect::from_two_pos(start, end);
                 if r.width().min(r.height()) * self.zoom >= 3.0 {
                     self.add_poly(page, annot::rect_pts(r), true);
+                }
+            }
+            Tool::Erase | Tool::Snapshot => {
+                let r = Rect::from_two_pos(start, end);
+                if r.width().min(r.height()) * self.zoom >= 3.0 {
+                    if self.tool == Tool::Erase {
+                        self.add_erase(page, annot::rect_pts(r));
+                    } else {
+                        self.take_snapshot(page, annot::rect_pts(r));
+                    }
                 }
             }
             Tool::Calibrate => self.set_calibration(page, start, squared),
@@ -3870,12 +4842,45 @@ impl App {
     /// Whether a click at `p` would close the outline being clicked out `pts`:
     /// back on its first point, for an area, polygon or polyline of three points or more.
     fn closes_on(&self, pts: &[Pos2], p: Pos2) -> bool {
-        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
+        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline | Tool::Erase | Tool::Snapshot) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
     }
 
     /// Whether the tool clicks out a polyline or polygon (rather than a measurement).
     fn outlining(&self) -> bool {
-        matches!(self.tool, Tool::Polyline | Tool::Polygon)
+        matches!(self.tool, Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot)
+    }
+
+    /// Erases the part of page `page` inside `pts`: paper white over the sheet
+    /// and its flattened markups, under the rest (a flattened markup of its own).
+    fn add_erase(&mut self, page: usize, pts: Vec<Pos2>) {
+        self.snapshot();
+        let id = self.add(page, Kind::Poly { pts, closed: true });
+        if let Some(a) = self.find_mut(id) {
+            a.style = Style { erase: true, flat: true, ..Style::default() };
+        }
+        self.selected.clear();
+        self.toast("Erased from the sheet (markups stay) · Ctrl+Z to undo".into());
+    }
+
+    /// Asks for a picture of the part of page `page` inside `pts` (the sheet
+    /// and its flattened markups), for the clipboard.
+    fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>) {
+        let Some(w) = &self.worker else { return };
+        let flat: Vec<Annot> = self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect();
+        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat });
+        self.toast("Taking the snapshot…".into());
+    }
+
+    /// A snapshot came back: onto the clipboard, and kept to know it when pasted.
+    fn snapshot_taken(&mut self, ctx: &egui::Context, r: Result<(egui::ColorImage, Vec2), String>) {
+        match r {
+            Ok((image, size)) => {
+                self.grab = Some((image.size, size, pixel_print(image.as_raw())));
+                ctx.copy_image(image);
+                self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+            }
+            Err(e) => self.toast(format!("Couldn't take the snapshot: {e}")),
+        }
     }
 
     fn add_poly(&mut self, page: usize, pts: Vec<Pos2>, closed: bool) {
@@ -3953,6 +4958,8 @@ impl App {
         let mut open = true;
         let mut apply: Option<(f64, String)> = None;
         let mut remove = None;
+        let mut show = None;
+        let mut fix: Option<(usize, f64, String)> = None;
         let mut copy_all = false;
         egui::Window::new("Scale").open(&mut open).resizable(false).default_pos(self.canvas.right_top() + vec2(-330.0, 20.0)).show(ctx, |ui| {
             ui.set_max_width(300.0);
@@ -3973,6 +4980,19 @@ impl App {
                     }
                 });
             });
+            let found_at = self.scale_win.found_at.get(&page).cloned().unwrap_or_default();
+            // A new region: the scales written inside it first (a detail's title says its scale).
+            let inside = target.map(|r| measure::written_in(&found_at, r)).unwrap_or_default();
+            if !inside.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Written inside it:");
+                    for (label, ratio) in &inside {
+                        if ui.button(egui::RichText::new(label).strong()).on_hover_text("Written inside this region. Use it for the region").clicked() {
+                            apply = Some((Scale::from_ratio(page, None, *ratio, label).per_pt, label.clone()));
+                        }
+                    }
+                });
+            }
             let found = self.scale_win.found.get(&page).cloned().unwrap_or_default();
             if !found.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -4028,14 +5048,31 @@ impl App {
                     self.scale_win.target = None;
                 }
             });
-            let regions: Vec<(usize, String)> = self.scales.iter().enumerate().filter(|(_, s)| s.page == page && s.region.is_some()).map(|(i, s)| (i, s.label.clone())).collect();
-            for (n, (i, label)) in regions.iter().enumerate() {
+            let regions: Vec<(usize, Scale)> = self.scales.iter().enumerate().filter(|(_, s)| s.page == page && s.region.is_some()).map(|(i, s)| (i, s.clone())).collect();
+            for (n, (i, s)) in regions.iter().enumerate() {
+                let r = s.region.unwrap_or(Rect::NOTHING);
                 ui.horizontal(|ui| {
-                    ui.label(format!("Region {}: {label}", n + 1));
+                    ui.label(format!("Region {}: {}", n + 1, s.label));
+                    if ui.small_button("Show").on_hover_text("Zoom to this region: measurements inside it use its scale").clicked() {
+                        show = Some(r);
+                    }
                     if ui.small_button("Remove").clicked() {
                         remove = Some(*i);
                     }
                 });
+                // A region set at one scale round a detail whose title says another.
+                let written = measure::region_mismatch(s, &found_at);
+                if !written.is_empty() {
+                    let names: Vec<&str> = written.iter().map(|(l, _)| l.as_str()).collect();
+                    ui.colored_label(Color32::from_rgb(230, 120, 0), format!("⚠ Written inside region {}: {}. Measurements there use {}.", n + 1, names.join(", "), s.label));
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, ratio) in &written {
+                            if ui.small_button(format!("Use {label} for region {}", n + 1)).clicked() {
+                                fix = Some((*i, *ratio, label.clone()));
+                            }
+                        }
+                    });
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -4074,6 +5111,18 @@ impl App {
             self.scales.remove(i);
             self.changed();
         }
+        if let Some(r) = show {
+            self.zoom_to(page, r);
+        }
+        if let Some((i, ratio, label)) = fix {
+            if i < self.scales.len() {
+                self.snapshot();
+                let s = &mut self.scales[i];
+                *s = Scale::from_ratio(s.page, s.region, ratio, &label);
+                self.changed();
+                self.toast(format!("Region scale now {label}"));
+            }
+        }
         if copy_all {
             if let Some(s) = self.scales.iter().find(|s| s.page == page && s.region.is_none()).cloned() {
                 self.snapshot();
@@ -4102,9 +5151,11 @@ impl App {
         let csv = measure::csv(&order, &self.scales, units);
         let unscaled = order.iter().filter(|a| measure::measured(a, &self.scales).is_none()).count();
         match std::fs::write(&out, csv) {
-            Ok(()) if unscaled > 0 => self.toast(format!("Measurements → {} ({unscaled} with no scale)", out.display())),
-            Ok(()) => self.toast(format!("Measurements → {}", out.display())),
-            Err(e) => self.toast(format!("Could not write {}: {e}", out.display())),
+            Ok(()) => {
+                let more = if unscaled > 0 { format!("\n{unscaled} with no scale") } else { String::new() };
+                self.notify("Measurements exported", file_and_folder(&out) + &more, Some(out), true);
+            }
+            Err(e) => self.notify("Measurements not exported", format!("Could not write {}: {e}", out.display()), None, false),
         }
     }
 
@@ -4396,7 +5447,7 @@ impl App {
     }
 
     /// The markup `place` puts down for a press at `start` released at `end`:
-    /// centred on a click, or (images) sized by the drag.
+    /// centered on a click, or (images) sized by the drag.
     fn placed_kind(&self, place: &Place, start: Pos2, end: Pos2) -> Kind {
         let dragged = (end - start).length() * self.zoom > 6.0;
         match place {
@@ -4509,6 +5560,210 @@ impl App {
         self.toast(msg + " · check them in the overview (O)");
     }
 
+    // -----------------------------------------------------------------------
+    // My toolbar
+
+    /// Pages a page button acts on: those picked in the overview, else the one in view.
+    fn action_pages(&self) -> Vec<usize> {
+        if self.overview && !self.page_sel.is_empty() {
+            self.page_sel.iter().copied().collect()
+        } else {
+            vec![self.current_page()]
+        }
+    }
+
+    fn action_tool(a: Action) -> Option<Tool> {
+        Some(match a {
+            Action::Select => Tool::Select,
+            Action::Callout => Tool::Callout,
+            Action::Text => Tool::Text,
+            Action::Cloud => Tool::Cloud,
+            Action::Rect => Tool::Rect,
+            Action::Ellipse => Tool::Ellipse,
+            Action::Highlight => Tool::Highlight,
+            Action::Arrow => Tool::Arrow,
+            Action::Line => Tool::Line,
+            Action::Pen => Tool::Pen,
+            Action::Polyline => Tool::Polyline,
+            Action::Polygon => Tool::Polygon,
+            Action::Length => Tool::Length,
+            Action::Area => Tool::Area,
+            Action::Erase => Tool::Erase,
+            Action::Snapshot => Tool::Snapshot,
+            _ => return None,
+        })
+    }
+
+    /// Whether the button shows as on (its tool or panel is).
+    fn action_on(&self, a: Action) -> bool {
+        match a {
+            Action::Stamps => self.show_stamps,
+            Action::Scale => self.scale_win.open,
+            Action::Split => self.other.is_some(),
+            Action::Overview => self.overview,
+            Action::Find => self.find.open,
+            _ => Self::action_tool(a).is_some_and(|t| t == self.tool),
+        }
+    }
+
+    fn action_enabled(&self, a: Action) -> bool {
+        let doc = !self.pages.is_empty();
+        let sel = !self.selected.is_empty();
+        let pages = doc && self.path.is_some() && !self.read_only;
+        match a {
+            Action::Undo => !self.undo.is_empty(),
+            Action::Redo => !self.redo.is_empty(),
+            Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::InsertPage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
+            Action::DeletePage => pages && self.pages.len() > 1,
+            Action::Export => self.path.is_some(),
+            Action::Stamps => true,
+            _ => doc,
+        }
+    }
+
+    fn run_action(&mut self, a: Action) {
+        if let Some(t) = Self::action_tool(a) {
+            if self.overview {
+                self.toggle_overview();
+            }
+            self.set_tool(t);
+            return;
+        }
+        match a {
+            Action::InsertImage => self.ask = Some(Pick::Picture),
+            Action::Stamps => self.toggle_right_panel(true),
+            Action::Scale => self.scale_win.open = !self.scale_win.open,
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::Flatten => self.set_flat(true),
+            Action::BringToFront => self.restack(Stack::Front),
+            Action::SendToBack => self.restack(Stack::Back),
+            Action::Group => self.group_selected(),
+            Action::Ungroup => self.ungroup_selected(),
+            Action::InsertPage => {
+                let last = *self.action_pages().last().unwrap_or(&0);
+                self.insert_blank(last, true);
+            }
+            Action::DeletePage => {
+                let pages = self.action_pages();
+                self.delete_pages(&pages);
+            }
+            Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => {
+                let deg = match a {
+                    Action::RotateClockwise => 90,
+                    Action::RotateCounterclockwise => -90,
+                    _ => 180,
+                };
+                let pages = self.action_pages();
+                self.rotate_pages(&pages, deg);
+            }
+            Action::Split => self.toggle_split(),
+            Action::Overview => self.toggle_overview(),
+            Action::FitWidth => self.fit_width(),
+            Action::FitPage => self.fit_page(),
+            Action::Find => {
+                self.find.open = true;
+                self.find.focus = true;
+            }
+            Action::Export => self.export(ExportMode::Flatten, false),
+            _ => {}
+        }
+    }
+
+    /// The row of buttons picked in "My toolbar…".
+    fn quick_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for a in self.prefs.toolbar.clone() {
+                if matches!(a, Action::Undo | Action::InsertPage | Action::Split | Action::Erase | Action::Flatten) {
+                    ui.separator();
+                }
+                let b = egui::Button::selectable(self.action_on(a), egui::RichText::new(a.icon()).size(16.0)).min_size(vec2(28.0, 26.0));
+                if ui.add_enabled(self.action_enabled(a), b).on_hover_text(a.name()).on_disabled_hover_text(a.name()).clicked() {
+                    self.run_action(a);
+                }
+            }
+            ui.separator();
+            if ui.small_button("✏").on_hover_text("Change this toolbar").clicked() {
+                self.customize_bar = true;
+            }
+        });
+    }
+
+    /// Picks and orders the buttons on "My toolbar".
+    fn customize_bar_win(&mut self, ctx: &egui::Context) {
+        if !self.customize_bar {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("My toolbar").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+            ui.label("Buttons for the tools and actions you use most, in a row under the main toolbar. Page buttons act on the page in view (or the pages picked in the overview).");
+            ui.separator();
+            let mut bar = self.prefs.toolbar.clone();
+            ui.columns(2, |cols| {
+                cols[0].strong("On the bar");
+                if bar.is_empty() {
+                    cols[0].weak("Nothing yet: add from the list, or start with a suggested set.");
+                    if cols[0].button("Use the suggested set").clicked() {
+                        bar = crate::quickbar::STARTER.to_vec();
+                    }
+                }
+                egui::ScrollArea::vertical().id_salt("bar-on").max_height(380.0).show(&mut cols[0], |ui| {
+                    let mut change: Option<(usize, i32)> = None;
+                    let n = bar.len();
+                    for (i, a) in bar.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Earlier").clicked() {
+                                change = Some((i, -1));
+                            }
+                            if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Later").clicked() {
+                                change = Some((i, 1));
+                            }
+                            if ui.small_button("✖").on_hover_text("Take off the bar").clicked() {
+                                change = Some((i, 0));
+                            }
+                            ui.label(format!("{}  {}", a.icon(), a.name()));
+                        });
+                    }
+                    match change {
+                        Some((i, 0)) => {
+                            bar.remove(i);
+                        }
+                        Some((i, d)) => bar.swap(i, (i as i32 + d) as usize),
+                        None => {}
+                    }
+                });
+                cols[1].strong("Add");
+                egui::ScrollArea::vertical().id_salt("bar-all").max_height(380.0).show(&mut cols[1], |ui| {
+                    for a in Action::ALL {
+                        if bar.contains(&a) {
+                            continue;
+                        }
+                        if ui.button(format!("{}  {}", a.icon(), a.name())).clicked() {
+                            bar.push(a);
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off (the bar hides)").clicked() {
+                    bar.clear();
+                }
+                if ui.button("Done").clicked() {
+                    self.customize_bar = false;
+                }
+            });
+            if bar != self.prefs.toolbar {
+                self.prefs.toolbar = bar;
+                self.prefs_dirty = true;
+            }
+        });
+        if !open {
+            self.customize_bar = false;
+        }
+    }
+
     fn toggle_right_panel(&mut self, stamps: bool) {
         self.show_review = false;
         if stamps {
@@ -4594,7 +5849,8 @@ impl App {
         painter.rect_filled(self.canvas, 0.0, crate::theme::canvas(ui.visuals()));
         let k = self.text_metrics(&painter);
         let shadow = crate::theme::page_shadow(ui.visuals());
-        for i in self.visible_pages() {
+        let vis = self.visible_pages();
+        for &i in &vis {
             let pr = self.page_doc_rect(i);
             let sr = Rect::from_min_max(self.to_screen(pr.min), self.to_screen(pr.max));
             painter.add(shadow.as_shape(sr, 0.0));
@@ -4618,15 +5874,29 @@ impl App {
                     painter.image(t.tex.id(), r, uv, Color32::WHITE);
                 }
             }
-
-            let pp = painter.with_clip_rect(sr.intersect(self.canvas));
+        }
+        // Markups over all the sheets, so one running off its page (a note too
+        // long for where it is) still shows past the edge rather than being cut off.
+        let pp = painter.with_clip_rect(self.canvas);
+        for &i in &vis {
             // The part of the page on screen (page points), with room for strokes
             // drawn wider than their width when zoomed far out: markups wholly
             // outside it aren't drawn at all.
             let shown = Rect::from_min_max(self.screen_to_page(i, self.canvas.min), self.screen_to_page(i, self.canvas.max)).expand(4.0 / self.zoom);
-            for a in self.annots.iter().filter(|a| a.page == i) {
+            // Flattened markups and erased areas first: part of the sheet, so kept on it.
+            let sheet = Rect::from_min_max(self.page_to_screen(i, Pos2::ZERO), self.page_to_screen(i, self.pages[i].to_pos2()));
+            let on_sheet = pp.with_clip_rect(sheet.intersect(self.canvas));
+            let on_page = self.annots.iter().filter(|a| a.page == i);
+            // Drawn into the sheet's renders, under the PDF's own comments as in an export;
+            // painted here only until renders with them as they are now arrive.
+            let flat_rendered = self.flat_rendered(i);
+            for a in on_page.clone().filter(|a| a.style.flat && !flat_rendered).chain(on_page.filter(|a| !a.style.flat)) {
                 let g = a.geom();
                 if !g.bounds.intersects(shown) {
+                    continue;
+                }
+                if a.style.flat {
+                    paint_prims(&on_sheet, self.page_to_screen(i, Pos2::ZERO), self.zoom, &g.prims, k, 1.0, &self.textures);
                     continue;
                 }
                 if Some(a.id) == self.editing && !self.inactive {
@@ -4652,10 +5922,16 @@ impl App {
             let drag = if self.inactive { &Drag::None } else { &self.drag };
             match drag {
                 Drag::Create { page, start, cur } if *page == i && self.building.is_none() => {
-                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline) { square(*start, *cur) } else { *cur };
+                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
+                        straight_on(self.pages[i], *start, *cur)
+                    } else if self.shift && squares(self.tool) {
+                        square_on(self.pages[i], *start, *cur)
+                    } else {
+                        *cur
+                    };
                     let preview = self.preview_kind(*start, cur);
                     if let Some(kind) = preview {
-                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion) { [0, 150, 255] } else { self.color() };
+                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                         let mut a = self.sketch(i, color, kind);
                         measure::relabel(std::slice::from_mut(&mut a), &self.scales, self.prefs.units);
                         paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
@@ -4691,14 +5967,14 @@ impl App {
                 let mut closing = false;
                 if let Some(h) = self.hover.filter(|h| self.page_at(*h) == Some(*page)) {
                     let h = self.screen_to_page(i, h);
-                    let h = if self.shift { square(*pts.last().unwrap(), h) } else { h };
+                    let h = if self.shift { straight_on(self.pages[i], *pts.last().unwrap(), h) } else { h };
                     closing = self.closes_on(&pts, h);
                     if !closing {
                         pts.push(h);
                     }
                 }
                 let calibrating = self.tool == Tool::Calibrate;
-                let color = if calibrating { [0, 150, 255] } else { self.color() };
+                let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                 let kind = if self.outlining() {
                     Kind::Poly { pts: pts.clone(), closed: (self.tool == Tool::Polygon || closing) && pts.len() >= 3 }
                 } else {
@@ -4735,7 +6011,7 @@ impl App {
                     pp.circle_stroke(self.page_to_screen(i, p), 4.0, Stroke::new(1.5, SEL));
                 }
             }
-            // Where a stamp being placed will land: the drag so far, or centred on the pointer.
+            // Where a stamp being placed will land: the drag so far, or centered on the pointer.
             if let Some(place) = self.placing.as_ref().filter(|_| !self.inactive) {
                 let at = match &self.drag {
                     Drag::Place { page, start, cur } => (*page == i).then_some((*start, *cur)),
@@ -4769,10 +6045,23 @@ impl App {
                 _ => None,
             };
             let sole = self.sole().map(|a| a.id);
+            // A wholly selected group: one outline round it, not one round each piece.
+            // (Flattened pieces are part of the sheet: a group of their own.)
+            let mut groups: HashMap<(u64, bool), (Rect, bool)> = HashMap::new();
+            for a in self.annots.iter().filter(|a| a.page == i) {
+                if let Some(g) = a.group {
+                    let e = groups.entry((g, a.style.flat)).or_insert((Rect::NOTHING, true));
+                    e.0 = e.0.union(a.bounds());
+                    e.1 &= self.selected.contains(&a.id);
+                }
+            }
+            let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&(g, a.style.flat)).is_some_and(|e| e.1)) && sole != Some(a.id);
             for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || marquee.is_some_and(|r| a.touches(r)))) {
-                let b = a.bounds();
-                let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
-                pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
+                if !in_group(a) {
+                    let b = a.bounds();
+                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
+                    pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
+                }
                 if sole == Some(a.id) {
                     for (_, hp) in Self::handles(a) {
                         let c = self.page_to_screen(i, hp);
@@ -4780,19 +6069,10 @@ impl App {
                     }
                 }
             }
-            // One outline round each wholly selected group.
-            let mut groups: HashMap<u64, (Rect, bool)> = HashMap::new();
-            for a in self.annots.iter().filter(|a| a.page == i) {
-                if let Some(g) = a.group {
-                    let e = groups.entry(g).or_insert((Rect::NOTHING, true));
-                    e.0 = e.0.union(a.bounds());
-                    e.1 &= self.selected.contains(&a.id);
-                }
-            }
             for (b, all) in groups.into_values() {
                 if all {
-                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(8.0);
-                    pp.rect_stroke(r, 3.0, Stroke::new(1.0, SEL.gamma_multiply(0.7)), egui::StrokeKind::Outside);
+                    let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
+                    pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
                 }
             }
         }
@@ -4811,6 +6091,7 @@ impl App {
             Tool::Text => Kind::Rect { rect },
             Tool::Cloud => Kind::Cloud { rect },
             Tool::Rect => Kind::Rect { rect },
+            Tool::Ellipse => Kind::Ellipse { rect },
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: cur },
             Tool::Line => Kind::Line { a: start, b: cur },
@@ -4818,7 +6099,7 @@ impl App {
             Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), size },
             Tool::Calibrate => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
-            Tool::Polygon => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
+            Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
             Tool::ScaleRegion => Kind::Rect { rect },
             Tool::Select | Tool::Pen => return None,
         })
@@ -4832,10 +6113,16 @@ impl App {
         };
         let (page, size, color) = (a.page, a.text_size().unwrap(), a.color);
         let r = a.text_box().unwrap();
+        let halign = match a.style.align {
+            annot::HAlign::Left => egui::Align::LEFT,
+            annot::HAlign::Center => egui::Align::Center,
+            annot::HAlign::Right => egui::Align::RIGHT,
+        };
+        let drop = a.text_drop();
         let k = self.text_k.unwrap_or((1.0, 0.8));
         let z = self.zoom;
         let pad = annot::pad(size);
-        let pos = self.page_to_screen(page, r.min + vec2(pad, pad));
+        let pos = self.page_to_screen(page, r.min + vec2(pad, pad + drop));
         let width = (r.width() - 2.0 * pad) * z;
         let fs = (size * z * k.0).max(6.0);
         let mut text = text_of(a).to_string();
@@ -4858,7 +6145,9 @@ impl App {
             // The cursor isn't known until the edit is shown: a frame laid out
             // by inference at most, then by what's stored.
             let f = annot::carry_fmts(&old_text, &fmts_now, t, typing, whole, None);
-            ui.painter().layout_job(note_job(t, &f, fs, ink, wrap))
+            let mut job = note_job(t, &f, fs, ink, wrap);
+            job.halign = halign;
+            ui.painter().layout_job(job)
         };
         let out = egui::Area::new(egui::Id::new("greenline-edit"))
             .fixed_pos(pos)
@@ -4874,6 +6163,7 @@ impl App {
                     .margin(egui::Margin::ZERO)
                     .desired_width(width.max(20.0))
                     .desired_rows(1)
+                    .horizontal_align(halign)
                     // Its row height sizes the editor and the caret, even with a layouter
                     // (which still picks each word's face; the styled faces share this height).
                     .font(FontId::new(fs, helv()))
@@ -4978,11 +6268,18 @@ impl App {
                     self.show_review = !self.show_review;
                     ui.close();
                 }
+                ui.separator();
+                if ui.selectable_label(!self.prefs.toolbar.is_empty(), "My toolbar…").on_hover_text("A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page").clicked() {
+                    self.customize_bar = true;
+                    ui.close();
+                }
             });
             // The active tool labels its menu, so what clicks will draw stays in sight.
             let label = match self.tool {
                 Tool::Calibrate => "Calibrate",
                 Tool::ScaleRegion => "Scale region",
+                Tool::Erase => "Erase",
+                Tool::Snapshot => "Snapshot",
                 t => TOOLS.iter().find(|(x, ..)| *x == t).map_or("Select", |(_, label, _)| *label),
             };
             ui.menu_button(format!("{label} ⏷"), |ui| {
@@ -4997,7 +6294,16 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.add_enabled(!self.pages.is_empty(), egui::Button::new("Insert image…")).on_hover_text("A photo or sketch as a markup (or drop a PNG/JPEG on a sheet)").clicked() {
+                if ui.selectable_label(self.tool == Tool::Erase, "Erase").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
+                    self.set_tool(Tool::Erase);
+                    ui.close();
+                }
+                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
+                    self.set_tool(Tool::Snapshot);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(!self.pages.is_empty(), egui::Button::new("Insert image…   (Shift+I)")).on_hover_text("A photo or sketch as a markup (or drop a PNG/JPEG on a sheet)").clicked() {
                     self.ask = Some(Pick::Picture);
                     ui.close();
                 }
@@ -5008,6 +6314,27 @@ impl App {
             })
             .response
             .on_hover_text("Markup tool: the button shows the active one");
+            ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
+                ui.menu_button("Arrange ⏷", |ui| {
+                    let several = self.arrange_units().len() > 1;
+                    ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
+                    for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
+                        if ui.button(name).clicked() {
+                            self.arrange_markups(how);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
+                        self.arrange_markups(Arrange::PageCenter);
+                        ui.close();
+                    }
+                    ui.separator();
+                    self.stack_buttons(ui);
+                })
+                .response
+                .on_hover_text("Line selected markups up: with each other, or one (or one group) with the page");
+            });
             ui.separator();
             let cur = self.lead().map(|a| a.color).unwrap_or(self.color());
             for (i, (c, name)) in COLORS.iter().enumerate() {
@@ -5029,14 +6356,30 @@ impl App {
                 self.set_width(w);
             }
             self.line_type_button(ui);
+            self.end_button(ui);
+            // Any size in range by dragging or typing; the presets and fitting in its menu.
             let cur_size = self.lead_text_size().unwrap_or(self.text_size);
-            egui::ComboBox::from_id_salt("tsize").width(56.0).selected_text(format!("Text {cur_size} pt")).show_ui(ui, |ui| {
+            let mut size = cur_size;
+            let r = ui.add(egui::DragValue::new(&mut size).range(annot::TEXT_SIZE_MIN..=annot::TEXT_SIZE_MAX).speed(0.2).max_decimals(1).prefix("Text ").suffix(" pt"));
+            if r.on_hover_text(format!("Text size, {} to {} pt (Shift+[ / Shift+])", annot::TEXT_SIZE_MIN, annot::TEXT_SIZE_MAX)).changed() {
+                self.set_text_size(size);
+            }
+            ui.menu_button("⏷", |ui| {
                 for s in TEXT_SIZES {
                     if ui.selectable_label(s == cur_size, format!("{s} pt")).clicked() {
                         self.set_text_size(s);
+                        ui.close();
                     }
                 }
-            });
+                ui.separator();
+                let notes = self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.text_box().is_some());
+                if ui.add_enabled(notes, egui::Button::new("Fit text to box")).on_hover_text("The biggest text that fits the selected notes' boxes (drag a box's bottom edge or corner to give it a height; without one, the text fills its width)").clicked() {
+                    self.fit_text_to_box();
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("Text size presets, and fitting text to its box");
             let fmt = self.shown_format();
             let labels = [
                 (egui::RichText::new("B").strong(), "Bold (Ctrl+B)"),
@@ -5048,10 +6391,32 @@ impl App {
                     self.toggle_format(i);
                 }
             }
+            let (h, v) = self.shown_align();
+            use annot::{HAlign, VAlign};
+            let shown = match h {
+                HAlign::Left => "Left ⏷",
+                HAlign::Center => "Center ⏷",
+                HAlign::Right => "Right ⏷",
+            };
+            ui.menu_button(shown, |ui| {
+                for (a, name) in [(HAlign::Left, "Left"), (HAlign::Center, "Center"), (HAlign::Right, "Right")] {
+                    if ui.selectable_label(h == a, name).clicked() {
+                        self.set_align(Some(a), None);
+                    }
+                }
+                ui.separator();
+                for (a, name) in [(VAlign::Top, "Top"), (VAlign::Middle, "Middle"), (VAlign::Bottom, "Bottom")] {
+                    if ui.selectable_label(v == a, name).on_hover_text("In a box taller than its text (drag its bottom edge)").clicked() {
+                        self.set_align(None, Some(a));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Text alignment in notes and callouts: left, center or right; top, middle or bottom");
         });
     }
 
-    /// Fill swatch: opens a picker for the fill colour (or none) and its opacity.
+    /// Fill swatch: opens a picker for the fill color (or none) and its opacity.
     fn fill_button(&mut self, ui: &mut Ui) {
         let shown = self.shown_fill();
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 18.0), Sense::click());
@@ -5146,11 +6511,12 @@ impl App {
                 last_set = Some(set.as_str());
                 let on = shown.as_ref().is_some_and(|s| *s.pattern == **h);
                 let row = ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::hover());
+                    let (r, sample) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::click());
                     paint_hatch_sample(ui.painter(), r, h, &self.textures);
-                    ui.selectable_label(on, h.name.trim())
+                    sample_hover(ui, &sample);
+                    ui.selectable_label(on, h.name.trim()).clicked() || sample.clicked()
                 });
-                if row.inner.clicked() {
+                if row.inner {
                     pick = Some(Some(h.clone()));
                 }
             }
@@ -5179,9 +6545,10 @@ impl App {
             egui::ScrollArea::vertical().id_salt("linetypes").max_height(360.0).show(ui, |ui| {
                 let row = |ui: &mut Ui, lt: Option<&LineType>, name: &str, on: bool| {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(90.0, 18.0), Sense::hover());
+                        let (r, sample) = ui.allocate_exact_size(vec2(90.0, 18.0), Sense::click());
                         paint_line_sample(ui.painter(), r, lt, ink, &self.textures);
-                        ui.selectable_label(on, name).clicked()
+                        sample_hover(ui, &sample);
+                        ui.selectable_label(on, name).clicked() || sample.clicked()
                     })
                     .inner
                 };
@@ -5260,7 +6627,7 @@ impl App {
                             self.scale_win.open = true;
                         }
                         ui.separator();
-                        ui.label(format!("{} markups", self.annots.len()));
+                        ui.label(match self.annots.len() { 1 => "1 markup".to_string(), n => format!("{n} markups") });
                         ui.separator();
                         if self.selected.len() > 1 {
                             ui.label(format!("{} selected", self.selected.len()));
@@ -5343,14 +6710,14 @@ impl App {
     }
 
     fn anchor(&self, page: usize, after: bool) -> Option<Anchor> {
-        let page = self.layout.as_ref().map_or_else(|| (page < self.pages.len()).then_some(crate::pages::PageRef { id: page as u64, src: Src::Source { page } }), |l| l.pages.get(page).cloned())?;
+        let page = self.layout.as_ref().map_or_else(|| (page < self.pages.len()).then_some(crate::pages::PageRef { id: page as u64, src: Src::Source { page }, rotate: 0 }), |l| l.pages.get(page).cloned())?;
         Some(Anchor { page, after })
     }
 
     /// Where pages inserted at `a` go now (the end if its page has gone).
     fn anchor_index(&self, a: &Anchor) -> usize {
         let l = self.layout_now();
-        l.pages.iter().position(|p| *p == a.page).map_or(l.pages.len(), |i| i + a.after as usize)
+        l.pages.iter().position(|p| p.id == a.page.id && p.src == a.page.src).map_or(l.pages.len(), |i| i + a.after as usize)
     }
 
     /// The pages a menu or drag on page `i` is for: the overview's picked pages if it's one of them.
@@ -5373,6 +6740,12 @@ impl App {
     /// markups and scales go with their pages (those on deleted pages go too),
     /// in one undo step.
     fn arrange(&mut self, new: Layout, sizes: Vec<Vec2>, done: String) {
+        self.arrange_with(new, sizes, done, |_| {});
+    }
+
+    /// `arrange`, with `adjust` making changes of its own to the markups and
+    /// scales (counted in the old order) within the same undo step.
+    fn arrange_with(&mut self, new: Layout, sizes: Vec<Vec2>, done: String, adjust: impl FnOnce(&mut Self)) {
         self.commit_edit();
         if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
             self.end_drag();
@@ -5383,6 +6756,7 @@ impl App {
         let old = self.layout_now();
         let map = crate::pages::remap(&old.pages, &new.pages);
         let before = (self.annots.clone(), self.scales.clone(), old, self.pages.clone());
+        adjust(self);
         let len = new.pages.len();
         let to = |p: usize| moved_to(&map, len, p);
         self.annots.retain_mut(|a| to(a.page).map(|n| a.page = n).is_some());
@@ -5413,10 +6787,34 @@ impl App {
         let old = self.layout_now();
         let map = crate::pages::remap(&old.pages, &new.pages);
         let to = |p: usize| map.get(p).copied().flatten();
+        // Pages turned: what was rendered or read of them doesn't follow them.
+        let turned: HashSet<usize> = (0..old.pages.len()).filter_map(|p| to(p).filter(|&n| new.pages.get(n).is_some_and(|q| q.rotate != old.pages[p].rotate))).collect();
+        let kept = |p: usize| to(p).filter(|n| !turned.contains(n));
+        // How far each old page turns, and its size before: proposals on it turn with it.
+        let turns: Vec<Option<(i32, Vec2)>> = (0..old.pages.len())
+            .map(|p| {
+                let n = to(p)?;
+                let d = new.pages.get(n)?.rotate as i32 - old.pages[p].rotate as i32;
+                (d.rem_euclid(360) != 0).then(|| (d, self.pages.get(p).copied().unwrap_or_default()))
+            })
+            .collect();
         let keep_view = (!self.pages.is_empty()).then(|| {
             let c = self.current_page();
             (c, self.offset.y - self.page_y[c])
         });
+        // So do the document's other tabs.
+        let (from_gen, old_y) = (self.generation, self.page_y.clone());
+        let keep_tabs: Vec<(usize, usize, f32)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(k, t)| t.view_of.as_ref().filter(|v| v.0 == from_gen).map(|v| (k, &v.1)))
+            .filter(|_| !old_y.is_empty())
+            .map(|(k, v)| {
+                let c = page_in_middle(&old_y, v.offset, v.canvas, v.zoom);
+                (k, c, v.offset.y - old_y[c])
+            })
+            .collect();
         // Split screen's other view of this document stays on its page too.
         let keep_other = if self.other.as_ref().is_some_and(|o| o.doc.is_none()) && !self.pages.is_empty() {
             self.with_other(|app| {
@@ -5426,10 +6824,12 @@ impl App {
         } else {
             None
         };
-        follow(&mut self.base, |k| to(*k));
-        follow(&mut self.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
-        follow(&mut self.thumbs, |k| to(*k));
-        follow(&mut self.scale_win.found, |k| to(*k));
+        follow(&mut self.base, |k| kept(*k));
+        follow(&mut self.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
+        follow(&mut self.thumbs, |k| kept(*k));
+        follow(&mut self.scale_win.found, |k| kept(*k));
+        // Where it's written moves with its page.
+        follow(&mut self.scale_win.found_at, |k| kept(*k));
         self.scale_win.asked = self.scale_win.found.keys().copied().collect();
         self.failed = self.failed.iter().filter_map(|&p| to(p)).collect();
         self.page_sel = self.page_sel.iter().filter_map(|&p| to(p)).collect();
@@ -5438,8 +6838,8 @@ impl App {
         self.req_patch.clear();
         self.req_thumb.clear();
         if let Some(o) = self.other.as_mut().filter(|o| o.doc.is_none()) {
-            follow(&mut o.view.base, |k| to(*k));
-            follow(&mut o.view.patch, |k| to(k.0).map(|p| (p, k.1, k.2)));
+            follow(&mut o.view.base, |k| kept(*k));
+            follow(&mut o.view.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
             o.view.req_base.clear();
             o.view.req_patch.clear();
         }
@@ -5471,6 +6871,18 @@ impl App {
                 o.view.offset.y = self.page_y[n] + dy;
             }
         }
+        for t in self.tabs.iter_mut().filter_map(|t| t.view_of.as_mut()).filter(|v| v.0 == from) {
+            t.0 = self.generation;
+            follow(&mut t.1.base, |k| kept(*k));
+            follow(&mut t.1.patch, |k| kept(k.0).map(|p| (p, k.1, k.2)));
+            t.1.req_base.clear();
+            t.1.req_patch.clear();
+        }
+        for (k, c, dy) in keep_tabs {
+            if let (Some(n), Some(v)) = (to(c), self.tabs[k].view_of.as_mut()) {
+                v.1.offset.y = self.page_y[n] + dy;
+            }
+        }
         // Found again on the new pages (the old search's answers are dropped with its generation).
         if self.find.open {
             self.start_search();
@@ -5480,7 +6892,7 @@ impl App {
         }
         self.dirty = true;
         self.save_sidecar();
-        self.carry_proposals(crate::pages::fingerprint(Some(&old)), &map)
+        self.carry_proposals(crate::pages::fingerprint(Some(&old)), &map, &turns)
     }
 
     /// Proposals made for the arrangement `old` follow their pages to the
@@ -5488,7 +6900,7 @@ impl App {
     /// markups file, and mark what they propose with it).
     /// Those on pages deleted are taken out and returned, as partial batches
     /// (with their old page numbers).
-    fn carry_proposals(&mut self, old: u64, map: &[Option<usize>]) -> Vec<proposals::Proposal> {
+    fn carry_proposals(&mut self, old: u64, map: &[Option<usize>], turns: &[Option<(i32, Vec2)>]) -> Vec<proposals::Proposal> {
         let new = crate::pages::fingerprint(self.layout.as_ref());
         let (Some(path), Some(file)) = (self.path.clone(), self.props_path.clone()) else { return Vec::new() };
         if old == new || self.dirty || !file.exists() {
@@ -5501,8 +6913,25 @@ impl App {
             for b in p.batches.iter_mut().filter(|b| b.layout == old) {
                 let (annots, gone_annots): (Vec<Annot>, Vec<Annot>) = std::mem::take(&mut b.annots).into_iter().partition(|a| to(a.page).is_some());
                 let (scales, gone_scales): (Vec<Scale>, Vec<Scale>) = std::mem::take(&mut b.scales).into_iter().partition(|x| to(x.page).is_some());
-                b.annots = annots.into_iter().map(|a| Annot { page: to(a.page).unwrap(), ..a }).collect();
-                b.scales = scales.into_iter().map(|x| Scale { page: to(x.page).unwrap(), ..x }).collect();
+                let turn = |p: usize| turns.get(p).copied().flatten();
+                b.annots = annots
+                    .into_iter()
+                    .map(|mut a| {
+                        if let Some((d, size)) = turn(a.page) {
+                            a.turn(d, size);
+                        }
+                        Annot { page: to(a.page).unwrap(), ..a }
+                    })
+                    .collect();
+                b.scales = scales
+                    .into_iter()
+                    .map(|mut x| {
+                        if let (Some((d, size)), Some(r)) = (turn(x.page), x.region.as_mut()) {
+                            *r = Rect::from_two_pos(annot::turn_point(r.min, d, size), annot::turn_point(r.max, d, size));
+                        }
+                        Scale { page: to(x.page).unwrap(), ..x }
+                    })
+                    .collect();
                 if !gone_annots.is_empty() || !gone_scales.is_empty() {
                     taken.push(proposals::Proposal { annots: gone_annots, scales: gone_scales, ..b.clone() });
                 }
@@ -5589,6 +7018,39 @@ impl App {
         let sizes = crate::pages::moved(&self.pages, pages, before);
         let what = if pages.len() == 1 { format!("Moved page {}", pages[0] + 1) } else { format!("Moved {} pages", pages.len()) };
         self.arrange(new, sizes, what);
+    }
+
+    /// Turns `pages` clockwise by `degrees` (90, 180 or -90): their markups and
+    /// scale regions turn with them, notes staying upright. One undo step.
+    fn rotate_pages(&mut self, pages: &[usize], degrees: i32) {
+        if !self.can_arrange() {
+            return;
+        }
+        let pages: Vec<usize> = pages.iter().copied().filter(|&p| p < self.pages.len()).collect();
+        if pages.is_empty() {
+            return;
+        }
+        let new = crate::pages::rotate_pages(&self.layout_now(), &pages, degrees);
+        let quarter = degrees.rem_euclid(180) == 90;
+        let old_sizes = self.pages.clone();
+        let sizes: Vec<Vec2> = old_sizes.iter().enumerate().map(|(i, s)| if quarter && pages.contains(&i) { vec2(s.y, s.x) } else { *s }).collect();
+        let what = match degrees.rem_euclid(360) {
+            90 => "clockwise",
+            180 => "180°",
+            _ => "counterclockwise",
+        };
+        let done = if pages.len() == 1 { format!("Turned page {} {what}", pages[0] + 1) } else { format!("Turned {} pages {what}", pages.len()) };
+        self.arrange_with(new, sizes, done, |app| {
+            for a in app.annots.iter_mut().filter(|a| pages.contains(&a.page)) {
+                a.turn(degrees, old_sizes[a.page]);
+            }
+            for x in app.scales.iter_mut().filter(|x| pages.contains(&x.page)) {
+                if let Some(r) = &mut x.region {
+                    let size = old_sizes[x.page];
+                    *r = Rect::from_two_pos(annot::turn_point(r.min, degrees, size), annot::turn_point(r.max, degrees, size));
+                }
+            }
+        });
     }
 
     fn delete_pages(&mut self, pages: &[usize]) {
@@ -5734,6 +7196,13 @@ impl App {
     fn page_menu(&mut self, ui: &mut Ui, i: usize) {
         let pages = self.pages_for(i);
         let mut op = None;
+        if ui.button("Open in new tab").on_hover_text("Another view of this document, sharing its markups").clicked() {
+            op = Some(PageOp::Tab(i));
+        }
+        if ui.button("Open in split view").clicked() {
+            op = Some(PageOp::Split(i));
+        }
+        ui.separator();
         if ui.button("Insert blank page before").clicked() {
             op = Some(PageOp::Blank(i, false));
         }
@@ -5745,6 +7214,13 @@ impl App {
         }
         if ui.button("Insert pages from file after…").clicked() {
             op = Some(PageOp::FromFile(i, true));
+        }
+        ui.separator();
+        for (deg, name) in [(90, "Rotate 90° clockwise"), (180, "Rotate 180°"), (-90, "Rotate 90° counterclockwise")] {
+            let name = if pages.len() == 1 { name.to_string() } else { format!("{name} ({} pages)", pages.len()) };
+            if ui.button(name).clicked() {
+                op = Some(PageOp::Rotate(pages.clone(), deg));
+            }
         }
         ui.separator();
         let label = if pages.len() == 1 { format!("Delete page {}", i + 1) } else { format!("Delete {} pages", pages.len()) };
@@ -5760,9 +7236,12 @@ impl App {
     /// Makes the change a page menu asked for (after the thumbnails are drawn).
     fn page_op(&mut self) {
         match self.page_op.take() {
+            Some(PageOp::Tab(i)) => self.open_page_in_tab(i),
+            Some(PageOp::Split(i)) => self.open_page_in_split(i),
             Some(PageOp::Blank(i, after)) => self.insert_blank(i, after),
             Some(PageOp::FromFile(i, after)) => self.ask_insert(i, after),
             Some(PageOp::Delete(pages)) => self.delete_pages(&pages),
+            Some(PageOp::Rotate(pages, deg)) => self.rotate_pages(&pages, deg),
             None => {}
         }
     }
@@ -5867,7 +7346,9 @@ impl App {
         }
         let k = self.text_k.unwrap_or((1.0, 0.8));
         let clip = painter.with_clip_rect(r);
-        for a in self.annots.iter().filter(|a| a.page == i) {
+        // Flattened ones first, as on the canvas and in exports: they're part of the sheet.
+        let on_page = self.annots.iter().filter(|a| a.page == i);
+        for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
             let g = a.geom();
             // In a thumbnail markups show where they are, not what they say.
             if !speck(&clip, r.min, z, a, &g, 6.0) {
@@ -6187,9 +7668,9 @@ impl App {
                 edit.request_focus();
             }
         } else {
-            let colour = ui.visuals().text_color();
-            let galley = ui.painter().layout(e.name.clone(), FontId::proportional(13.0), colour, name_rect.width());
-            ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, colour);
+            let color = ui.visuals().text_color();
+            let galley = ui.painter().layout(e.name.clone(), FontId::proportional(13.0), color, name_rect.width());
+            ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
         }
         let resp = resp.on_hover_text("Click, then click on the sheet to place it (or drag to size it). Right-click to rename or remove.");
         if resp.clicked() {
@@ -6293,12 +7774,12 @@ impl App {
                         continue;
                     }
                 }
-                let (label, colour) = if note.is_empty() {
+                let (label, color) = if note.is_empty() {
                     (kind.to_string(), ui.visuals().weak_text_color())
                 } else {
                     (note.replace('\n', " "), ui.visuals().text_color())
                 };
-                let mut job = egui::text::LayoutJob::simple(label, FontId::proportional(13.0), colour, (width - 26.0).max(40.0));
+                let mut job = egui::text::LayoutJob::simple(label, FontId::proportional(13.0), color, (width - 26.0).max(40.0));
                 job.wrap.max_rows = 4;
                 job.wrap.overflow_character = Some('…');
                 let galley = ui.painter().layout_job(job);
@@ -6314,7 +7795,7 @@ impl App {
                 }
                 let sw = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(9.0, 9.0));
                 ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(color[0], color[1], color[2]));
-                ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, colour);
+                ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, color);
                 let resp = if note.is_empty() { resp } else { resp.on_hover_text(note) };
                 if resp.clicked() {
                     clicked = Some(*id);
@@ -6345,14 +7826,76 @@ impl App {
         let mut order: Vec<&Annot> = self.annots.iter().collect();
         order.sort_by_key(|a| page_order(a));
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut csv = String::from("No,Page,Type,Colour,Comment\n");
+        let mut csv = String::from("No,Page,Type,Color,Comment\n");
         for (n, a) in order.iter().enumerate() {
-            let colour = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
-            csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), colour, q(note_of(a).trim()));
+            let color = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
+            csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()));
         }
         match std::fs::write(&out, csv) {
-            Ok(()) => self.toast(format!("Comment list → {}", out.display())),
-            Err(e) => self.toast(format!("Could not write {}: {e}", out.display())),
+            Ok(()) => self.notify("Comment list exported", file_and_folder(&out), Some(out), true),
+            Err(e) => self.notify("Comment list not exported", format!("Could not write {}: {e}", out.display()), None, false),
+        }
+    }
+
+    /// The notice in the corner after an export: what was written, with
+    /// buttons to open it or show it in its folder.
+    fn notice(&mut self, ctx: &egui::Context, now: f64) {
+        let Some(n) = &mut self.notice else { return };
+        if n.until.is_nan() {
+            n.until = now + 10.0;
+        }
+        if now >= n.until {
+            self.notice = None;
+            return;
+        }
+        let ok = n.ok;
+        let mut close = false;
+        let mut open = None;
+        let area = egui::Area::new(egui::Id::new("greenline-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -40.0)).show(ctx, |ui| {
+            let color = if ok { crate::theme::accent(ui.visuals()) } else { Color32::from_rgb(200, 60, 45) };
+            egui::Frame::popup(ui.style()).stroke(Stroke::new(1.5, color)).inner_margin(12.0).show(ui, |ui| {
+                ui.set_max_width(420.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(if ok { "✔" } else { "⚠" }).size(22.0).color(color));
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&n.title).strong().color(color));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new("×").frame(false)).on_hover_text("Close").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.add(egui::Label::new(&n.body).wrap());
+                        if let Some(f) = &n.file {
+                            ui.horizontal(|ui| {
+                                if ui.button("Open").clicked() {
+                                    open = Some((f.clone(), false));
+                                }
+                                if ui.button("Show in folder").clicked() {
+                                    open = Some((f.clone(), true));
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+        });
+        // Kept up while the pointer is on it.
+        if area.response.contains_pointer() && n.until.is_finite() {
+            n.until = n.until.max(now + 3.0);
+        }
+        if n.until.is_finite() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((n.until - now).max(0.05)));
+        }
+        if let Some((f, reveal)) = open {
+            close = true;
+            if let Err(e) = open_in_system(&f, reveal) {
+                self.toast(format!("Could not open {}: {e}", f.display()));
+            }
+        }
+        if close {
+            self.notice = None;
         }
     }
 
@@ -6366,7 +7909,7 @@ impl App {
                 let rows = [
                     ("C", "Callout: press on the target, drag to where the note goes (click = quick note)"),
                     ("T", "Text box (click, or drag for width)"),
-                    ("K / R / H", "Revision cloud / rectangle / highlight (drag)"),
+                    ("K / R / B / H", "Revision cloud / rectangle / ellipse / highlight (drag; Shift: square or circle)"),
                     ("A / L / P", "Arrow / line / pen"),
                     ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
                     ("D / E", "Measure length / area: click the points, double-click or Enter to finish (drag: one segment / a rectangle)"),
@@ -6378,26 +7921,38 @@ impl App {
                     ("Drag on empty page", "Select every markup the box crosses (Ctrl/Shift adds)   ·   Ctrl+A all on page"),
                     ("Esc / Ctrl+Enter", "Finish typing"),
                     ("Ctrl+B / I / U", "Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the selected notes (also the B I U buttons)"),
-                    ("1–6", "Colour (applies to all selected)   ·   fill swatch beside the colours: fill, opacity and hatch"),
+                    ("1–6", "Color (applies to all selected)   ·   fill swatch beside the colors: fill, opacity and hatch"),
                     ("Line sample beside the width", "Line type: dashed, dotted, or one from the pattern library (set its folder below)"),
-                    ("[ ]", "Line width   ·   { } text size"),
+                    ("[ ]", "Line width   ·   { } text size (4–72 pt; type any size in the toolbar, or ⏷ ▸ Fit text to box)"),
+                    ("Note box edges", "Drag a note's right edge for its width, its bottom edge or corner for its height (or draw the box with T); Left ⏷ aligns its text left, center or right and top, middle or bottom"),
+                    ("Shift while drawing or dragging", "Keeps lines, arrows, measurements, line ends and moves straight: across, up and down, or at 45°"),
+                    ("Arrange ⏷ (toolbar)", "Align the selected markups' left, center, right, top, middle or bottom edges (one on its own, or one group: to the page), or center them on the page"),
                     ("Del", "Delete selection   ·   Ctrl+D duplicate"),
+                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste markups (pasted where the pointer is, also into another tab); text copied from another program pastes as a note"),
+                    ("Ctrl+Shift+V", "Paste in place: the markups where they were copied from, on the page under the pointer"),
+                    ("Ctrl+V with a picture copied", "Pastes it on the sheet as an image markup (a Snapshot, or a picture from another program)"),
+                    ("Ctrl+click, polyline or polygon selected", "Add a corner on a side (Ctrl+click a corner to take it away)"),
+                    ("Right-click a markup", "Cut, copy, delete, stack order, flatten or unflatten, group"),
+                    ("Flatten (right-click)", "Makes markups part of the sheet: drawn under the others, not picked, and erasable with the Erase tool (tool menu); Snapshot copies part of the sheet to the clipboard"),
+                    ("Arrow sample beside the line type", "End of the selected callouts and arrows: arrow, open arrow, dot, open dot, dash, slash or none"),
+                    ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
                     ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
                     ("S / O / M / I", "Page thumbnails / overview of all pages / markup list / stamps"),
                     ("Ctrl+G / Ctrl+Shift+G", "Group / ungroup the selection   ·   Alt+click one piece of a group"),
                     ("In overview", "Arrows move, Enter opens, Ctrl+wheel resizes, O or Esc closes"),
-                    ("Pages", "Drag a thumbnail (sidebar or overview) to move the page; right-click to insert blank pages or pages from another PDF, or delete"),
+                    ("Pages", "Drag a thumbnail (sidebar or overview) to move the page; right-click to open it in a new tab (another view of the same document) or split view, insert blank pages or pages from another PDF, rotate, or delete"),
                     ("In overview", "Ctrl+click / Shift+click pick pages (Ctrl+A all) to drag or delete (Del) together"),
                     ("Wheel / Ctrl+wheel", "Scroll / zoom at cursor"),
                     ("Middle or right drag, Space+drag", "Pan"),
                     ("W / F / G", "Fit width / fit page / go to page"),
                     ("Z", "Zoom to the selected markups"),
                     ("Ctrl+Tab / Ctrl+W", "Next tab (Shift: previous; also Ctrl+PgDn/PgUp) / close tab — opening another PDF opens it in a new tab; drag a tab to move it"),
-                    ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there"),
+                    ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there (or drag the tab onto a side); ⇄ swaps the sides"),
+                    ("Panels ⏷ ▸ My toolbar…", "A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page"),
                     ("Ctrl+N", "New blank document: pick the page size and count, then mark up or drop images on it"),
-                    ("Drop an image", "A PNG or JPEG dropped on a sheet is placed there as a markup (also tool menu ▸ Insert image…)"),
+                    ("Shift+I or drop an image", "Insert a PNG or JPEG photo or sketch as a markup: Shift+I picks one (also tool menu ▸ Insert image…); one dropped on a sheet is placed there"),
                     ("Ctrl+F", "Find text in the document: Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes"),
                     ("Zoom % (status bar)", "Click for fit width, fit page, actual size and preset zooms"),
                     ("PgUp PgDn ← →  Home End", "Previous / next page"),
@@ -6466,9 +8021,9 @@ impl eframe::App for App {
         self.poll_dialog();
         self.poll_patterns();
         self.poll_cli();
-        while let Ok((stored, target, generation)) = self.pictures.1.try_recv() {
+        while let Ok((stored, target, generation, exact)) = self.pictures.1.try_recv() {
             self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
-            self.picture_ready(stored, target, generation);
+            self.picture_ready(stored, target, generation, exact);
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -6486,11 +8041,23 @@ impl eframe::App for App {
                 }
             }
         }
+        // Files another launch handed over (`instance`): each opens in a tab, and the window comes forward.
+        if let Some(paths) = crate::instance::received() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+            for p in paths {
+                self.open(p);
+            }
+        }
 
         // Measurements read from the scales as they are now (cheap: measurements only).
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         self.relabel_proposals();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if !self.prefs.toolbar.is_empty() {
+            egui::Panel::top("quickbar").show(ui, |ui| self.quick_bar(ui));
+        }
         if self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         }
@@ -6527,6 +8094,14 @@ impl eframe::App for App {
         } else {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let full = ui.max_rect();
+            // Split screen: each pane's document named over it, and a button to swap them.
+            let full = if self.other.is_some() {
+                let bar = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 22.0));
+                self.split_bar(ui, bar);
+                Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max)
+            } else {
+                full
+            };
             // Split screen: the active pane and the other, each with an id by its side.
             let (left, right) = if self.other.is_some() {
                 let mid = (full.center().x).round();
@@ -6534,6 +8109,13 @@ impl eframe::App for App {
             } else {
                 (full, None)
             };
+            // A tab dropped on a pane: that pane shows it.
+            if let Some((i, at)) = self.tab_to_pane.take() {
+                if let Some(right) = right {
+                    let other_rect = if self.active_left { right } else { left };
+                    self.drop_tab_on_pane(i, other_rect.contains(at));
+                }
+            }
             let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
             // Pointing into the other pane (a press, a scroll or a zoom) makes it the active one.
             if let Some(right) = right {
@@ -6555,6 +8137,7 @@ impl eframe::App for App {
             let resp = ui.interact(rect, pane_id(self.active_left), Sense::click_and_drag());
             self.shortcuts(&ctx);
             self.canvas_input(ui, &resp);
+            self.markup_menu(&resp);
             self.clamp_offset();
             if self.zoom != self.view_key.0 {
                 self.last_view_change = now;
@@ -6585,6 +8168,8 @@ impl eframe::App for App {
         self.page_op();
         self.finish_page_drag(&ctx);
         self.help(&ctx);
+        self.customize_bar_win(&ctx);
+        self.notice(&ctx, now);
         self.request_all_renders(&ctx, now);
         self.show_dialog(&ctx, frame);
 
@@ -6616,6 +8201,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // No more files taken from other launches; any not opened yet go to one of their own.
+        crate::instance::closing();
         self.commit_edit();
         // Background saves finish (the process mustn't end mid-write), and any that failed get another go.
         self.settle_saves();
@@ -6628,6 +8215,78 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// "name.pdf" and, under it, the folder it's in.
+fn file_and_folder(p: &std::path::Path) -> String {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => format!("{name}\nin {}", d.display()),
+        None => name,
+    }
+}
+
+/// Opens `path` with the system's own program for it, or (`reveal`) shows it in its folder.
+fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("explorer");
+        if reveal {
+            c.raw_arg(format!("/select,\"{}\"", path.display()));
+        } else {
+            c.arg(path);
+        }
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        if reveal {
+            c.arg("-R");
+        }
+        c.arg(path);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        // xdg-open can't pick out a file: its folder is opened.
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(if reveal { path.parent().unwrap_or(path) } else { path });
+        c
+    };
+    let mut child = cmd.stdin(std::process::Stdio::null()).spawn()?;
+    // Reaped in the background, so no zombie is left.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Where `restack` moves the selected markups in the drawing order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stack {
+    Front,
+    Forward,
+    Backward,
+    Back,
+}
+
+/// How `App::arrange` lines markups up.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Arrange {
+    Left,
+    Center,
+    Right,
+    Top,
+    Middle,
+    Bottom,
+    /// The whole selection to the middle of its page.
+    PageCenter,
+}
+
+/// The page in the middle of a view of a document laid out at `page_y`.
+fn page_in_middle(page_y: &[f32], offset: Vec2, canvas: Rect, zoom: f32) -> usize {
+    let mid = offset.y + canvas.height() / (2.0 * zoom);
+    (0..page_y.len()).rev().find(|&i| page_y[i] - GAP <= mid).unwrap_or(0)
 }
 
 /// `11`, `8.5`: a sheet dimension without trailing zeros.
@@ -6714,18 +8373,63 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     })
 }
 
-/// `p` moved onto the horizontal or vertical through `from`, whichever is nearer.
-fn square(from: Pos2, p: Pos2) -> Pos2 {
+/// The point on the way from `from` (on the page) to `to` where it leaves
+/// `bounds`, or `to` if it stays inside.
+fn clip_along(from: Pos2, to: Pos2, bounds: Rect) -> Pos2 {
+    let from = bounds.clamp(from);
+    let d = to - from;
+    let mut t: f32 = 1.0;
+    for (dv, lo, hi, f) in [(d.x, bounds.min.x, bounds.max.x, from.x), (d.y, bounds.min.y, bounds.max.y, from.y)] {
+        if dv > 0.0 {
+            t = t.min((hi - f) / dv);
+        } else if dv < 0.0 {
+            t = t.min((lo - f) / dv);
+        }
+    }
+    from + d * t.max(0.0)
+}
+
+/// `straight`, stopped where it leaves a page of `size` (cut short along itself,
+/// so it keeps its angle).
+/// With Shift, a rectangle dragged from `from` to `p` is square: as big as
+/// the longer side of the drag, toward `p`, kept on a page of `size`.
+fn square_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
     let d = p - from;
-    if d.x.abs() >= d.y.abs() { pos2(p.x, from.y) } else { pos2(from.x, p.y) }
+    let room = |v: f32, at: f32, max: f32| if v >= 0.0 { max - at } else { at };
+    let side = d.x.abs().max(d.y.abs()).min(room(d.x, from.x, size.x)).min(room(d.y, from.y, size.y)).max(0.0);
+    let sign = |v: f32| if v < 0.0 { -1.0 } else { 1.0 };
+    from + vec2(sign(d.x) * side, sign(d.y) * side)
+}
+
+/// The tools whose drag is a rectangle, made square with Shift.
+fn squares(tool: Tool) -> bool {
+    matches!(tool, Tool::Rect | Tool::Ellipse | Tool::Cloud | Tool::Highlight | Tool::Area)
+}
+
+fn straight_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
+    clip_along(from, straight(from, p), Rect::from_min_size(Pos2::ZERO, size))
+}
+
+/// `p` brought round to the nearest of across, up and down, or a 45° diagonal
+/// from `from` (Shift while drawing, measuring or moving).
+fn straight(from: Pos2, p: Pos2) -> Pos2 {
+    let d = p - from;
+    if d == Vec2::ZERO {
+        return p;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let a = (d.y.atan2(d.x) / step).round() * step;
+    let dir = vec2(a.cos(), a.sin());
+    from + dir * d.dot(dir)
 }
 
 /// A markup too small on screen to make out (under `below` pixels across, zoomed
-/// far out or in a thumbnail) drawn as a mark of its colour, and true; drawing all
+/// far out or in a thumbnail) drawn as a mark of its color, and true; drawing all
 /// its lines, text and hatching there would cost far more and show nothing more.
 fn speck(painter: &Painter, origin: Pos2, z: f32, a: &Annot, g: &annot::Geom, below: f32) -> bool {
     let size = g.bounds.size() * z;
-    if size.x.max(size.y) >= below || matches!(a.kind, Kind::Image { .. }) {
+    // Pictures, and erasures (paper white, not their tool color), are drawn as they are.
+    if size.x.max(size.y) >= below || matches!(a.kind, Kind::Image { .. }) || a.style.erase {
         return false;
     }
     let c = origin + g.bounds.center().to_vec2() * z;
@@ -6939,7 +8643,7 @@ fn paint_prims(painter: &Painter, origin: Pos2, z: f32, prims: &[Prim], k: (f32,
                 let fs = size * z * k.0;
                 let o = to(*o);
                 if fs < 3.0 {
-                    // Too small to read: a grey bar where the line of text is.
+                    // Too small to read: a gray bar where the line of text is.
                     let w = annot::text_width_b(text, *size, *bold) * z;
                     painter.line_segment([o - vec2(0.0, fs * 0.3), o + vec2(w, -fs * 0.3)], Stroke::new(fs.max(0.7), col(*color, 120)));
                     continue;
@@ -6979,6 +8683,30 @@ fn paint_line_sample(p: &Painter, r: Rect, lt: Option<&LineType>, ink: Color32, 
 }
 
 /// A swatch of hatch `h` filling `r`, at a size that shows its pattern.
+/// A short arrow across `r` ending as `end`, drawn as markups draw it.
+fn paint_end_sample(p: &Painter, r: Rect, end: annot::End, ink: Color32) {
+    let k = r.height() / 18.0;
+    let mut a = Annot {
+        id: 0,
+        page: 0,
+        color: [ink.r(), ink.g(), ink.b()],
+        width: 1.2,
+        kind: Kind::Arrow { a: pos2(0.0, 9.0), b: pos2(r.width() / k - 3.0, 9.0) },
+        wrap_w: None,
+        group: None,
+        style: Default::default(),
+    };
+    a.style.end = end;
+    paint_prims(p, r.min, k, &a.prims(), (1.0, 0.0), 1.0, &HashMap::new());
+}
+
+/// A pattern sample in a list answers clicks like its name: outlined under the pointer.
+fn sample_hover(ui: &Ui, sample: &egui::Response) {
+    if sample.hovered() {
+        ui.painter().rect_stroke(sample.rect, 3.0, Stroke::new(1.0, ui.visuals().widgets.hovered.bg_stroke.color), egui::StrokeKind::Inside);
+    }
+}
+
 fn paint_hatch_sample(p: &Painter, r: Rect, h: &Hatch, images: &HashMap<String, TextureHandle>) {
     p.rect_filled(r, 2.0, Color32::WHITE);
     // Show about two tiles across.
@@ -6993,7 +8721,7 @@ fn paint_hatch_sample(p: &Painter, r: Rect, h: &Hatch, images: &HashMap<String, 
 /// Lowest fill opacity the slider sets (5%); a fill is removed with None.
 const MIN_FILL_ALPHA: u8 = 13;
 
-/// Fill colours: the markup colours, then white.
+/// Fill colors: the markup colors, then white.
 fn fill_color(i: usize) -> Rgb {
     COLORS.get(i).map_or(WHITE, |c| c.0)
 }
@@ -7010,7 +8738,7 @@ fn swatch_ring(ui: &Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 5.0, ui.visuals().strong_text_color());
 }
 
-/// A fill swatch: the colour at its opacity over a light checker, or a red slash for none.
+/// A fill swatch: the color at its opacity over a light checker, or a red slash for none.
 fn paint_swatch(p: &Painter, r: Rect, fill: Option<Fill>) {
     p.rect_filled(r, 3.0, Color32::WHITE);
     match fill {
@@ -7198,6 +8926,23 @@ mod tests {
     }
 
     #[test]
+    fn markups_off_the_sheet_can_be_picked_and_moved_back() {
+        let mut app = app();
+        let a = rect(&mut app, 650.0, 100.0);
+        let at = app.page_to_screen(0, pos2(700.0, 102.0));
+        assert!(app.page_at(at).is_none(), "off the sheet");
+        app.click(at, false, PLAIN);
+        assert_eq!(app.selected, vec![a]);
+        let to = app.page_to_screen(0, pos2(300.0, 102.0));
+        drag(&mut app, at, to, PLAIN);
+        assert!((app.find(a).unwrap().bounds().min.x - 248.0).abs() < 0.01, "{:?}", app.find(a).unwrap().bounds());
+        // Empty space off the sheet still pans.
+        let empty = app.page_to_screen(0, pos2(900.0, 500.0));
+        app.begin_drag(empty, false, PLAIN);
+        assert!(matches!(app.drag, Drag::Pan));
+    }
+
+    #[test]
     fn click_and_modifier_click_select() {
         let mut app = app();
         let (a, b) = (rect(&mut app, 100.0, 100.0), rect(&mut app, 300.0, 300.0));
@@ -7207,6 +8952,7 @@ mod tests {
         assert_eq!(app.selected, vec![a, b]);
         app.click(pos2(300.0, 350.0), false, ADD);
         assert_eq!(app.selected, vec![a], "modifier-click toggles off");
+        app.set_tool(Tool::Select);
         app.click(pos2(300.0, 350.0), false, PLAIN);
         assert_eq!(app.selected, vec![b], "plain click replaces");
         app.click(pos2(550.0, 50.0), false, PLAIN);
@@ -7383,7 +9129,7 @@ mod tests {
         app.pages = vec![vec2(600.0, 800.0); 2];
         (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
         app.zoom = 0.5;
-        app.base.insert(0, PageTex { tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 0.5, origin: [0, 0], size: [4, 4] });
+        app.base.insert(0, PageTex { tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 0.5, origin: [0, 0], size: [4, 4], flat: 0 });
         app.set_zoom(1.0, app.canvas.center());
         app.last_view_change = 10.0;
         let bases = |w: &Wanted| w.reqs.iter().filter_map(|r| if let Req::Render { page, layer: Layer::Base, .. } = r { Some(*page) } else { None }).collect::<Vec<_>>();
@@ -7393,6 +9139,45 @@ mod tests {
         let mut w = Wanted::default();
         app.request_renders(&ctx, 10.5, &mut w, false);
         assert_eq!(bases(&w), [0], "zooming paused: page 0 at the new scale");
+    }
+
+    /// Flattened markups are drawn into the sheet's renders (under the PDF's own
+    /// comments, as in an export): asked for with them, and again when they
+    /// change; painted over the sheet only until such a render arrives.
+    #[test]
+    fn renders_carry_the_flattened_markups_and_follow_their_changes() {
+        let ctx = egui::Context::default();
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0)]);
+        let base = |w: &Wanted| {
+            w.reqs.iter().find_map(|r| if let Req::Render { layer: Layer::Base, flat, flat_key, scale, .. } = r { Some((flat.len(), *flat_key, *scale)) } else { None })
+        };
+        let img = || Arc::new(egui::ColorImage::filled([4, 4], Color32::WHITE));
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        let (n, key, scale) = base(&w).expect("a whole-page render");
+        assert_eq!((n, key), (0, 0), "nothing flattened yet");
+        app.take_render(&ctx, 0, scale, [0, 0], Layer::Base, img(), key);
+        assert!(app.flat_rendered(0));
+        // An area erased: the render shown lacks it, so it's painted for now, and asked for with it.
+        let e = app.annots.len();
+        app.set_tool(Tool::Erase);
+        drag(&mut app, pos2(90.0, 90.0), pos2(150.0, 150.0), PLAIN);
+        assert_eq!(app.annots.len(), e + 1);
+        assert!(!app.flat_rendered(0), "painted over the sheet until the new render comes");
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        let (n, key, scale) = base(&w).expect("asked for again, with the erasure");
+        assert!(n == 1 && key != 0);
+        assert_eq!(key, app.flat_key(0));
+        app.take_render(&ctx, 0, scale, [0, 0], Layer::Base, img(), key);
+        assert!(app.flat_rendered(0), "drawn in: not painted again");
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        assert!(base(&w).is_none(), "and not asked for again");
+        // Undone: back to the sheet without it, so the render with it is redone too.
+        app.undo();
+        assert_eq!((app.annots.len(), app.flat_key(0)), (e, 0));
+        assert!(!app.flat_rendered(0));
     }
 
     #[test]
@@ -7407,7 +9192,7 @@ mod tests {
 
         app.fit_page();
         assert!((app.zoom - (1000.0 - 24.0) / 800.0).abs() < 1e-4, "the height binds");
-        assert!((app.to_screen(r.center()) - app.canvas.center()).length() < 0.5, "the page is centred");
+        assert!((app.to_screen(r.center()) - app.canvas.center()).length() < 0.5, "the page is centered");
     }
 
     #[test]
@@ -7445,7 +9230,7 @@ mod tests {
         app.click(pos2(200.0, 500.0), false, PLAIN);
         let d = app.annots.last().unwrap();
         assert_eq!((d.text(), d.color), ("10/29/2026", DATE_COLOR));
-        assert!((d.bounds().center() - pos2(200.0, 500.0)).length() < 0.5, "centred on the click");
+        assert!((d.bounds().center() - pos2(200.0, 500.0)).length() < 0.5, "centered on the click");
     }
 
     #[test]
@@ -7701,7 +9486,7 @@ mod tests {
         assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.alpha), Some(255));
         app.undo();
         assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.alpha), Some(128), "opacity undoes on its own");
-        // A new colour keeps the markup's opacity.
+        // A new color keeps the markup's opacity.
         app.selected = vec![r];
         app.fill_alpha = 10;
         app.set_fill(Some(1));
@@ -7789,7 +9574,7 @@ mod tests {
         app.step_hit(-1);
         assert_eq!(app.find.cur, Some(2));
         let y = app.offset.y + app.canvas.height() / (2.0 * app.zoom);
-        assert!((y - (812.0 + 305.0)).abs() < 1.0, "centred on it: {y}");
+        assert!((y - (812.0 + 305.0)).abs() < 1.0, "centered on it: {y}");
     }
 
     #[test]
@@ -7897,10 +9682,20 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_pastes_back_at_the_size_it_was_taken() {
+        let mut app = app();
+        // 400 pt wide on a 600 pt sheet: more than a dropped picture's 60%, kept for its scale.
+        let px = vec2(400.0, 100.0) / 72.0 * 150.0;
+        app.picture_ready(Ok(("sn.png".into(), "Snapshot".into(), px)), Some((0, pos2(300.0, 400.0))), app.picture_epoch, true);
+        let Kind::Image { rect, .. } = &app.annots.last().unwrap().kind else { panic!() };
+        assert!((rect.width() - 400.0).abs() < 0.01 && (rect.height() - 100.0).abs() < 0.01, "{rect:?}");
+    }
+
+    #[test]
     fn a_dropped_picture_fits_the_sheet_and_stays_on_it() {
         let mut app = app();
         // A tall image dropped near the bottom-right corner.
-        app.picture_ready(Ok(("ab.png".into(), "Photo".into(), vec2(600.0, 2400.0))), Some((0, pos2(590.0, 790.0))), app.picture_epoch);
+        app.picture_ready(Ok(("ab.png".into(), "Photo".into(), vec2(600.0, 2400.0))), Some((0, pos2(590.0, 790.0))), app.picture_epoch, false);
         let a = app.annots.last().unwrap();
         let Kind::Image { rect, name, .. } = &a.kind else { panic!() };
         assert_eq!(name, "Photo");
@@ -7908,22 +9703,22 @@ mod tests {
         assert!(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)).contains_rect(*rect), "{rect:?}");
         assert!((rect.width() / rect.height() - 0.25).abs() < 1e-3);
         // Two without a spot: placed one after the other.
-        app.picture_ready(Ok(("e1.png".into(), "One".into(), vec2(100.0, 100.0))), None, app.picture_epoch);
-        app.picture_ready(Ok(("e2.png".into(), "Two".into(), vec2(100.0, 100.0))), None, app.picture_epoch);
+        app.picture_ready(Ok(("e1.png".into(), "One".into(), vec2(100.0, 100.0))), None, app.picture_epoch, false);
+        app.picture_ready(Ok(("e2.png".into(), "Two".into(), vec2(100.0, 100.0))), None, app.picture_epoch, false);
         assert!(matches!(&app.placing, Some(Place::Image { name, .. }) if name == "One"));
         app.click(pos2(200.0, 200.0), false, PLAIN);
         assert!(matches!(&app.placing, Some(Place::Image { name, .. }) if name == "Two"));
         app.click(pos2(300.0, 300.0), false, PLAIN);
         assert!(app.placing.is_none());
         // A very narrow, tall one still fits.
-        app.picture_ready(Ok(("f.png".into(), "Tall".into(), vec2(60.0, 2400.0))), Some((0, pos2(300.0, 400.0))), app.picture_epoch);
+        app.picture_ready(Ok(("f.png".into(), "Tall".into(), vec2(60.0, 2400.0))), Some((0, pos2(300.0, 400.0))), app.picture_epoch, false);
         let Kind::Image { rect, .. } = &app.annots.last().unwrap().kind else { panic!() };
         assert!(rect.height() <= 480.01, "{rect:?}");
         // One still being stored when placing was cancelled is let go.
         let n = app.annots.len();
         let started = app.picture_epoch;
         app.set_tool(Tool::Rect);
-        app.picture_ready(Ok(("cd.png".into(), "Old".into(), vec2(100.0, 100.0))), Some((0, pos2(100.0, 100.0))), started);
+        app.picture_ready(Ok(("cd.png".into(), "Old".into(), vec2(100.0, 100.0))), Some((0, pos2(100.0, 100.0))), started, false);
         assert_eq!(app.annots.len(), n);
         assert!(app.placing.is_none());
     }
@@ -7935,10 +9730,10 @@ mod tests {
         let mut parked = |name: &str| {
             let mut p = app.park();
             p.path = Some(PathBuf::from(format!("/{name}.pdf")));
-            Tab { parked: Some(p) }
+            Tab { parked: Some(p), view_of: None }
         };
         let (a, b, d) = (parked("a"), parked("b"), parked("d"));
-        app.tabs = vec![a, b, Tab { parked: None }, d];
+        app.tabs = vec![a, b, Tab::default(), d];
         app.cur_tab = 2;
         app.path = Some(PathBuf::from("/c.pdf"));
         let names = |app: &App| (0..app.tabs.len()).map(|i| app.tab_name(i)).collect::<Vec<_>>().join(" ").replace(".pdf", "");
@@ -7978,7 +9773,7 @@ mod tests {
         let parked = app.park();
         assert!(app.annots.is_empty() && app.path.is_none() && app.selected.is_empty());
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(PathBuf::from("/b.pdf"));
         app.pages = vec![vec2(600.0, 800.0)];
@@ -8011,14 +9806,14 @@ mod tests {
     #[test]
     fn background_tabs_keep_their_rendered_pages() {
         let ctx = egui::Context::default();
-        let tex = |name: &str| PageTex { tex: ctx.load_texture(name, egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 1.0, origin: [0, 0], size: [4, 4] };
+        let tex = |name: &str| PageTex { tex: ctx.load_texture(name, egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 1.0, origin: [0, 0], size: [4, 4], flat: 0 };
         let mut app = app();
         for (i, name) in ["/a.pdf", "/b.pdf", "/c.pdf", "/d.pdf"].iter().enumerate() {
             if i > 0 {
                 let parked = app.park();
                 app.tabs[app.cur_tab].parked = Some(parked);
                 app.trim_parked_tex();
-                app.tabs.push(Tab { parked: None });
+                app.tabs.push(Tab::default());
                 app.cur_tab = i;
                 app.pages = vec![vec2(600.0, 800.0)];
                 app.page_y = vec![0.0];
@@ -8053,10 +9848,10 @@ mod tests {
         assert_ne!(va, vb, "two views, told apart");
         assert_eq!(app.with_other(|o| (o.zoom, o.annots.len())), Some((2.0, 1)), "the same document, where this one is");
         // Each pane's renders go to it.
-        app.route_render(&ctx, ga, vb, 0, 1.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, vb, 0, 1.0, [0, 0], Layer::Base, img(), 0);
         assert!(app.base.is_empty());
         assert_eq!(app.with_other(|o| o.base.len()), Some(1));
-        app.route_render(&ctx, ga, va, 0, 1.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, va, 0, 1.0, [0, 0], Layer::Base, img(), 0);
         assert_eq!(app.base.len(), 1);
         // The other pane becomes the active one: views trade places, the document stays.
         app.with_other(|o| o.zoom = 0.5);
@@ -8069,7 +9864,7 @@ mod tests {
         let mut parked = parked;
         app.leaving_shown_doc(&mut parked);
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(PathBuf::from("/b.pdf"));
         app.generation = 2;
@@ -8081,7 +9876,7 @@ mod tests {
         assert_eq!(app.with_other(|o| (o.path.clone(), o.annots.len(), o.zoom, o.view_id)), Some((Some(PathBuf::from("/a.pdf")), 1, 2.0, va)));
         assert_eq!(app.annots.len(), 2, "b's markups here");
         // Renders for a's view reach it in the other pane.
-        app.route_render(&ctx, ga, va, 0, 2.0, [0, 0], Layer::Base, img());
+        app.route_render(&ctx, ga, va, 0, 2.0, [0, 0], Layer::Base, img(), 0);
         assert_eq!(app.with_other(|o| o.base.get(&0).map(|t| t.scale)), Some(Some(2.0)));
         // Clicking a's tab makes its pane the active one; b goes to the other,
         // its thumbnails on their way forgotten (the worker drops them) so
@@ -8093,6 +9888,16 @@ mod tests {
         assert!(app.find(a).is_some());
         assert_eq!(app.other.as_ref().unwrap().doc, Some(2));
         assert_eq!(app.with_other(|o| o.annots.len()), Some(2));
+        // A shown document's tab dropped on the other side: the two trade sides.
+        let left = app.active_left;
+        app.drop_tab_on_pane(1, false);
+        assert_eq!((app.active_left, app.cur_tab, app.other.as_ref().unwrap().doc), (!left, 0, Some(2)), "b to the side it was dropped on");
+        app.drop_tab_on_pane(0, true);
+        assert_eq!(app.active_left, left, "and a back");
+        // Dropped on its own side: stays.
+        app.drop_tab_on_pane(1, true);
+        app.drop_tab_on_pane(0, false);
+        assert_eq!((app.active_left, app.cur_tab, app.other.as_ref().unwrap().doc), (left, 0, Some(2)));
         // Closing b, shown in the other pane: that pane shows a again.
         app.close_tab(1);
         assert_eq!(app.tabs.len(), 1);
@@ -8100,6 +9905,659 @@ mod tests {
         assert_eq!(app.with_other(|o| o.annots.len()), Some(1));
         app.toggle_split();
         assert!(app.other.is_none() && app.active_left);
+    }
+
+    fn three_pages(app: &mut App) {
+        app.pages = vec![vec2(600.0, 800.0); 3];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+    }
+
+    /// A page opened in a new tab: another view of the same document, sharing
+    /// its markups; closing one of its tabs leaves the document open.
+    #[test]
+    fn a_page_opens_in_a_tab_of_its_own_on_the_same_document() {
+        let mut app = app();
+        three_pages(&mut app);
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        let a = rect(&mut app, 100.0, 100.0);
+        app.zoom = 2.0;
+        let first_view = app.view_id;
+        app.open_page_in_tab(2);
+        assert_eq!((app.tabs.len(), app.cur_tab), (2, 1));
+        assert_eq!(app.current_page(), 2);
+        assert_ne!(app.view_id, first_view, "a view of its own");
+        assert_eq!(app.tab_name(0), "a.pdf");
+        assert_eq!((app.tab_page(0), app.tab_page(1)), (Some(0), Some(2)), "told apart by page");
+        // Markups are shared: one added here is there in the first tab.
+        let b = rect(&mut app, 200.0, 2 as f32 * 810.0 + 100.0);
+        app.switch_tab(0);
+        assert_eq!((app.cur_tab, app.view_id, app.current_page()), (0, first_view, 0));
+        assert!(app.find(a).is_some() && app.find(b).is_some());
+        // A second document, then back to the page tab: the document comes with it.
+        let mut parked = app.park();
+        app.leaving_shown_doc(&mut parked);
+        app.tabs[0].parked = Some(parked);
+        app.tabs.push(Tab::default());
+        app.cur_tab = 2;
+        app.path = Some(PathBuf::from("/b.pdf"));
+        app.generation = 2;
+        app.switch_tab(1);
+        assert_eq!((app.cur_tab, app.path.clone(), app.current_page(), app.annots.len()), (1, Some(PathBuf::from("/a.pdf")), 2, 2));
+        assert!(app.tabs[0].view_of.is_some() && app.tabs[0].parked.is_none(), "the first tab keeps only its view");
+        assert_eq!(app.tab_name(0), "a.pdf");
+        assert_eq!(app.tab_page(0), Some(0));
+        // Closing a background tab that holds a document's state hands it on.
+        app.switch_tab(2);
+        assert!(app.tabs[1].parked.is_some());
+        app.close_tab(1);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[0].parked.is_some(), "the remaining tab of a.pdf holds it now");
+        assert_eq!(app.tab_page(0), None, "one tab: no page shown");
+        app.switch_tab(0);
+        assert_eq!((app.path.clone(), app.annots.len(), app.current_page()), (Some(PathBuf::from("/a.pdf")), 2, 0));
+        // And closing the shown one of two tabs on a document keeps the document.
+        app.open_page_in_tab(1);
+        app.close_tab(1);
+        assert_eq!((app.tabs.len(), app.cur_tab, app.current_page(), app.annots.len()), (2, 0, 0, 2));
+        assert!(app.tabs.iter().all(|t| t.view_of.is_none()));
+    }
+
+    /// Closing the shown document's tab when its neighbour is another view of a
+    /// background document shows that document.
+    #[test]
+    fn closing_beside_a_page_tab_brings_its_document() {
+        let mut app = app();
+        three_pages(&mut app);
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        rect(&mut app, 100.0, 100.0);
+        app.open_page_in_tab(2);
+        // b.pdf opens after a's two tabs, and is closed.
+        let parked = app.park();
+        app.tabs[1].parked = Some(parked);
+        app.tabs.push(Tab::default());
+        app.cur_tab = 2;
+        app.path = Some(PathBuf::from("/b.pdf"));
+        app.generation = 2;
+        app.close_tab(2);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.cur_tab, 1);
+        assert_eq!((app.path.clone(), app.annots.len()), (Some(PathBuf::from("/a.pdf")), 1));
+    }
+
+    /// A page opened in split view: the other pane shows it, this one stays put.
+    #[test]
+    fn a_page_opens_in_split_view() {
+        let mut app = app();
+        three_pages(&mut app);
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        let view = app.view_id;
+        app.overview = true;
+        app.open_page_in_split(2);
+        assert!(!app.overview);
+        assert_eq!(app.other.as_ref().map(|o| (o.doc, o.page)), Some((None, Some(2))));
+        let ui_ctx = egui::Context::default();
+        install_fonts(&ui_ctx);
+        let _ = ui_ctx.run_ui(Default::default(), |ui| {
+            app.paint_other(ui, Rect::from_min_size(pos2(500.0, 0.0), vec2(500.0, 1000.0)), 0.0);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(app.with_other(|o| o.current_page()), Some(2));
+        assert_eq!((app.view_id, app.current_page(), app.active_left), (view, 0, true));
+    }
+
+    #[test]
+    fn exports_say_so_in_a_notice_with_the_file() {
+        let mut app = app();
+        app.status = "Exporting…".into();
+        app.status_until = f64::INFINITY;
+        app.exported(Ok((PathBuf::from("/x/a_marked.pdf"), 0)));
+        let n = app.notice.as_ref().unwrap();
+        assert!(n.ok && n.until.is_nan() && n.file == Some(PathBuf::from("/x/a_marked.pdf")));
+        assert!(n.body.starts_with("a_marked.pdf"));
+        assert_eq!(app.status_until, 0.0, "Exporting… is cleared");
+        app.exported(Err("disk full".into()));
+        let n = app.notice.as_ref().unwrap();
+        assert!(!n.ok && n.until == f64::INFINITY && n.file.is_none(), "failures stay until closed");
+    }
+
+    #[test]
+    fn text_sizes_go_from_4_to_72_and_fit_the_box() {
+        let mut app = app();
+        app.set_text_size(2.0);
+        assert_eq!(app.text_size, annot::TEXT_SIZE_MIN);
+        app.set_text_size(100.0);
+        assert_eq!(app.text_size, annot::TEXT_SIZE_MAX);
+        app.set_text_size(30.0);
+        app.step_text_size(1);
+        assert_eq!(app.text_size, 32.0);
+        app.step_text_size(-1);
+        app.step_text_size(-1);
+        assert_eq!(app.text_size, 18.0);
+        app.set_text_size(12.0);
+        // A note in a box drawn wider than its words: fitting grows them to fill it.
+        app.set_tool(Tool::Text);
+        // (Drawn no taller than a line: no height of its own, so the text fills the width.)
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(500.0, 115.0)));
+        drag(&mut app, from, to, Mods::default());
+        let id = app.editing.unwrap();
+        app.find_mut(id).unwrap().kind = Kind::Text { pos: pos2(100.0, 100.0), box_w: 400.0, text: "Seal the sill".into(), size: 12.0 };
+        app.commit_edit();
+        app.selected = vec![id];
+        app.fit_text_to_box();
+        let a = app.find(id).unwrap();
+        let size = a.text_size().unwrap();
+        assert!(size > 24.0, "grew to {size}");
+        assert!(a.text_box().unwrap().width() <= 400.0 && a.wrap_w == Some(400.0));
+        let lines = annot::NoteLayout::new("Seal the sill", size, a.text_box().unwrap().width(), &a.style).lines.len();
+        assert_eq!(lines, 1, "still on one line");
+        assert_eq!(app.text_size, size, "the toolbar shows it");
+        app.undo();
+        assert_eq!(app.find(id).unwrap().text_size(), Some(12.0));
+    }
+
+    /// A click with T puts the first line of text where it was clicked, not the box's corner.
+    #[test]
+    fn a_clicked_note_starts_where_it_was_clicked() {
+        let mut app = app();
+        app.set_tool(Tool::Text);
+        let at = pos2(200.0, 300.0);
+        app.click(app.page_to_screen(0, at), false, Mods::default());
+        let a = app.find(app.editing.unwrap()).unwrap();
+        let Kind::Text { pos, size, .. } = a.kind else { panic!() };
+        let first_line_mid = pos + vec2(annot::pad(size), annot::pad(size) + annot::line_h(size) / 2.0);
+        assert!((first_line_mid - at).length() < 0.01);
+    }
+
+    #[test]
+    fn paste_in_place_lands_where_they_were_copied_from() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.pages = vec![vec2(600.0, 800.0), vec2(600.0, 800.0)];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 2000.0));
+        let a = rect(&mut app, 100.0, 100.0);
+        app.selected = vec![a];
+        app.copy_selection(&ctx, false);
+        let text = app.clip.clone().unwrap().0;
+        let bb = app.find(a).unwrap().bounds();
+        // A step-beside paste first doesn't move where "in place" is.
+        app.paste(text.clone(), None);
+        // Onto the second page, under the pointer: same spot on that page.
+        let at = app.page_to_screen(1, pos2(400.0, 500.0));
+        app.paste_in_place(text, Some(at));
+        let b = app.find(app.selected[0]).unwrap();
+        assert_eq!(b.page, 1);
+        assert!((b.bounds().min - bb.min).length() < 0.01, "{:?} vs {:?}", b.bounds(), bb);
+    }
+
+    #[test]
+    fn copied_markups_paste_where_the_pointer_is_and_text_becomes_a_note() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        let a = rect(&mut app, 100.0, 100.0);
+        app.selected = vec![a];
+        app.copy_selection(&ctx, false);
+        let (text, _) = app.clip.clone().unwrap();
+        assert_eq!(text, "Rectangle");
+        let bb = app.find(a).unwrap().bounds();
+        let at = app.page_to_screen(0, pos2(300.0, 400.0));
+        app.paste(text.clone(), Some(at));
+        assert_eq!(app.annots.len(), 2);
+        let b = app.selected[0];
+        assert_ne!(a, b);
+        assert!((app.find(b).unwrap().bounds().min - pos2(300.0, 400.0)).length() < 0.01);
+        assert_eq!(app.find(b).unwrap().bounds().size(), bb.size());
+        // Pointer off the sheets: beside the original, a step further each time.
+        app.paste(text.clone(), None);
+        app.paste(text, None);
+        let mins: Vec<Pos2> = app.annots[2..].iter().map(|a| a.bounds().min).collect();
+        assert!(mins[0] != bb.min && mins[1] != mins[0]);
+        // Cut takes them away.
+        app.selected = vec![a];
+        app.copy_selection(&ctx, true);
+        assert!(app.find(a).is_none());
+        // Text copied in another program: a note with it, at the pointer.
+        app.paste("Check flashing\r".into(), Some(at));
+        let n = app.find(app.selected[0]).unwrap();
+        assert_eq!(n.text(), "Check flashing");
+        assert!(n.text_box().unwrap().contains(pos2(300.0, 400.0)));
+        assert!(app.editing.is_none());
+    }
+
+    /// A note's box given a height (its bottom edge dragged) keeps its size,
+    /// and fitting finds the biggest text that wraps into it.
+    #[test]
+    fn a_box_with_a_height_keeps_it_and_fits_its_text() {
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 200.0, text: "Seal the head flashing to the jamb at each window".into(), size: 12.0 });
+        app.selected = vec![id];
+        let r = app.find(id).unwrap().text_box().unwrap();
+        // Drag the bottom edge down to make it 150 tall.
+        let (h, _) = App::handles(app.find(id).unwrap()).into_iter().find(|(h, _)| matches!(h, Handle::BoxHeight)).unwrap();
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(r.center().x, r.min.y + 150.0));
+        let a = app.find_mut(id).unwrap();
+        a.fit_box_w();
+        assert_eq!(a.text_box().unwrap().size(), vec2(200.0, 150.0), "kept, not shrunk to the text");
+        app.fit_text_to_box();
+        let a = app.find(id).unwrap();
+        let size = a.text_size().unwrap();
+        assert!(size > 12.0, "grew to {size}");
+        assert_eq!(a.text_box().unwrap().size(), vec2(200.0, 150.0), "the box stays as it was");
+        // The biggest: half a point more wouldn't fit.
+        let mut bigger = a.clone();
+        if let Kind::Text { size: s, .. } = &mut bigger.kind {
+            *s += 0.5;
+        }
+        assert!(bigger.text_box().unwrap().height() > 150.0 || {
+            let l = annot::NoteLayout::new(bigger.text(), size + 0.5, 200.0, &bigger.style);
+            (0..l.lines.len()).any(|i| l.line_width(i) + 2.0 * annot::pad(size + 0.5) > 200.0)
+        });
+    }
+
+    /// Text set left, center or right across its box, top, middle or bottom down it.
+    #[test]
+    fn note_text_aligns_in_its_box() {
+        use annot::{HAlign, VAlign};
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 300.0, text: "Short".into(), size: 12.0 });
+        app.find_mut(id).unwrap().style.box_h = Some(120.0);
+        app.selected = vec![id];
+        let first = |app: &App| {
+            app.find(id).unwrap().prims().iter().find_map(|p| match p {
+                Prim::Text { origin, .. } => Some(*origin),
+                _ => None,
+            })
+        };
+        let left = first(&app).unwrap();
+        app.set_align(Some(HAlign::Right), Some(VAlign::Bottom));
+        let right = first(&app).unwrap();
+        let w = annot::text_width("Short", 12.0);
+        assert!((right.x - (100.0 + 300.0 - annot::pad(12.0) - w)).abs() < 0.01);
+        assert!((right.y - (100.0 + 120.0 - annot::pad(12.0) - annot::line_h(12.0) + annot::ascent(12.0))).abs() < 0.01);
+        app.set_align(Some(HAlign::Center), Some(VAlign::Middle));
+        let mid = first(&app).unwrap();
+        assert!((mid.x - (left.x + right.x) / 2.0).abs() < 0.01);
+        assert!((mid.y - (left.y + right.y) / 2.0).abs() < 0.01);
+        // New notes take it too, and it's saved with the markups.
+        assert_eq!(app.text_align, (HAlign::Center, VAlign::Middle));
+        let json = serde_json::to_string(app.find(id).unwrap()).unwrap();
+        assert!(json.contains("\"align\":\"center\"") && json.contains("\"valign\":\"middle\""), "{json}");
+        let back: Annot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.style, app.find(id).unwrap().style);
+    }
+
+    #[test]
+    fn arrange_lines_markups_up_with_each_other_or_the_page() {
+        let mut app = app();
+        let a = rect(&mut app, 100.0, 100.0);
+        let b = rect(&mut app, 300.0, 400.0);
+        app.selected = vec![a, b];
+        let left = |app: &App, id| app.find(id).unwrap().bounds().min.x;
+        app.arrange_markups(Arrange::Left);
+        assert_eq!(left(&app, a), left(&app, b));
+        app.arrange_markups(Arrange::Bottom);
+        assert_eq!(app.find(a).unwrap().bounds().max.y, app.find(b).unwrap().bounds().max.y);
+        // One on its own: with the page.
+        app.selected = vec![a];
+        app.arrange_markups(Arrange::Right);
+        assert!((app.find(a).unwrap().bounds().max.x - 600.0).abs() < 0.01);
+        // The selection as a whole in the middle of the page, laid out as it was.
+        app.selected = vec![a, b];
+        let gap = app.find(b).unwrap().bounds().min - app.find(a).unwrap().bounds().min;
+        app.arrange_markups(Arrange::PageCenter);
+        let all = app.find(a).unwrap().bounds().union(app.find(b).unwrap().bounds());
+        assert!((all.center() - pos2(300.0, 400.0)).length() < 0.01);
+        assert_eq!(app.find(b).unwrap().bounds().min - app.find(a).unwrap().bounds().min, gap);
+        app.undo();
+        assert!((app.find(a).unwrap().bounds().max.x - 600.0).abs() < 0.01, "one undo step");
+    }
+
+    /// Codex's review: the three things it found, each staying fixed.
+    #[test]
+    fn a_tab_left_when_its_other_closes_keeps_its_own_view() {
+        let mut app = app();
+        three_pages(&mut app);
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        app.last_generation = 1;
+        app.zoom = 2.0;
+        app.open_page_in_tab(2);
+        app.switch_tab(0);
+        // a's first tab in the other pane, b shown in this one.
+        app.toggle_split();
+        let mut parked = app.park();
+        app.leaving_shown_doc(&mut parked);
+        app.tabs[0].parked = Some(parked);
+        app.tabs.push(Tab::default());
+        app.cur_tab = 2;
+        app.path = Some(PathBuf::from("/b.pdf"));
+        app.generation = 2;
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tab_page(0), None);
+        assert_eq!(app.with_other(|o| o.current_page()), Some(2), "a's remaining tab, on its own page, in the pane");
+    }
+
+    #[test]
+    fn pasted_and_arranged_callouts_take_their_arrows_along() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        let id = callout(&mut app, pos2(100.0, 100.0), pos2(200.0, 50.0));
+        app.commit_edit();
+        if let Some(Kind::Callout { text, .. }) = app.find_mut(id).map(|a| &mut a.kind) {
+            *text = "Seal".into();
+        }
+        let anchor = |a: &Annot| match a.kind {
+            Kind::Callout { anchor, pos, .. } => anchor - pos,
+            _ => panic!(),
+        };
+        let before = anchor(app.find(id).unwrap());
+        app.selected = vec![id];
+        app.copy_selection(&ctx, false);
+        let text = app.clip.clone().unwrap().0;
+        app.paste(text, Some(app.page_to_screen(0, pos2(300.0, 500.0))));
+        let copy = app.selected[0];
+        assert_eq!(anchor(app.find(copy).unwrap()), before, "arrow and box moved together");
+        // Lined up, the box goes and the arrow tip stays where it points.
+        let tip = |a: &Annot| match a.kind {
+            Kind::Callout { anchor, .. } => anchor,
+            _ => panic!(),
+        };
+        let at = tip(app.find(copy).unwrap());
+        app.selected = vec![copy];
+        app.arrange_markups(Arrange::Left);
+        assert_eq!(tip(app.find(copy).unwrap()), at);
+        assert!(app.find(copy).unwrap().text_box().unwrap().min.x.abs() < 0.01);
+        // Centered on the page, it all goes: arrow and box together.
+        let rel = anchor(app.find(copy).unwrap());
+        app.arrange_markups(Arrange::PageCenter);
+        assert_eq!(anchor(app.find(copy).unwrap()), rel);
+        assert_ne!(tip(app.find(copy).unwrap()), at);
+    }
+
+    #[test]
+    fn ellipses_draw_round_and_shift_makes_a_circle() {
+        let mut app = app();
+        app.set_tool(Tool::Ellipse);
+        app.shift = true;
+        let shift = Mods { shift: true, add: true, ..Default::default() };
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 160.0)));
+        drag(&mut app, from, to, shift);
+        let a = &app.annots[0];
+        let Kind::Ellipse { rect } = a.kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0)), "a circle");
+        // Picked on its line, not in its empty middle or its box's corner; filled, anywhere inside.
+        let id = a.id;
+        assert_eq!(app.hit(0, pos2(200.0, 100.0)), Some(id));
+        assert_eq!(app.hit(0, pos2(200.0, 200.0)), None);
+        assert_eq!(app.hit(0, pos2(104.0, 104.0)), None);
+        app.selected = vec![id];
+        app.set_fill(Some(1));
+        assert_eq!(app.hit(0, pos2(200.0, 200.0)), Some(id));
+    }
+
+    #[test]
+    fn shift_draws_and_resizes_rectangles_square() {
+        assert_eq!(square_on(vec2(600.0, 800.0), pos2(100.0, 100.0), pos2(200.0, 150.0)), pos2(200.0, 200.0));
+        assert_eq!(square_on(vec2(600.0, 800.0), pos2(100.0, 100.0), pos2(40.0, 300.0)), pos2(0.0, 200.0), "kept on the page");
+        let mut app = app();
+        app.set_tool(Tool::Rect);
+        app.shift = true;
+        let shift = Mods { shift: true, add: true, ..Default::default() };
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 160.0)));
+        drag(&mut app, from, to, shift);
+        let Kind::Rect { rect } = app.annots[0].kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0)));
+    }
+
+    #[test]
+    fn flattened_markups_and_erasing_are_part_of_the_sheet() {
+        let mut app = app();
+        let a = rect(&mut app, 100.0, 100.0);
+        let b = rect(&mut app, 300.0, 300.0);
+        app.selected = vec![a];
+        app.set_flat(true);
+        assert!(app.find(a).unwrap().style.flat);
+        assert!(app.selected.is_empty());
+        // Not picked on the sheet, by click, box or Ctrl+A.
+        app.click(pos2(100.0, 150.0), false, PLAIN);
+        assert!(app.selected.is_empty());
+        drag(&mut app, pos2(50.0, 50.0), pos2(500.0, 500.0), PLAIN);
+        assert_eq!(app.selected, vec![b]);
+        // Erasing: a box dragged with the tool, flattened, paper white, not selected.
+        app.set_tool(Tool::Erase);
+        drag(&mut app, pos2(90.0, 90.0), pos2(150.0, 150.0), PLAIN);
+        let e = app.annots.last().unwrap();
+        assert!(e.style.erase && e.style.flat && e.kind_name() == "Erased area");
+        assert!(matches!(e.prims()[..], [Prim::Fill { color: annot::WHITE, alpha: 255, .. }]));
+        // Undone, and unflattened from the list (picked there).
+        app.undo();
+        assert!(!app.annots.last().unwrap().style.erase);
+        app.selected = vec![a];
+        app.set_flat(false);
+        assert!(!app.find(a).unwrap().style.flat);
+        // Half a group flattened: picking the other half leaves it be.
+        app.selected = vec![a, b];
+        app.group_selected();
+        app.selected = vec![a];
+        app.set_flat(true);
+        app.selected.clear();
+        app.set_tool(Tool::Select);
+        app.click(pos2(300.0, 350.0), false, PLAIN);
+        assert_eq!(app.selected, vec![b], "the flattened half is part of the sheet now");
+    }
+
+    #[test]
+    fn ctrl_click_adds_and_takes_away_corners() {
+        let mut app = app();
+        let id = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 300.0)], closed: false });
+        app.selected = vec![id];
+        let ctrl = Mods { ctrl: true, add: true, ..Default::default() };
+        let pts = |app: &App| match &app.find(id).unwrap().kind {
+            Kind::Poly { pts, .. } => pts.clone(),
+            _ => panic!(),
+        };
+        // Beside the second side: a corner put into it.
+        app.click(app.page_to_screen(0, pos2(310.0, 200.0)), false, ctrl);
+        assert_eq!(pts(&app), vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(310.0, 200.0), pos2(300.0, 300.0)]);
+        assert_eq!(app.selected, vec![id]);
+        // On the line itself too.
+        app.click(app.page_to_screen(0, pos2(200.0, 100.0)), false, ctrl);
+        assert_eq!(pts(&app)[1], pos2(200.0, 100.0));
+        // A corner Ctrl+clicked goes; one undo step brings it back.
+        app.click(app.page_to_screen(0, pos2(200.0, 100.0)), false, ctrl);
+        assert_eq!(pts(&app).len(), 4);
+        app.undo();
+        assert_eq!(pts(&app).len(), 5);
+        // A line keeps its two ends.
+        let line = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 500.0), pos2(300.0, 500.0)], closed: false });
+        app.selected = vec![line];
+        app.click(app.page_to_screen(0, pos2(100.0, 500.0)), false, ctrl);
+        assert!(matches!(&app.find(line).unwrap().kind, Kind::Poly { pts, .. } if pts.len() == 2));
+        // Nor may a closed outline end up crossing itself (y = x would cut the side back from the notch).
+        let arrow = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 300.0), pos2(200.0, 120.0), pos2(100.0, 300.0)], closed: true });
+        app.selected = vec![arrow];
+        app.click(app.page_to_screen(0, pos2(300.0, 100.0)), false, ctrl);
+        assert!(matches!(&app.find(arrow).unwrap().kind, Kind::Poly { pts, .. } if pts.len() == 5), "left as it was");
+    }
+
+    #[test]
+    fn a_picture_pasted_from_another_tool_isnt_dropped_as_cancelled() {
+        let mut app = app();
+        app.set_tool(Tool::Pen);
+        app.paste_picture(None);
+        // Whatever the clipboard held (nothing, here), it comes back for the epoch it's placed in.
+        let (_, _, epoch, _) = app.pictures.1.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(epoch, app.picture_epoch);
+        assert_eq!(app.tool, Tool::Select);
+    }
+
+    #[test]
+    fn ctrl_v_reads_a_picture_whichever_key_comes_up_first() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0)]);
+        let ctx = egui::Context::default();
+        let key = |pressed: bool, command: bool| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE } };
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+            std::mem::take(&mut app.pictures_in_flight)
+        };
+        // Ctrl+V with a picture alone: its press comes as nothing; V up, Ctrl already up.
+        assert_eq!(frame(&mut app, vec![key(false, false)]), 1);
+        // V alone (the Select tool): not a paste.
+        assert_eq!(frame(&mut app, vec![key(true, false)]), 0);
+        assert_eq!(frame(&mut app, vec![key(false, false)]), 0);
+        // Text pasted, then V up: that was the paste.
+        assert_eq!(frame(&mut app, vec![egui::Event::Paste("note".into())]), 0);
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 0);
+        // And a picture straight after it still pastes.
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 1);
+        // Text pasted with Shift+Insert doesn't hold off the next picture.
+        let insert_up = egui::Event::Key { key: Key::Insert, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::SHIFT };
+        assert_eq!(frame(&mut app, vec![egui::Event::Paste("note".into()), insert_up]), 0);
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 1);
+    }
+
+    #[test]
+    fn snapshots_are_known_by_their_opaque_pixels() {
+        let a = [10, 20, 30, 255, 0, 0, 0, 0];
+        assert_eq!(pixel_print(&a), pixel_print(&[10, 20, 30, 255, 99, 99, 99, 0]), "see-through pixels don't count");
+        assert_ne!(pixel_print(&a), pixel_print(&[10, 20, 31, 255, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn restacking_moves_markups_up_and_down_the_drawing_order() {
+        let mut app = app();
+        let (a, b, c) = (rect(&mut app, 100.0, 100.0), rect(&mut app, 150.0, 150.0), rect(&mut app, 400.0, 600.0));
+        let d = rect(&mut app, 120.0, 120.0);
+        let ids = |app: &App| app.annots.iter().map(|x| x.id).collect::<Vec<_>>();
+        app.selected = vec![a];
+        // Forward: past the next one it overlaps (b), not the far-off c.
+        app.restack(Stack::Forward);
+        assert_eq!(ids(&app), vec![b, a, c, d]);
+        app.restack(Stack::Front);
+        assert_eq!(ids(&app), vec![b, c, d, a]);
+        app.restack(Stack::Backward);
+        assert_eq!(ids(&app), vec![b, c, a, d]);
+        app.restack(Stack::Back);
+        assert_eq!(ids(&app), vec![a, b, c, d]);
+        // Each one undo step.
+        app.undo();
+        assert_eq!(ids(&app), vec![b, c, a, d]);
+        // Already at the back: no undo step for nothing.
+        app.redo();
+        let n = app.undo.len();
+        app.restack(Stack::Back);
+        assert_eq!(app.undo.len(), n);
+    }
+
+    #[test]
+    fn aligned_callouts_line_up_by_their_boxes() {
+        let mut app = app();
+        let a = callout(&mut app, pos2(50.0, 100.0), pos2(200.0, 80.0));
+        let b = callout(&mut app, pos2(400.0, 300.0), pos2(260.0, 280.0));
+        app.selected = vec![a, b];
+        app.arrange_markups(Arrange::Left);
+        let (ra, rb) = (app.find(a).unwrap().text_box().unwrap(), app.find(b).unwrap().text_box().unwrap());
+        assert!((ra.min.x - 200.0).abs() < 0.01 && (rb.min.x - 200.0).abs() < 0.01, "{ra:?} {rb:?}");
+        let Kind::Callout { anchor, .. } = app.find(b).unwrap().kind else { panic!() };
+        assert_eq!(anchor, pos2(400.0, 300.0), "the tip stays");
+    }
+
+    #[test]
+    fn a_straight_line_stopped_at_the_page_edge_stays_straight() {
+        let mut app = app();
+        app.set_tool(Tool::Line);
+        app.shift = true;
+        let (from, to) = (app.page_to_screen(0, pos2(300.0, 100.0)), app.page_to_screen(0, pos2(590.0, 600.0)));
+        drag(&mut app, from, to, Mods { shift: true, add: true, ..Default::default() });
+        let Kind::Line { a, b } = app.annots[0].kind else { panic!() };
+        assert!(((b.x - a.x) - (b.y - a.y)).abs() < 0.01, "45 degrees: {a:?} {b:?}");
+        assert!((b.x - 600.0).abs() < 0.01, "stopped at the edge");
+    }
+
+    #[test]
+    fn a_straight_measurement_stops_at_the_page_edge() {
+        let mut app = app();
+        app.set_tool(Tool::Length);
+        app.shift = true;
+        let (from, to) = (app.page_to_screen(0, pos2(300.0, 100.0)), app.page_to_screen(0, pos2(590.0, 600.0)));
+        drag(&mut app, from, to, Mods { shift: true, add: true, ..Default::default() });
+        let Some(Kind::Measure { pts, .. }) = app.annots.last().map(|a| &a.kind) else { panic!("a measurement") };
+        let (a, b) = (pts[0], pts[1]);
+        assert!(((b.x - a.x) - (b.y - a.y)).abs() < 0.01, "45 degrees: {a:?} {b:?}");
+        assert!((b.x - 600.0).abs() < 0.01, "stopped at the edge: {b:?}");
+        // Clicked out point by point, the next point stops at the edge too.
+        assert!((straight_on(vec2(600.0, 800.0), pos2(300.0, 100.0), pos2(590.0, 600.0)) - pos2(600.0, 400.0)).length() < 0.01);
+    }
+
+    /// Ctrl+V on split screen goes to the pane under the pointer, even when
+    /// that isn't the active one.
+    #[test]
+    fn paste_goes_to_the_pane_under_the_pointer() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        app.toggle_split();
+        let (left, right) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 800.0)), Rect::from_min_max(pos2(402.0, 0.0), pos2(800.0, 800.0)));
+        app.canvas = left;
+        app.other.as_mut().unwrap().view.canvas = right;
+        // a in the other pane on the right, b here on the left.
+        app.activate_other();
+        let mut parked = app.park();
+        app.leaving_shown_doc(&mut parked);
+        app.tabs[0].parked = Some(parked);
+        app.tabs.push(Tab::default());
+        app.cur_tab = 1;
+        app.path = Some(PathBuf::from("/b.pdf"));
+        app.generation = 2;
+        app.pages = vec![vec2(600.0, 800.0)];
+        app.page_y = vec![0.0];
+        app.canvas = left;
+        app.with_other(|o| o.canvas = right);
+        let r = rect(&mut app, 100.0, 100.0);
+        app.selected = vec![r];
+        app.copy_selection(&ctx, false);
+        let text = app.clip.clone().unwrap().0;
+        let b_count = app.annots.len();
+        let over_a = pos2(500.0, 100.0);
+        app.paste(text, Some(over_a));
+        assert_eq!(app.path, Some(PathBuf::from("/a.pdf")), "a is the active one now");
+        assert_eq!(app.annots.len(), 1, "pasted into a");
+        app.activate_other();
+        assert_eq!((app.path.clone(), app.annots.len()), (Some(PathBuf::from("/b.pdf")), b_count), "b unchanged");
+    }
+
+    #[test]
+    fn shift_keeps_lines_and_moves_straight() {
+        assert_eq!(straight(pos2(0.0, 0.0), pos2(100.0, 8.0)), pos2(100.0, 0.0));
+        assert_eq!(straight(pos2(0.0, 0.0), pos2(-6.0, 50.0)).x.abs() < 1e-4, true);
+        let d = straight(pos2(0.0, 0.0), pos2(90.0, 110.0));
+        assert!((d.x - d.y).abs() < 1e-3 && d.x > 90.0, "45 degrees: {d:?}");
+        let mut app = app();
+        app.set_tool(Tool::Line);
+        app.shift = true;
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 120.0)));
+        drag(&mut app, from, to, Mods { shift: true, add: true, ..Default::default() });
+        let Kind::Line { a, b } = app.annots[0].kind else { panic!() };
+        assert_eq!(a.y, b.y, "level");
+        // Moving with Shift: straight across from where it started.
+        app.set_tool(Tool::Select);
+        let id = app.annots[0].id;
+        app.selected = vec![id];
+        let before = app.annots[0].bounds().min;
+        let (from, to) = (app.page_to_screen(0, pos2(200.0, 100.0)), app.page_to_screen(0, pos2(205.0, 180.0)));
+        drag(&mut app, from, to, Mods { shift: true, add: true, ..Default::default() });
+        let after = app.annots[0].bounds().min;
+        assert!((after.x - before.x).abs() < 0.01 && (after.y - before.y - 80.0).abs() < 1.0, "{before:?} → {after:?}");
     }
 
     /// An image dropped on split screen goes to the pane it was dropped on,
@@ -8137,7 +10595,7 @@ mod tests {
         let mut parked = app.park();
         app.leaving_shown_doc(&mut parked);
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(PathBuf::from("/b.pdf"));
         app.generation = 2;
@@ -8177,7 +10635,7 @@ mod tests {
         let mut p = app.park();
         p.pages.clear();
         app.tabs[0].parked = Some(p);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.generation = 6;
         // What the worker sends for the first tab's document arrives while the second is shown.
@@ -8365,6 +10823,24 @@ mod tests {
             .collect()
     }
 
+    /// A document's other tabs follow it when its pages are moved or added,
+    /// staying on the page they showed.
+    #[test]
+    fn other_tabs_on_a_document_follow_its_pages() {
+        let sizes = [vec2(600.0, 800.0); 3];
+        let mut app = with_pages(app(), &sizes);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        app.zoom = 2.0;
+        app.open_page_in_tab(2);
+        app.switch_tab(0);
+        assert_eq!(app.tab_page(1), Some(2));
+        app.insert_blank(0, false);
+        assert_eq!(app.tabs[1].view_of.as_ref().map(|v| v.0), Some(app.generation), "on the document's new generation");
+        assert_eq!(app.tab_page(1), Some(3), "still on the page it showed, now page 4");
+        app.switch_tab(1);
+        assert_eq!((app.cur_tab, app.current_page(), app.pages.len()), (1, 3, 4));
+    }
+
     #[test]
     fn pages_move_delete_and_insert_with_their_markups_in_undo_steps() {
         let sizes = [vec2(600.0, 800.0), vec2(800.0, 600.0), vec2(300.0, 400.0)];
@@ -8405,6 +10881,66 @@ mod tests {
         app.redo();
         assert_eq!(sources(&app), ["1", "2", "0"]);
         assert_eq!(page_of(&app, on0), Some(2));
+    }
+
+    #[test]
+    fn turned_pages_take_their_markups_round_with_them() {
+        let sizes = [vec2(600.0, 800.0), vec2(800.0, 600.0)];
+        let mut app = with_pages(app(), &sizes);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        let line = app.add(1, Kind::Line { a: pos2(10.0, 20.0), b: pos2(110.0, 20.0) });
+        let note = app.add(1, Kind::Text { pos: pos2(100.0, 100.0), box_w: 120.0, text: "Check".into(), size: 12.0 });
+        let box_before = app.find(note).unwrap().text_box().unwrap();
+        app.scales.push(Scale::from_ratio(1, Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0))), 48.0, "1/4\" = 1'-0\""));
+        app.rotate_pages(&[1], 90);
+        assert_eq!(app.pages, [sizes[0], vec2(600.0, 800.0)], "turned a quarter, it's the other way up");
+        assert_eq!(app.layout.as_ref().unwrap().pages[1].rotate, 90);
+        // Top-left of an 800 x 600 sheet goes to the top-right of the 600 x 800 one.
+        let Kind::Line { a, b } = app.find(line).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(580.0, 10.0), pos2(580.0, 110.0)));
+        let r = app.find(note).unwrap().text_box().unwrap();
+        assert!((r.size() - box_before.size()).length() < 1e-3, "notes stay upright");
+        assert!((r.center() - pos2(600.0 - box_before.center().y, box_before.center().x)).length() < 1e-3);
+        assert_eq!(app.scales[0].region, Some(Rect::from_min_max(pos2(550.0, 0.0), pos2(600.0, 100.0))));
+        // Turning back round: where it all was.
+        app.rotate_pages(&[1], -90);
+        assert!(app.layout.is_none(), "back to the PDF's own");
+        let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
+        assert!((a - pos2(10.0, 20.0)).length() < 1e-3);
+        app.undo();
+        app.undo();
+        assert_eq!(app.pages, sizes);
+        let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
+        assert_eq!(a, pos2(10.0, 20.0));
+    }
+
+    #[test]
+    fn my_toolbar_buttons_pick_tools_and_act_on_pages() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0), vec2(800.0, 600.0), vec2(600.0, 800.0)]);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        assert!(!app.action_enabled(Action::Undo) && !app.action_enabled(Action::Flatten));
+        app.run_action(Action::Cloud);
+        assert_eq!(app.tool, Tool::Cloud);
+        assert!(app.action_on(Action::Cloud) && !app.action_on(Action::Pen));
+        // Page buttons act on the pages picked in the overview.
+        app.overview = true;
+        app.page_sel = [1].into_iter().collect();
+        app.run_action(Action::RotateClockwise);
+        assert_eq!(app.layout.as_ref().unwrap().pages[1].rotate, 90);
+        assert_eq!(app.pages[1], vec2(600.0, 800.0));
+        app.run_action(Action::InsertPage);
+        assert_eq!(app.pages.len(), 4, "a blank page after the picked one");
+        app.page_sel = [2].into_iter().collect();
+        app.run_action(Action::DeletePage);
+        assert_eq!(app.pages.len(), 3);
+        assert!(app.action_enabled(Action::Undo));
+        app.run_action(Action::Undo);
+        app.run_action(Action::Undo);
+        app.run_action(Action::Undo);
+        assert_eq!(app.pages[1], vec2(800.0, 600.0), "each a step of its own");
+        // Picking a tool from the bar leaves the overview for the sheets.
+        app.run_action(Action::Pen);
+        assert!(!app.overview && app.tool == Tool::Pen);
     }
 
     #[test]
@@ -8465,6 +11001,25 @@ mod tests {
         assert!(app.layout.is_none());
         let props = proposals::load_file(&dir.join("doc.proposals.json")).unwrap();
         assert_eq!(props.batches[0].layout, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proposals_turn_with_their_page() {
+        let (app, dir) = reviewing("turn");
+        let mut app = with_pages(app, &[vec2(600.0, 800.0); 3]);
+        app.poll_proposals(10.0);
+        let file = dir.join("doc.proposals.json");
+        let before = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        assert_eq!(before.page, 0);
+        app.rotate_pages(&[0], 90);
+        let turned = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        let mut want = before.clone();
+        want.turn(90, vec2(600.0, 800.0));
+        assert_eq!(turned.bounds(), want.bounds(), "where it points on the turned sheet");
+        app.undo();
+        let back = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        assert!((back.bounds().min - before.bounds().min).length() < 1e-3 && (back.bounds().max - before.bounds().max).length() < 1e-3);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8688,13 +11243,16 @@ mod tests {
         assert!(!app.markups_saved(), "not saving: the app exports what it has");
         app.cli_done.0.send((CliJob::Export, Ok(serde_json::json!({"file": "/x/doc_markup.pdf", "markups": 1, "characters_without_font": 0})))).unwrap();
         app.poll_cli();
-        assert!(app.status.contains("Exported → /x/doc_markup.pdf"), "{}", app.status);
+        let n = app.notice.take().unwrap();
+        assert!(n.ok && n.file == Some(PathBuf::from("/x/doc_markup.pdf")), "{}", n.body);
         app.cli_done.0.send((CliJob::Shrink, Ok(serde_json::json!({"file": "/x/doc_smaller.pdf", "bytes_before": 10_485_760, "bytes_after": 2_097_152, "images_recompressed": 3, "images_kept": 1, "check_pages": [2]})))).unwrap();
         app.poll_cli();
-        assert!(app.status.contains("10.0 MB → 2.0 MB (3 images); check page 2"), "{}", app.status);
+        let n = app.notice.take().unwrap();
+        assert!(n.body.contains("10.0 MB → 2.0 MB (3 images); check page 2"), "{}", n.body);
         app.cli_done.0.send((CliJob::Export, Err("disk full".into()))).unwrap();
         app.poll_cli();
-        assert!(app.status.contains("Export failed: disk full"), "{}", app.status);
+        let n = app.notice.take().unwrap();
+        assert!(!n.ok && n.title == "Export failed" && n.body == "disk full");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8919,7 +11477,7 @@ mod tests {
         let mut parked = app.park();
         app.leaving_shown_doc(&mut parked);
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(PathBuf::from("/b.pdf"));
         app.generation = 2;
@@ -8954,7 +11512,7 @@ mod tests {
         let mut parked = app.park();
         app.leaving_shown_doc(&mut parked);
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(dir.join("b.pdf"));
         app.markups_file = Some(dir.join("b.json"));
@@ -8977,7 +11535,7 @@ mod tests {
         let mut parked = app.park();
         parked.path = Some(dir.join("b.pdf"));
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(dir.join("a.pdf"));
         app.markups_file = Some(dir.join("blocker").join("a.json"));
@@ -9003,7 +11561,7 @@ mod tests {
         let mut parked = app.park();
         app.leaving_shown_doc(&mut parked);
         app.tabs[0].parked = Some(parked);
-        app.tabs.push(Tab { parked: None });
+        app.tabs.push(Tab::default());
         app.cur_tab = 1;
         app.path = Some(PathBuf::from("/a.pdf"));
         app.generation = 2;

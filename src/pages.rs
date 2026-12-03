@@ -30,6 +30,14 @@ pub struct PageRef {
     pub id: u64,
     #[serde(flatten)]
     pub src: Src,
+    /// Turned clockwise by this many degrees (0, 90, 180 or 270) from how its
+    /// source shows it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotate: u16,
+}
+
+fn is_zero(v: &u16) -> bool {
+    *v == 0
 }
 
 /// The pages of a document in their order.
@@ -50,12 +58,12 @@ const ADDED_IDS: u64 = 1 << 32;
 impl Layout {
     /// The source's `n` pages in their own order.
     pub fn identity(n: usize) -> Self {
-        Self { source: n, pages: (0..n).map(|i| PageRef { id: i as u64, src: Src::Source { page: i } }).collect() }
+        Self { source: n, pages: (0..n).map(|i| PageRef { id: i as u64, src: Src::Source { page: i }, rotate: 0 }).collect() }
     }
 
     /// Whether this is just the source's pages in their own order.
     pub fn is_identity(&self) -> bool {
-        self.pages.len() == self.source && self.pages.iter().enumerate().all(|(i, p)| p.src == Src::Source { page: i })
+        self.pages.len() == self.source && self.pages.iter().enumerate().all(|(i, p)| p.src == Src::Source { page: i } && p.rotate == 0)
     }
 
     /// An id no page here has, nor any page added before (deleted since, or
@@ -73,7 +81,7 @@ impl Layout {
             return false;
         }
         for (id, page) in (self.next_id()..).zip(self.source..n) {
-            self.pages.push(PageRef { id, src: Src::Source { page } });
+            self.pages.push(PageRef { id, src: Src::Source { page }, rotate: 0 });
         }
         self.source = n;
         true
@@ -133,6 +141,17 @@ pub fn move_pages(layout: &Layout, moved_: &[usize], before: usize) -> Layout {
     Layout { source: layout.source, pages: moved(&layout.pages, moved_, before) }
 }
 
+/// `layout` with the pages at `turned` turned clockwise by `degrees` (a multiple of 90) more.
+pub fn rotate_pages(layout: &Layout, turned: &[usize], degrees: i32) -> Layout {
+    let mut l = layout.clone();
+    for &i in turned {
+        if let Some(p) = l.pages.get_mut(i) {
+            p.rotate = (p.rotate as i32 + degrees).rem_euclid(360) as u16;
+        }
+    }
+    l
+}
+
 /// `layout` without the pages at `gone`.
 pub fn delete_pages(layout: &Layout, gone: &[usize]) -> Layout {
     Layout { source: layout.source, pages: without(&layout.pages, gone) }
@@ -145,7 +164,7 @@ pub fn insert_pages(layout: &Layout, at: usize, srcs: Vec<Src>) -> Layout {
         .into_iter()
         .map(|src| {
             id += 1;
-            PageRef { id: id - 1, src }
+            PageRef { id: id - 1, src, rotate: 0 }
         })
         .collect();
     let mut pages = layout.pages.clone();
@@ -210,12 +229,121 @@ pub fn store(path: &Path) -> anyhow::Result<String> {
 /// stay in their order are left where they are and the rest copied in, so
 /// arranging is quick however big the set.
 pub fn open<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>) -> anyhow::Result<PdfDocument<'a>> {
+    open_held(pdfium, &Held::open(src)?, layout)
+}
+
+/// `open`, read through `src` held open.
+pub fn open_held<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>) -> anyhow::Result<PdfDocument<'a>> {
     open_in(pdfium, src, layout, &dir())
 }
 
+/// A source PDF held open. Documents read through it (`open_held`, `open_page`)
+/// read the file that was opened, even once another is put in its place, so a
+/// document opened again later is the same one.
+#[derive(Clone)]
+pub struct Held {
+    file: std::sync::Arc<std::fs::File>,
+    path: PathBuf,
+}
+
+impl Held {
+    pub fn open(path: &Path) -> anyhow::Result<Held> {
+        let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf() })
+    }
+
+    fn load<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
+        let len = self.file.metadata()?.len();
+        pdfium.load_pdf_from_reader(At { file: self.file.clone(), pos: 0, len }, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))
+    }
+}
+
+/// A reader of a held file with a place of its own (readers of one file don't move each other's).
+struct At {
+    file: std::sync::Arc<std::fs::File>,
+    pos: u64,
+    len: u64,
+}
+
+impl std::io::Read for At {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.pos)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for At {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            std::io::SeekFrom::Start(p) => Some(p),
+            std::io::SeekFrom::End(d) => self.len.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start"))?;
+        Ok(self.pos)
+    }
+}
+
 /// `open`, with inserted PDFs kept in `files`.
-fn open_in<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, files_dir: &Path) -> anyhow::Result<PdfDocument<'a>> {
-    let load = || pdfium.load_pdf_from_file(src, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", src.display()));
+fn open_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, files_dir: &Path) -> anyhow::Result<PdfDocument<'a>> {
+    let doc = arrange_in(pdfium, src, layout, files_dir)?;
+    if let Some(l) = layout {
+        turn_pages(&doc, l)?;
+    }
+    Ok(doc)
+}
+
+/// The page's rotation (PDFium's), `degrees` clockwise more.
+fn turned(r: PdfPageRenderRotation, degrees: u16) -> PdfPageRenderRotation {
+    let now = match r {
+        PdfPageRenderRotation::None => 0,
+        PdfPageRenderRotation::Degrees90 => 90,
+        PdfPageRenderRotation::Degrees180 => 180,
+        PdfPageRenderRotation::Degrees270 => 270,
+    };
+    match (now + degrees as u32) % 360 {
+        90 => PdfPageRenderRotation::Degrees90,
+        180 => PdfPageRenderRotation::Degrees180,
+        270 => PdfPageRenderRotation::Degrees270,
+        _ => PdfPageRenderRotation::None,
+    }
+}
+
+/// `open`, for drawing just page `page` of the arrangement: only that page turned
+/// as the layout says (turning every turned page costs time on a big set).
+pub fn open_page<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, page: usize) -> anyhow::Result<PdfDocument<'a>> {
+    open_page_in(pdfium, src, layout, page, &dir())
+}
+
+fn open_page_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, page: usize, files_dir: &Path) -> anyhow::Result<PdfDocument<'a>> {
+    let doc = arrange_in(pdfium, src, layout, files_dir)?;
+    if let Some(l) = layout {
+        turn_pages_where(&doc, l, |t| t == page)?;
+    }
+    Ok(doc)
+}
+
+/// Turns the arranged pages of `doc` as `layout` says (counted as arranged).
+fn turn_pages(doc: &PdfDocument, layout: &Layout) -> anyhow::Result<()> {
+    turn_pages_where(doc, layout, |_| true)
+}
+
+fn turn_pages_where(doc: &PdfDocument, layout: &Layout, only: impl Fn(usize) -> bool) -> anyhow::Result<()> {
+    for (t, p) in layout.pages.iter().enumerate().filter(|(t, p)| p.rotate % 360 != 0 && only(*t)) {
+        if let Ok(mut page) = doc.pages().get(t as PdfPageIndex) {
+            let r = turned(page.rotation()?, p.rotate);
+            page.set_rotation(r);
+        }
+    }
+    Ok(())
+}
+
+fn arrange_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, files_dir: &Path) -> anyhow::Result<PdfDocument<'a>> {
+    let load = || src.load(pdfium);
     let doc = load()?;
     let Some(layout) = layout else { return Ok(doc) };
     let n = doc.pages().len() as usize;
@@ -425,6 +553,16 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
     for i in (order.len()..count).rev() {
         unsafe { b.FPDFPage_Delete(doc.1, i as c_int) };
     }
+    // Pages turned: their /Rotate turned on.
+    for (t, p) in layout.pages.iter().enumerate().filter(|(_, p)| p.rotate % 360 != 0) {
+        let page = unsafe { b.FPDF_LoadPage(doc.1, t as c_int) };
+        if page.is_null() {
+            return Err(failed());
+        }
+        let now = unsafe { b.FPDFPage_GetRotation(page) }.max(0);
+        unsafe { b.FPDFPage_SetRotation(page, (now + (p.rotate / 90) as c_int) % 4) };
+        unsafe { b.FPDF_ClosePage(page) };
+    }
     let mut sink = Box::new(Sink { write: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: std::io::BufWriter::new(std::fs::File::create(out)?), failed: false });
     let saved = b.is_true(unsafe { b.FPDF_SaveAsCopy(doc.1, &mut sink.write, 0) });
     let flushed = std::io::Write::flush(&mut sink.out);
@@ -530,7 +668,7 @@ mod tests {
         let l = move_pages(&delete_pages(&base, &[2]), &[2], 0);
         let l = insert_pages(&l, 1, vec![Src::Blank { width: 50.0, height: 60.0 }]);
         let l = insert_pages(&l, 3, vec![Src::File { file: "other.pdf".into(), name: "other.pdf".into(), page: 1 }]);
-        let doc = open_in(pdfium, &src, Some(&l), &dir).unwrap();
+        let doc = open_in(pdfium, &Held::open(&src).unwrap(), Some(&l), &dir).unwrap();
         let sizes: Vec<(f32, f32)> = doc.pages().iter().map(|p| (p.width().value, p.height().value)).collect();
         assert_eq!(sizes, [(700.0, 800.0), (50.0, 60.0), (100.0, 200.0), (130.0, 140.0), (300.0, 400.0)]);
         let text: Vec<String> = doc.pages().iter().map(|p| p.text().unwrap().all().trim().to_string()).collect();
@@ -540,8 +678,8 @@ mod tests {
 
         // A stored copy gone, or a source page the PDF no longer has: blank pages keep the rest in place.
         let l = insert_pages(&Layout::identity(4), 0, vec![Src::File { file: "gone.pdf".into(), name: "gone.pdf".into(), page: 0 }]);
-        let l = Layout { source: 4, pages: [l.pages, vec![PageRef { id: 99, src: Src::Source { page: 9 } }]].concat() };
-        let doc = open_in(pdfium, &src, Some(&l), &dir).unwrap();
+        let l = Layout { source: 4, pages: [l.pages, vec![PageRef { id: 99, src: Src::Source { page: 9 }, rotate: 0 }]].concat() };
+        let doc = open_in(pdfium, &Held::open(&src).unwrap(), Some(&l), &dir).unwrap();
         assert_eq!(doc.pages().len(), 6);
         assert_eq!(doc.pages().get(0).unwrap().width().value, 612.0);
         assert_eq!(doc.pages().get(1).unwrap().width().value, 100.0);
@@ -612,6 +750,70 @@ mod tests {
         let (doc, tmp) = open_to_write(pdfium, &src, Some(&Layout::identity(3)), &dir.join("same.pdf")).unwrap();
         assert_eq!(doc.pages().len(), 3);
         assert!(tmp.is_none() && !dir.join("same.pdf").exists());
+        drop(doc);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_held_source_reads_the_file_opened_even_once_replaced() {
+        let _turn = crate::render::tests::PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = crate::render::tests::test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, other) = (dir.join("set.pdf"), dir.join("other.pdf"));
+        numbered(pdfium, &src, &[(100.0, 200.0)], "A");
+        let held = Held::open(&src).unwrap();
+        // Another version put in its place (as a save by another program does).
+        numbered(pdfium, &other, &[(300.0, 400.0), (300.0, 400.0)], "B");
+        if let Err(e) = std::fs::rename(&other, &src) {
+            // Older Windows won't put a file in place of one held open: nothing to tell apart then.
+            assert!(cfg!(windows), "{e}");
+            return;
+        }
+        let sizes = |doc: &PdfDocument| doc.pages().iter().map(|p| (p.width().value, p.height().value)).collect::<Vec<_>>();
+        // Opened again, twice at once: still the one first opened.
+        let (a, b) = (open_held(pdfium, &held, None).unwrap(), open_page(pdfium, &held, None, 0).unwrap());
+        assert_eq!(sizes(&a), [(100.0, 200.0)]);
+        assert_eq!(sizes(&b), [(100.0, 200.0)]);
+        assert_eq!(a.pages().get(0).unwrap().text().unwrap().all(), b.pages().get(0).unwrap().text().unwrap().all());
+        drop((a, b));
+        assert_eq!(sizes(&open(pdfium, &src, None).unwrap()), [(300.0, 400.0), (300.0, 400.0)]);
+        drop(held);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn turned_pages_open_and_write_out_turned() {
+        let _turn = crate::render::tests::PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = crate::render::tests::test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("set.pdf");
+        numbered(pdfium, &src, &[(100.0, 200.0), (300.0, 400.0)], "S");
+        let l = rotate_pages(&Layout::identity(2), &[1], 90);
+        assert!(!l.is_identity());
+        assert_ne!(fingerprint(Some(&l)), 0);
+        // Turned back round, it's the source's own again.
+        assert!(rotate_pages(&rotate_pages(&l, &[1], -90), &[0], 360).is_identity());
+        let sizes = |doc: &PdfDocument| doc.pages().iter().map(|p| (p.width().value, p.height().value)).collect::<Vec<_>>();
+        let doc = open_in(pdfium, &Held::open(&src).unwrap(), Some(&l), &dir).unwrap();
+        assert_eq!(sizes(&doc), [(100.0, 200.0), (400.0, 300.0)]);
+        drop(doc);
+        // Opened for drawing one page: that one turned, no other.
+        assert_eq!(sizes(&open_page_in(pdfium, &Held::open(&src).unwrap(), Some(&l), 1, &dir).unwrap()), [(100.0, 200.0), (400.0, 300.0)]);
+        assert_eq!(sizes(&open_page_in(pdfium, &Held::open(&src).unwrap(), Some(&l), 0, &dir).unwrap()), [(100.0, 200.0), (300.0, 400.0)]);
+        // Moved and turned, and written out: the same.
+        let l = move_pages(&rotate_pages(&Layout::identity(2), &[0], 180), &[1], 0);
+        let l = rotate_pages(&l, &[0], -90);
+        let (doc, tmp) = open_to_write(pdfium, &src, Some(&l), &dir.join("out.pdf")).unwrap();
+        assert_eq!(sizes(&doc), [(400.0, 300.0), (100.0, 200.0)]);
+        assert_eq!(doc.pages().get(1).unwrap().rotation().unwrap(), PdfPageRenderRotation::Degrees180);
+        drop(doc);
+        assert!(tmp.is_some());
+        let doc = open_in(pdfium, &Held::open(&src).unwrap(), Some(&l), &dir).unwrap();
+        assert_eq!(sizes(&doc), [(400.0, 300.0), (100.0, 200.0)]);
         drop(doc);
         std::fs::remove_dir_all(&dir).ok();
     }

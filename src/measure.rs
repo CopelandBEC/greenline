@@ -91,7 +91,7 @@ pub fn scale_at(scales: &[Scale], page: usize, p: Pos2) -> Option<&Scale> {
         .min_by(|a, b| area(a).total_cmp(&area(b)))
 }
 
-/// The scale a measurement uses: the one at the centre of its points' bounds.
+/// The scale a measurement uses: the one at the center of its points' bounds.
 pub fn scale_for<'s>(scales: &'s [Scale], page: usize, pts: &[Pos2]) -> Option<&'s Scale> {
     let r = pts.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
     scale_at(scales, page, r.center())
@@ -447,10 +447,42 @@ pub fn find_scales(text: &str) -> Vec<(String, f64)> {
     out
 }
 
+/// Scales written on a sheet, each with where its text is (view points).
+pub fn find_scales_at(runs: &[(Rect, String)]) -> Vec<(String, f64, Rect)> {
+    runs.iter().flat_map(|(r, t)| find_scales(t).into_iter().map(move |(l, k)| (l, k, *r))).collect()
+}
+
+/// The scales written inside `region` (their text's middle in it), each once.
+pub fn written_in(found: &[(String, f64, Rect)], region: Rect) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = Vec::new();
+    for (l, k, r) in found {
+        if region.contains(r.center()) && !out.iter().any(|(_, o)| same_ratio(*o, *k)) {
+            out.push((l.clone(), *k));
+        }
+    }
+    out
+}
+
+/// Two ratios the same to within rounding of how they were written.
+pub fn same_ratio(a: f64, b: f64) -> bool {
+    (a / b - 1.0).abs() < 0.01
+}
+
+/// A region whose scale none of the scales written inside it agree with: the
+/// ones written there. Empty when nothing is written there, or one agrees.
+pub fn region_mismatch(s: &Scale, found: &[(String, f64, Rect)]) -> Vec<(String, f64)> {
+    let Some(region) = s.region else { return Vec::new() };
+    let written = written_in(found, region);
+    if written.iter().any(|(_, k)| same_ratio(*k, s.ratio())) {
+        return Vec::new();
+    }
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::pos2;
+    use egui::{pos2, vec2};
 
     #[test]
     fn formats_feet_inches_and_metric() {
@@ -563,6 +595,28 @@ mod tests {
         relabel(&mut a, &scales, Units::Imperial);
         assert_eq!(a[0].label(), "outline crosses itself");
         assert!(measured(&a[0], &scales).is_none());
+    }
+
+    #[test]
+    fn regions_checked_against_scales_written_in_them() {
+        let runs = vec![
+            (Rect::from_min_size(pos2(100.0, 500.0), vec2(80.0, 10.0)), "9 Detail - CW (Head)".to_string()),
+            (Rect::from_min_size(pos2(100.0, 520.0), vec2(80.0, 10.0)), "1 1/2\" = 1'-0\"".to_string()),
+            (Rect::from_min_size(pos2(600.0, 520.0), vec2(80.0, 10.0)), "1/2\" = 1'-0\"".to_string()),
+        ];
+        let found = find_scales_at(&runs);
+        assert_eq!(found.len(), 2);
+        let region = Rect::from_min_max(pos2(50.0, 100.0), pos2(400.0, 560.0));
+        // Set at 1/2" over a detail titled 1 1/2": flagged, with the one written there.
+        let wrong = Scale::from_ratio(0, Some(region), 24.0, "1/2\" = 1'-0\"");
+        let m = region_mismatch(&wrong, &found);
+        assert_eq!(m.len(), 1);
+        assert!((m[0].1 - 8.0).abs() < 1e-9, "{m:?}");
+        assert!(region_mismatch(&Scale::from_ratio(0, Some(region), 8.0, "1 1/2\" = 1'-0\""), &found).is_empty());
+        // Nothing written inside: nothing to say. The whole page isn't checked.
+        let empty = Rect::from_min_max(pos2(800.0, 0.0), pos2(900.0, 100.0));
+        assert!(region_mismatch(&Scale::from_ratio(0, Some(empty), 24.0, "x"), &found).is_empty());
+        assert!(region_mismatch(&Scale::from_ratio(0, None, 24.0, "x"), &found).is_empty());
     }
 
     #[test]

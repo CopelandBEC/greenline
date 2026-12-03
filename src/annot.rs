@@ -29,7 +29,7 @@ pub struct Annot {
     /// Markups sharing a group id on one page select and move together.
     #[serde(default)]
     pub group: Option<u64>,
-    /// Fill and other looks beyond colour and width; files from before 1.6 have none.
+    /// Fill and other looks beyond color and width; files from before 1.6 have none.
     #[serde(default, skip_serializing_if = "Style::is_plain")]
     pub style: Style,
 }
@@ -37,14 +37,14 @@ pub struct Annot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
-    /// Colour inside a closed shape or text box. `None`: shapes stay open,
+    /// Color inside a closed shape or text box. `None`: shapes stay open,
     /// callouts keep their white box, text has no box.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
     /// Dashes or symbols along the outline; solid when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<Arc<LineType>>,
-    /// Hatch inside a closed shape, in the markup's colour.
+    /// Hatch inside a closed shape, in the markup's color.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch: Option<HatchFill>,
     /// Text in a callout or text box: bold, italic, underlined (the whole note).
@@ -60,10 +60,87 @@ pub struct Style {
     /// is also how a version without runs shows it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub runs: Vec<Run>,
+    /// Where a note's lines sit across its box, and its text up and down it.
+    #[serde(skip_serializing_if = "is_default")]
+    pub align: HAlign,
+    #[serde(skip_serializing_if = "is_default")]
+    pub valign: VAlign,
+    /// A note box's height as the user set it (the box is never shorter than
+    /// its text); `None`: as tall as the text. A box with a height keeps its width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_h: Option<f32>,
+    /// How a callout's leaders and an arrow end at their tips.
+    #[serde(skip_serializing_if = "is_default")]
+    pub end: End,
+    /// Flattened: part of the sheet now (drawn under the other markups, not
+    /// picked on the sheet, taken by a snapshot, painted over by erasing).
+    /// The source PDF is still never changed.
+    #[serde(skip_serializing_if = "is_false")]
+    pub flat: bool,
+    /// An erased area of the sheet (a closed outline, flattened): paper white,
+    /// over the sheet and the flattened markups under it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub erase: bool,
+}
+
+/// The end of a callout leader or an arrow, at its tip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    #[default]
+    Arrow,
+    OpenArrow,
+    Dot,
+    OpenDot,
+    /// A short bar across the line.
+    Dash,
+    /// A short stroke at 45°, as on dimension lines.
+    Slash,
+    None,
+}
+
+impl End {
+    pub const ALL: [End; 7] = [End::Arrow, End::OpenArrow, End::Dot, End::OpenDot, End::Dash, End::Slash, End::None];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            End::Arrow => "Arrow",
+            End::OpenArrow => "Open arrow",
+            End::Dot => "Dot",
+            End::OpenDot => "Open dot",
+            End::Dash => "Dash",
+            End::Slash => "Slash",
+            End::None => "None",
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// A note's lines: against the box's left, centered, or against its right.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// A note's text in a box taller than it: at the top, in the middle, or at the bottom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VAlign {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// How a character of a note is set: bold, italic, underlined.
@@ -156,6 +233,8 @@ pub enum Kind {
     Text { pos: Pos2, box_w: f32, text: String, size: f32 },
     Cloud { rect: Rect },
     Rect { rect: Rect },
+    /// An ellipse in `rect` (a circle in a square).
+    Ellipse { rect: Rect },
     Highlight { rect: Rect },
     Arrow { a: Pos2, b: Pos2 },
     Line { a: Pos2, b: Pos2 },
@@ -180,7 +259,7 @@ pub enum Prim {
     Text { origin: Pos2, text: String, size: f32, color: Rgb, bold: bool, italic: bool },
     /// Library image stretched over `rect` (it keeps its aspect when resized).
     Image { rect: Rect, image: String },
-    /// Many separate segments of one width and colour (a hatch), placed at
+    /// Many separate segments of one width and color (a hatch), placed at
     /// `offset`; a zero-length one is a dot. `tile` is the pattern's repeat:
     /// when that's too small to make out on screen, the screen shows a tint
     /// of `tint` (the outline, with an opacity for the ink) instead.
@@ -204,7 +283,7 @@ pub const WHITE: Rgb = [255, 255, 255];
 /// Opacity of an area measurement's tint when it has no fill of its own.
 pub const AREA_TINT: u8 = 40;
 
-/// Markup colours, by name. The first is the default for new markups: CopelandBEC medium green.
+/// Markup colors, by name. The first is the default for new markups: CopelandBEC medium green.
 pub const COLORS: [(Rgb, &str); 6] = [
     ([0x6B, 0x9A, 0x1E], "Green"),
     ([228, 0, 0], "Red"),
@@ -371,6 +450,10 @@ impl NoteLayout {
     }
 }
 
+/// The text sizes a note or label may have, in points.
+pub const TEXT_SIZE_MIN: f32 = 4.0;
+pub const TEXT_SIZE_MAX: f32 = 72.0;
+
 pub fn default_box_w(size: f32) -> f32 {
     16.0 * size
 }
@@ -382,7 +465,11 @@ impl Annot {
     pub fn text_box(&self) -> Option<Rect> {
         match &self.kind {
             Kind::Callout { pos, box_w, text, size, .. } | Kind::Text { pos, box_w, text, size } => {
-                Some(box_of(*pos, *box_w, NoteLayout::new(text, *size, *box_w, &self.style).lines.len().max(1) as f32, *size))
+                let r = box_of(*pos, *box_w, NoteLayout::new(text, *size, *box_w, &self.style).lines.len().max(1) as f32, *size);
+                Some(match self.style.box_h {
+                    Some(h) if h > r.height() => Rect::from_min_size(r.min, vec2(r.width(), h)),
+                    _ => r,
+                })
             }
             _ => None,
         }
@@ -404,6 +491,10 @@ impl Annot {
 
     /// Shrink a text box to its widest wrapped line.
     pub fn fit_box_w(&mut self) {
+        // A box sized by hand keeps its size.
+        if self.style.box_h.is_some() {
+            return;
+        }
         let (Some(r), Some(size)) = (self.text_box(), self.text_size()) else { return };
         let text = match &self.kind {
             Kind::Callout { text, .. } | Kind::Text { text, .. } => text.clone(),
@@ -415,6 +506,64 @@ impl Annot {
         let fit = (widest + 2.0 * pad(size) + 0.5).max(4.0 * size);
         if fit < r.width() {
             self.set_box_w(fit);
+        }
+    }
+
+    /// Sizes a note's text to the biggest that fits its box. A box with a
+    /// height set: the text wraps in its width and fits its height. Otherwise
+    /// it fills the width it was given (else the box as it is), each line as
+    /// typed on one line. False if it isn't a note with text.
+    pub fn fit_text_to_box(&mut self) -> bool {
+        let (Some(r), Some(size)) = (self.text_box(), self.text_size()) else { return false };
+        let text = match &self.kind {
+            Kind::Callout { text, .. } | Kind::Text { text, .. } if !text.trim().is_empty() => text.clone(),
+            _ => return false,
+        };
+        let fit = if let Some(h) = self.style.box_h {
+            let w = r.width();
+            // Fits: as many lines as wrap at size s, none wider than the box (a long word can't wrap).
+            let fits = |s: f32| {
+                let l = NoteLayout::new(&text, s, w, &self.style);
+                let widest = (0..l.lines.len()).map(|i| l.line_width(i)).fold(0.0, f32::max);
+                2.0 * pad(s) + l.lines.len().max(1) as f32 * line_h(s) <= h + 0.01 && widest + 2.0 * pad(s) <= w + 0.01
+            };
+            // Half points, from the largest down: wrapping makes it no simple formula.
+            let mut s = TEXT_SIZE_MAX;
+            while s > TEXT_SIZE_MIN && !fits(s) {
+                s -= 0.5;
+            }
+            s
+        } else {
+            let target = self.wrap_w.unwrap_or(r.width());
+            // Widths go with the size: measure at this one, unwrapped, and scale.
+            let layout = NoteLayout::new(&text, size, 1e7, &self.style);
+            let widest = (0..layout.lines.len()).map(|i| layout.line_width(i)).fold(0.0, f32::max);
+            if widest <= 0.0 {
+                return false;
+            }
+            let per_pt = widest / size + 2.0 * pad(1.0);
+            self.set_box_w(target);
+            self.wrap_w = Some(target);
+            ((((target - 0.5) / per_pt) * 2.0).floor() / 2.0).clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
+        };
+        if let Kind::Callout { size, .. } | Kind::Text { size, .. } = &mut self.kind {
+            *size = fit;
+        }
+        self.fit_box_w();
+        true
+    }
+
+    /// How far down its box a note's first line starts, past the padding (its
+    /// text set top, middle or bottom in a box taller than the text).
+    pub fn text_drop(&self) -> f32 {
+        let (Some(r), Some(size)) = (self.text_box(), self.text_size()) else { return 0.0 };
+        let (Kind::Callout { text, box_w, .. } | Kind::Text { text, box_w, .. }) = &self.kind else { return 0.0 };
+        let lines = NoteLayout::new(text, size, *box_w, &self.style).lines.len().max(1) as f32;
+        let room = (r.height() - 2.0 * pad(size) - lines * line_h(size)).max(0.0);
+        match self.style.valign {
+            VAlign::Top => 0.0,
+            VAlign::Middle => room / 2.0,
+            VAlign::Bottom => room,
         }
     }
 
@@ -447,11 +596,15 @@ impl Annot {
     }
 
     pub fn kind_name(&self) -> &'static str {
+        if self.style.erase {
+            return "Erased area";
+        }
         match self.kind {
             Kind::Callout { .. } => "Callout",
             Kind::Text { .. } => "Text",
             Kind::Cloud { .. } => "Cloud",
             Kind::Rect { .. } => "Rectangle",
+            Kind::Ellipse { .. } => "Ellipse",
             Kind::Highlight { .. } => "Highlight",
             Kind::Arrow { .. } => "Arrow",
             Kind::Line { .. } => "Line",
@@ -516,7 +669,7 @@ impl Annot {
     /// A hash of everything `prims` and `bounds` depend on. Patterns count by
     /// identity: a `Geom` holds on to the ones it was made with, so a pattern
     /// it saw can't be freed and another put in its place.
-    fn fingerprint(&self) -> u64 {
+    pub(crate) fn fingerprint(&self) -> u64 {
         use std::hash::{BuildHasher, Hash, Hasher};
         type H = foldhash::quality::FoldHasher<'static>;
         // A fast, well-mixed 64-bit hash, seeded the same every run (it's asked
@@ -554,7 +707,7 @@ impl Annot {
                 text.hash(&mut h);
                 f(&mut h, *size);
             }
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } => r(&mut h, *rect),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => r(&mut h, *rect),
             Kind::Arrow { a, b } | Kind::Line { a, b } => {
                 p(&mut h, *a);
                 p(&mut h, *b);
@@ -584,6 +737,9 @@ impl Annot {
         s.hatch.as_ref().map(|x| x.scale.to_bits()).hash(&mut h);
         (s.bold, s.italic, s.underline).hash(&mut h);
         s.runs.hash(&mut h);
+        (s.align, s.valign).hash(&mut h);
+        s.box_h.map(f32::to_bits).hash(&mut h);
+        (s.end, s.erase).hash(&mut h);
         h.finish()
     }
 
@@ -612,7 +768,7 @@ impl Annot {
             }
             Kind::Text { .. } => self.text_box().unwrap(),
             Kind::Cloud { rect } => rect.expand(cloud_radius(*rect) + w),
-            Kind::Rect { rect } | Kind::Highlight { rect } => rect.expand(w),
+            Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => rect.expand(w),
             Kind::Image { rect, .. } => *rect,
             Kind::Arrow { a, b } | Kind::Line { a, b } => Rect::from_two_pos(*a, *b).expand(arrow_len(w) + w),
             Kind::Pen { pts } | Kind::Poly { pts, .. } => {
@@ -651,13 +807,53 @@ impl Annot {
     pub fn translate(&mut self, d: Vec2) {
         match &mut self.kind {
             Kind::Callout { pos, .. } | Kind::Text { pos, .. } => *pos += d,
-            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect = rect.translate(d),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect = rect.translate(d),
             Kind::Arrow { a, b } | Kind::Line { a, b } => {
                 *a += d;
                 *b += d;
             }
             Kind::Pen { pts } | Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => pts.iter_mut().for_each(|p| *p += d),
         }
+    }
+
+    /// Follows its page turned clockwise by `degrees` (a multiple of 90; the
+    /// page `size` before turning): its points go where they are on the
+    /// turned page. Notes and images stay upright, centered where they were.
+    pub fn turn(&mut self, degrees: i32, size: Vec2) {
+        let f = |p: Pos2| turn_point(p, degrees, size);
+        let fr = |r: Rect| Rect::from_two_pos(f(r.min), f(r.max));
+        let note = self.text_box();
+        match &mut self.kind {
+            Kind::Callout { anchor, pos, leaders, .. } => {
+                *anchor = f(*anchor);
+                leaders.iter_mut().for_each(|t| *t = f(*t));
+                if let Some(r) = note {
+                    *pos += f(r.center()) - r.center();
+                }
+            }
+            Kind::Text { pos, .. } => {
+                if let Some(r) = note {
+                    *pos += f(r.center()) - r.center();
+                }
+            }
+            Kind::Image { rect, .. } => *rect = rect.translate(f(rect.center()) - rect.center()),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } => *rect = fr(*rect),
+            Kind::Arrow { a, b } | Kind::Line { a, b } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Kind::Pen { pts } | Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => pts.iter_mut().for_each(|p| *p = f(*p)),
+        }
+    }
+
+    /// Moves the whole markup, a callout's arrow tips too (`translate` moves
+    /// only its box, so dragging a note leaves its arrows on what they point at).
+    pub fn translate_whole(&mut self, d: Vec2) {
+        if let Kind::Callout { anchor, leaders, .. } = &mut self.kind {
+            *anchor += d;
+            leaders.iter_mut().for_each(|t| *t += d);
+        }
+        self.translate(d);
     }
 
     /// Distance (view points) from `p` to the annotation; 0 when inside a filled area.
@@ -727,6 +923,12 @@ impl Annot {
     }
 
     pub fn prims(&self) -> Vec<Prim> {
+        if self.style.erase {
+            return match &self.kind {
+                Kind::Poly { pts, .. } if pts.len() >= 3 => vec![Prim::Fill { pts: pts.clone(), color: WHITE, alpha: 255, outline: None }],
+                _ => Vec::new(),
+            };
+        }
         let mut out = self.shape_prims();
         if let Some(lt) = self.style.line.as_deref().filter(|_| self.takes_line_type()) {
             out = out
@@ -751,14 +953,19 @@ impl Annot {
     }
 
     /// Whether the outline can be dashed or patterned.
+    /// Whether its tips take an end style (`Style::end`): callouts and arrows.
+    pub fn takes_end(&self) -> bool {
+        matches!(self.kind, Kind::Callout { .. } | Kind::Arrow { .. })
+    }
+
     pub fn takes_line_type(&self) -> bool {
-        matches!(self.kind, Kind::Callout { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Arrow { .. } | Kind::Line { .. } | Kind::Pen { .. } | Kind::Poly { .. })
+        matches!(self.kind, Kind::Callout { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } | Kind::Arrow { .. } | Kind::Line { .. } | Kind::Pen { .. } | Kind::Poly { .. })
     }
 
     /// Whether the markup can be hatched: closed shapes.
     pub fn hatchable(&self) -> bool {
         match &self.kind {
-            Kind::Cloud { .. } | Kind::Rect { .. } => true,
+            Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } => true,
             Kind::Poly { closed, .. } => *closed,
             Kind::Measure { area, .. } => *area,
             _ => false,
@@ -770,6 +977,7 @@ impl Annot {
         match &self.kind {
             Kind::Cloud { rect } => Some(cloud_pts(*rect)),
             Kind::Rect { rect } => Some(rect_pts(*rect)),
+            Kind::Ellipse { rect } => Some(ellipse_pts(*rect)),
             Kind::Poly { pts, closed: true } | Kind::Measure { pts, area: true, .. } if pts.len() >= 3 => Some(pts.clone()),
             _ => None,
         }
@@ -788,20 +996,21 @@ impl Annot {
                 let (start, normal) = leader_start(r, *anchor);
                 let room = (*anchor - start).dot(normal) - arrow_len(w) - 1.0;
                 let knee = start + normal * landing(*size).min(room.max(0.0));
+                let end = self.style.end;
                 if !r.contains(*anchor) {
-                    arrow_path_prims(&mut out, &[start, knee], *anchor, w, c);
+                    arrow_path_prims(&mut out, &[start, knee], *anchor, w, c, end);
                 }
                 for tip in leaders {
-                    arrow_path_prims(&mut out, &[knee], *tip, w, c);
+                    arrow_path_prims(&mut out, &[knee], *tip, w, c, end);
                 }
                 let fill = self.style.fill.unwrap_or(Fill { color: WHITE, alpha: 255 });
                 out.push(Prim::Fill { pts: rect_pts(r), color: fill.color, alpha: fill.alpha, outline: Some((c, w)) });
-                text_prims(&mut out, r, text, *size, c, &self.style);
+                text_prims(&mut out, r, self.text_drop(), text, *size, c, &self.style);
             }
             Kind::Text { text, size, .. } => {
                 let r = self.text_box().unwrap();
                 self.fill_prims(&mut out, rect_pts(r));
-                text_prims(&mut out, r, text, *size, c, &self.style);
+                text_prims(&mut out, r, self.text_drop(), text, *size, c, &self.style);
             }
             Kind::Cloud { rect } => {
                 let pts = cloud_pts(*rect);
@@ -812,6 +1021,11 @@ impl Annot {
                 self.fill_prims(&mut out, rect_pts(*rect));
                 out.push(Prim::Stroke { pts: rect_pts(*rect), closed: true, width: w, color: c });
             }
+            Kind::Ellipse { rect } => {
+                let pts = ellipse_pts(*rect);
+                self.fill_prims(&mut out, pts.clone());
+                out.push(Prim::Stroke { pts, closed: true, width: w, color: c });
+            }
             Kind::Poly { pts, closed } => {
                 if *closed && pts.len() >= 3 {
                     self.fill_prims(&mut out, pts.clone());
@@ -819,7 +1033,7 @@ impl Annot {
                 out.push(Prim::Stroke { pts: pts.clone(), closed: *closed, width: w, color: c });
             }
             Kind::Highlight { rect } => out.push(Prim::Fill { pts: rect_pts(*rect), color: c, alpha: 90, outline: None }),
-            Kind::Arrow { a, b } => arrow_prims(&mut out, *a, *b, w, c),
+            Kind::Arrow { a, b } => arrow_path_prims(&mut out, &[*a], *b, w, c, self.style.end),
             Kind::Line { a, b } => out.push(Prim::Stroke { pts: vec![*a, *b], closed: false, width: w, color: c }),
             Kind::Pen { pts } => out.push(Prim::Stroke { pts: pts.clone(), closed: false, width: w, color: c }),
             Kind::Image { rect, image, .. } => out.push(Prim::Image { rect: *rect, image: image.clone() }),
@@ -874,7 +1088,7 @@ impl Annot {
     /// Whether the markup can take a fill: closed shapes and text boxes.
     pub fn fillable(&self) -> bool {
         match &self.kind {
-            Kind::Callout { .. } | Kind::Text { .. } | Kind::Cloud { .. } | Kind::Rect { .. } => true,
+            Kind::Callout { .. } | Kind::Text { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } => true,
             Kind::Poly { closed, .. } => *closed,
             Kind::Measure { area, .. } => *area,
             _ => false,
@@ -916,15 +1130,22 @@ impl Annot {
     }
 }
 
-fn text_prims(out: &mut Vec<Prim>, r: Rect, text: &str, size: f32, color: Rgb, style: &Style) {
-    let x0 = r.min.x + pad(size);
+fn text_prims(out: &mut Vec<Prim>, r: Rect, drop: f32, text: &str, size: f32, color: Rgb, style: &Style) {
     let note = NoteLayout::new(text, size, r.width(), style);
+    let inner = r.width() - 2.0 * pad(size);
     for (i, line) in note.lines.iter().enumerate() {
         let chars = &note.chars[line.clone()];
         if chars.iter().all(|c| c.is_whitespace()) {
             continue;
         }
-        let y = r.min.y + pad(size) + i as f32 * line_h(size) + ascent(size);
+        let x0 = r.min.x
+            + pad(size)
+            + match style.align {
+                HAlign::Left => 0.0,
+                HAlign::Center => ((inner - note.line_width(i)) / 2.0).max(0.0),
+                HAlign::Right => (inner - note.line_width(i)).max(0.0),
+            };
+        let y = r.min.y + pad(size) + drop + i as f32 * line_h(size) + ascent(size);
         // Spaces at the end of a line aren't underlined.
         let ink_end = line.start + chars.iter().rposition(|c| !c.is_whitespace()).map_or(0, |k| k + 1);
         // One text prim per stretch set alike.
@@ -1027,6 +1248,18 @@ pub fn inside(pts: &[Pos2], p: Pos2) -> bool {
     odd
 }
 
+/// An ellipse in `r` as a closed outline, smooth at any size it's drawn
+/// (points about every 2 page points round it, between 32 and 360).
+pub fn ellipse_pts(r: Rect) -> Vec<Pos2> {
+    let (c, a, b) = (r.center(), r.width() / 2.0, r.height() / 2.0);
+    let around = std::f32::consts::PI * (3.0 * (a + b) - ((3.0 * a + b) * (a + 3.0 * b)).max(0.0).sqrt());
+    let n = ((around / 2.0) as usize).clamp(32, 360);
+    (0..n).map(|k| {
+        let t = k as f32 * std::f32::consts::TAU / n as f32;
+        pos2(c.x + a * t.cos(), c.y + b * t.sin())
+    }).collect()
+}
+
 pub fn rect_pts(r: Rect) -> Vec<Pos2> {
     vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
 }
@@ -1035,13 +1268,9 @@ pub fn arrow_len(width: f32) -> f32 {
     6.0 + 3.5 * width
 }
 
-/// Line from `from` to `tip` with a filled head at `tip`.
-fn arrow_prims(out: &mut Vec<Prim>, from: Pos2, tip: Pos2, w: f32, c: Rgb) {
-    arrow_path_prims(out, &[from], tip, w, c);
-}
-
-/// Polyline through `path` ending in a filled arrowhead at `tip`.
-fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rgb) {
+/// Polyline through `path` to `tip`, ending there as `end` says (a filled
+/// arrowhead by default). Every end stays within `arrow_len` of the tip.
+fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rgb, end: End) {
     // Head direction from the last path point that isn't the tip itself.
     let Some(&from) = path.iter().rev().find(|p| (tip - **p).length() >= 0.01) else { return };
     let d = tip - from;
@@ -1049,13 +1278,48 @@ fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rg
     let dir = d / len;
     let n = vec2(-dir.y, dir.x);
     let hl = arrow_len(w).min(len);
+    let hw = hl * 0.38;
     let base = tip - dir * hl;
     let mut pts = path.to_vec();
     pts.dedup_by(|a, b| (*a - *b).length() < 0.01);
-    pts.push(base + dir * (w * 0.5));
+    // Where the line stops: under a filled head, at a dot's edge, else at the tip.
+    let r = hw.max(w);
+    let stop = match end {
+        End::Arrow => base + dir * (w * 0.5),
+        End::Dot | End::OpenDot => tip - dir * r.min(len),
+        _ => tip,
+    };
+    pts.push(stop);
     out.push(Prim::Stroke { pts, closed: false, width: w, color: c });
-    let hw = hl * 0.38;
-    out.push(Prim::Fill { pts: vec![tip, base + n * hw, base - n * hw], color: c, alpha: 255, outline: None });
+    match end {
+        End::Arrow => out.push(Prim::Fill { pts: vec![tip, base + n * hw, base - n * hw], color: c, alpha: 255, outline: None }),
+        End::OpenArrow => out.push(Prim::Stroke { pts: vec![base + n * hw, tip, base - n * hw], closed: false, width: w, color: c }),
+        End::Dot | End::OpenDot => {
+            let ring: Vec<Pos2> = (0..24).map(|k| tip + Vec2::angled(k as f32 * std::f32::consts::TAU / 24.0) * r).collect();
+            if end == End::Dot {
+                out.push(Prim::Fill { pts: ring, color: c, alpha: 255, outline: None });
+            } else {
+                out.push(Prim::Stroke { pts: ring, closed: true, width: w, color: c });
+            }
+        }
+        End::Dash => out.push(Prim::Stroke { pts: vec![tip + n * hw, tip - n * hw], closed: false, width: w, color: c }),
+        End::Slash => {
+            let s = (n + dir).normalized() * hw * 1.2;
+            out.push(Prim::Stroke { pts: vec![tip + s, tip - s], closed: false, width: w, color: c });
+        }
+        End::None => {}
+    }
+}
+
+/// Where `p` on a page of `size` is once the page is turned clockwise by
+/// `degrees` (a multiple of 90).
+pub fn turn_point(p: Pos2, degrees: i32, size: Vec2) -> Pos2 {
+    match degrees.rem_euclid(360) {
+        90 => pos2(size.y - p.y, p.x),
+        180 => pos2(size.x - p.x, size.y - p.y),
+        270 => pos2(p.y, size.x - p.x),
+        _ => p,
+    }
 }
 
 /// Length of the straight landing segment on a callout leader.
@@ -1137,7 +1401,7 @@ pub fn cloud_pts(rect: Rect) -> Vec<Pos2> {
     pts
 }
 
-fn seg_dist(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+pub fn seg_dist(a: Pos2, b: Pos2, p: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-6 {
@@ -1214,6 +1478,34 @@ pub fn simplify(pts: &[Pos2], eps: f32) -> Vec<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_ends_stay_near_the_tip() {
+        let tip = pos2(200.0, 100.0);
+        for end in End::ALL {
+            let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, style: Style::default() };
+            a.style.end = end;
+            let prims = a.prims();
+            // The line reaches the tip (or a dot's edge) and the end shape is within arrow_len of it.
+            let pts: Vec<Pos2> = prims
+                .iter()
+                .flat_map(|p| match p {
+                    Prim::Stroke { pts, .. } | Prim::Fill { pts, .. } => pts.clone(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(pts.iter().all(|p| p.x <= tip.x + arrow_len(2.0) + 0.01), "{end:?}");
+            assert!(pts.iter().any(|p| (p.x - tip.x).abs() < arrow_len(2.0) && p.x > 150.0), "{end:?}");
+            assert!(a.bounds().contains(tip), "{end:?}");
+            let shapes = prims.len();
+            assert_eq!(shapes, if end == End::None { 1 } else { 2 }, "{end:?}");
+        }
+        // Saved only when not the default.
+        let mut s = Style::default();
+        assert!(s.is_plain());
+        s.end = End::OpenDot;
+        assert_eq!(serde_json::to_value(&s).unwrap()["end"], "open_dot");
+    }
 
     #[test]
     fn wrap_breaks_on_width() {

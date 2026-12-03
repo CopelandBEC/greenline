@@ -30,7 +30,7 @@ runs = gl("text", "set.pdf", "--page", 12, "--contains", "W")["runs"]
 ## Seeing the drawing
 
 - `info <pdf>`: page sizes in points and inches, the scale set on each page, scales written on each sheet, and how many markups and proposals each page has.
-- `render <pdf> --page N [--dpi 100] [--region x0,y0,x1,y1] [--grid 72]`: a PNG to look at. Zoom with `--region` and a higher `--dpi`, since 100 dpi of a whole sheet is too coarse to read details. `--grid 72` draws labelled lines every inch, so you can read positions off the picture. `--markups`, `--proposals` and `--ops file.json` draw existing markups, pending proposals or your draft ops, exactly as an export would. Look at your draft before you apply it.
+- `render <pdf> --page N [--dpi 100] [--region x0,y0,x1,y1] [--grid 72]`: a PNG to look at. Zoom with `--region` and a higher `--dpi`, since 100 dpi of a whole sheet is too coarse to read details. `--grid 72` draws labeled lines every inch, so you can read positions off the picture. `--markups`, `--proposals` and `--ops file.json` draw existing markups, pending proposals or your draft ops, exactly as an export would. Look at your draft before you apply it.
 - `text <pdf> --page N [--region R] [--contains S]`: the sheet's text runs, each with its box. Use this for tags (window marks, detail callouts, room names), notes and dimension strings. It's far more exact than reading text from an image.
 - `paths <pdf> --page N --region R`: the vector lines drawn in that region, as `[x0, y0, x1, y1]`. Scanned sheets have none.
 - `snap <pdf> --page N --rect R`: fits a rough rectangle to the drawn lines around it and reports which edges found a line. With a scale set, it also reports the width and height.
@@ -65,7 +65,7 @@ The person accepts the markups in Greenline, and the CSV is ready for a spreadsh
 
 ## Smaller files
 
-`shrink <pdf> [--dpi 200] [--out F.pdf]` writes a smaller copy (`<name>_smaller.pdf` by default): big colour and grey images, such as scans and photos, are brought down to the resolution given and recompressed. Vector drawing, text, 1-bit scans and annotations are left as they are, and the original is never changed. Its pages are in the reviewer's order, like an export. The result gives the sizes before and after, and `check_pages` lists any page that looks noticeably different afterwards. Look at those pages before sending the copy on.
+`shrink <pdf> [--dpi 200] [--out F.pdf]` writes a smaller copy (`<name>_smaller.pdf` by default): big color and gray images, such as scans and photos, are brought down to the resolution given and recompressed. Vector drawing, text, 1-bit scans and annotations are left as they are, and the original is never changed. Its pages are in the reviewer's order, like an export. The result gives the sizes before and after, and `check_pages` lists any page that looks noticeably different afterwards. Look at those pages before sending the copy on.
 
 ## Limits
 

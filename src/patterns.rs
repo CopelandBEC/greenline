@@ -556,9 +556,9 @@ fn walk(out: &mut Vec<Prim>, path: &[Pos2], line: &LinePattern, unit: f32, w: f3
                     out.push(Prim::Stroke { pts: vec![p, p], closed: false, width: w, color });
                 }
                 Comp::Symbol { left, stretch, fill, paths, .. } => {
-                    let centre = s + left * stretch * unit;
-                    if centre <= total {
-                        let (o, t) = at(path, &cum, centre);
+                    let center = s + left * stretch * unit;
+                    if center <= total {
+                        let (o, t) = at(path, &cum, center);
                         let n = vec2(-t.y, t.x);
                         for sp in paths {
                             let pts: Vec<Pos2> = sp.iter().map(|q| o + t * (q.x * stretch * unit) + n * (q.y * unit)).collect();
