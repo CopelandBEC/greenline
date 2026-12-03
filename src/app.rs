@@ -108,6 +108,18 @@ const TOOLS: [(Tool, &str, Key); 14] = [
 /// Resolution snapshots are taken at.
 const SNAPSHOT_DPI: f32 = 200.0;
 
+/// A fingerprint of an RGBA picture's opaque pixels, to know a snapshot again
+/// when it comes back from the clipboard (see-through ones may not come back the same).
+fn pixel_print(rgba: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for px in rgba.chunks_exact(4).filter(|p| p[3] == 255) {
+        for &b in &px[..3] {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
 const COLOR_KEYS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
 const TEXT_SIZES: [f32; 12] = [4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 18.0, 24.0, 32.0, 40.0, 54.0, 72.0];
 /// Color of placed dates.
@@ -649,7 +661,7 @@ pub struct App {
     tab_to_pane: Option<(usize, Pos2)>,
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
-    grab: Option<([usize; 2], Vec2)>,
+    grab: Option<([usize; 2], Vec2, u64)>,
     /// When text was last pasted (Ctrl+V with an image alone on the clipboard
     /// gives no paste event: its key coming up then reads the image instead).
     text_pasted: f64,
@@ -3525,10 +3537,11 @@ impl App {
             self.activate_pane_at(p);
         }
         let target = at.filter(|s| self.canvas.contains(*s)).and_then(|s| self.page_at(s).map(|pg| (pg, self.screen_to_page(pg, s))));
-        let (tx, grab, epoch) = (self.pictures.0.clone(), self.grab, self.picture_epoch);
+        // Placing happens in Select; switched to first, as switching cancels what's on its way.
         if self.tool != Tool::Select {
             self.set_tool(Tool::Select);
         }
+        let (tx, grab, epoch) = (self.pictures.0.clone(), self.grab, self.picture_epoch);
         self.pictures_in_flight += 1;
         std::thread::spawn(move || {
             let got = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|e| match e {
@@ -3540,8 +3553,10 @@ impl App {
                 let size = [img.width, img.height];
                 let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
                 // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly.
-                exact = grab.is_some_and(|g| g.0 == size);
-                let px = grab.filter(|g| g.0 == size).map_or(px, |g| g.1 / 72.0 * 150.0);
+                // Known by its pixels, not only its size: another picture the same size isn't it.
+                let ours = grab.filter(|g| g.0 == size && g.2 == pixel_print(&img.bytes));
+                exact = ours.is_some();
+                let px = ours.map_or(px, |g| g.1 / 72.0 * 150.0);
                 Ok((image, name, px))
             });
             tx.send((stored, target, epoch, exact)).ok();
@@ -4512,6 +4527,11 @@ impl App {
                 new.insert(i + 1, p);
             }
         }
+        // As with dragging a corner: a closed outline mustn't cross itself.
+        if closed && measure::not_simple(&new) {
+            self.toast("That would make the outline cross itself".into());
+            return;
+        }
         self.snapshot();
         if let Some(a) = self.find_mut(id) {
             match &mut a.kind {
@@ -4791,7 +4811,7 @@ impl App {
     fn snapshot_taken(&mut self, ctx: &egui::Context, r: Result<(egui::ColorImage, Vec2), String>) {
         match r {
             Ok((image, size)) => {
-                self.grab = Some((image.size, size));
+                self.grab = Some((image.size, size, pixel_print(image.as_raw())));
                 ctx.copy_image(image);
                 self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
             }
@@ -8344,7 +8364,8 @@ fn straight(from: Pos2, p: Pos2) -> Pos2 {
 /// its lines, text and hatching there would cost far more and show nothing more.
 fn speck(painter: &Painter, origin: Pos2, z: f32, a: &Annot, g: &annot::Geom, below: f32) -> bool {
     let size = g.bounds.size() * z;
-    if size.x.max(size.y) >= below || matches!(a.kind, Kind::Image { .. }) {
+    // Pictures, and erasures (paper white, not their tool color), are drawn as they are.
+    if size.x.max(size.y) >= below || matches!(a.kind, Kind::Image { .. }) || a.style.erase {
         return false;
     }
     let c = origin + g.bounds.center().to_vec2() * z;
@@ -10240,6 +10261,29 @@ mod tests {
         app.selected = vec![line];
         app.click(app.page_to_screen(0, pos2(100.0, 500.0)), false, ctrl);
         assert!(matches!(&app.find(line).unwrap().kind, Kind::Poly { pts, .. } if pts.len() == 2));
+        // Nor may a closed outline end up crossing itself (y = x would cut the side back from the notch).
+        let arrow = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 300.0), pos2(200.0, 120.0), pos2(100.0, 300.0)], closed: true });
+        app.selected = vec![arrow];
+        app.click(app.page_to_screen(0, pos2(300.0, 100.0)), false, ctrl);
+        assert!(matches!(&app.find(arrow).unwrap().kind, Kind::Poly { pts, .. } if pts.len() == 5), "left as it was");
+    }
+
+    #[test]
+    fn a_picture_pasted_from_another_tool_isnt_dropped_as_cancelled() {
+        let mut app = app();
+        app.set_tool(Tool::Pen);
+        app.paste_picture(None);
+        // Whatever the clipboard held (nothing, here), it comes back for the epoch it's placed in.
+        let (_, _, epoch, _) = app.pictures.1.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(epoch, app.picture_epoch);
+        assert_eq!(app.tool, Tool::Select);
+    }
+
+    #[test]
+    fn snapshots_are_known_by_their_opaque_pixels() {
+        let a = [10, 20, 30, 255, 0, 0, 0, 0];
+        assert_eq!(pixel_print(&a), pixel_print(&[10, 20, 30, 255, 99, 99, 99, 0]), "see-through pixels don't count");
+        assert_ne!(pixel_print(&a), pixel_print(&[10, 20, 31, 255, 0, 0, 0, 0]));
     }
 
     #[test]
