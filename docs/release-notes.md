@@ -16,6 +16,21 @@ Because the installer isn't code-signed yet, Windows may show "Windows protected
 - **`Shift+I` inserts an image.**
 - A note placed with a click (`T`) starts its text at the click, not below it.
 - Notes running off the edge of a page still show past it on screen.
-- For agents: `callout` and `text` ops take `box_height`, `fit`, `align` and `valign`.
+- **My toolbar.** **Panels ▸ My toolbar…** adds a row of buttons you pick, in your order: tools, and actions such as insert, delete or rotate a page, undo, flatten, bring to front, split and export.
+- **Rotate pages.** 90° clockwise, 180° or 90° counterclockwise from a page's right-click menu (several at once in the overview); markups turn with the page and exports come out turned.
+- **Ellipses and circles** (`B`). `Shift` draws a circle, and a square with the rectangle tool.
+- **Callout and arrow ends.** Arrow, open arrow, dot, open dot, dash, slash or none, from the sample beside the line type.
+- **More leaders and corners.** `Ctrl+click` with a callout selected adds another leader; with a polyline or polygon, a corner (`Ctrl+click` a corner to take it away).
+- **Flatten, Erase and Snapshot.** Right-click markups to flatten them into the sheet. The **Erase** tool whites out part of the sheet and its flattened markups but not the other markups. **Snapshot** copies part of the sheet to the clipboard as a picture, and `Ctrl+V` pastes a picture as an image markup.
+- **Stack order.** Bring to front, forward, backward or to back (`Ctrl+]` / `Ctrl+[`, `Shift` for front / back), in **Arrange** and the right-click menu.
+- **Paste in place** (`Ctrl+Shift+V`): markups land where they were copied from.
+- **Split screen** shows each side's file name; drag a tab onto a side, or ⇄ to swap them.
+- **Arrange lines callouts up by their text boxes**, not their arrows.
+- **A selected group shows one outline**, not one round each piece.
+- **Markups dragged off the sheet** can be picked and moved back.
+- **The scale window warns when a scale region doesn't match the scale written inside it** (a ½" region on a 1½" detail, say), with a one-click fix.
+- **Faster opening.** Thumbnails are kept on disk and made in parallel, so a 50-sheet set's thumbnails come in about three times faster the first time and at once after that.
+- "Center", not "centre", throughout.
+- For agents: `callout` and `text` ops take `box_height`, `fit`, `align` and `valign`; `callout` and `arrow` take `end`; there's an `ellipse` op.
 
 Press `F1` in the app for all shortcuts, your name on exported comments, appearance, and the pattern library folder.

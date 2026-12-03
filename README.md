@@ -14,12 +14,15 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 |---|---|
 | `C` | Callout: press on the target, drag to where the note goes (click = quick note) |
 | `Ctrl+click` with a callout selected | Add another leader: arrowhead at the click, tail at the first leader's bend; drag a tip to adjust |
-| `T` `K` `R` `H` | Text box, revision cloud, rectangle, highlight |
-| `A` `L` `P` | Arrow, line, pen |
+| `T` `K` `R` `B` `H` | Text box, revision cloud, rectangle, ellipse, highlight; `Shift` while drawing makes a square or circle |
+| `A` `L` `P` | Arrow, line, pen. The arrow sample beside the line type sets how callouts and arrows end: arrow, open arrow, dot, open dot, dash, slash or none |
+| `Ctrl+click` with a polyline or polygon selected | Add a corner on a side; `Ctrl+click` a corner to take it away |
 | `N` / `Shift+N` | Polyline / polygon: click the corners, double-click the last one or press `Enter` to finish; the first point is marked and the line snaps to it, so clicking it closes the shape as a polygon |
 | `D` `E` | Measure a length or an area: click the points, double-click or `Enter` to finish (drag for one segment or a rectangle); `Shift` squares a point to the last |
 | `U` | Scale for measuring: pick the drawing scale, use one written on the sheet, calibrate on a known dimension, or add a region for a detail at its own scale. A reduced or scanned set needs calibrating |
-| `V` / `Esc` | Select: move, resize, double-click or `Enter` to edit text |
+| `V` / `Esc` | Select: move, resize, double-click or `Enter` to edit text. Right-click a markup to cut, copy, delete, restack (`Ctrl+]` / `Ctrl+[`, with `Shift` to the front / back), flatten or group it |
+| Flatten, Erase, Snapshot | **Flatten** (right-click) makes markups part of the sheet: drawn under the others and no longer picked. The **Erase** tool (tool menu) whites out part of the sheet and its flattened markups, leaving the rest. **Snapshot** copies part of the sheet (with flattened markups) to the clipboard as a picture; drag a box or click out an outline |
+| `Ctrl+Shift+V` | Paste in place: markups where they were copied from. `Ctrl+V` with a picture on the clipboard pastes it as an image markup |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the whole of the selected notes (also the **B I U** buttons) |
 | `1`–`6`, `[` `]`, `{` `}` | Color (CopelandBEC medium green by default, then red, blue, black, orange, yellow), line width, text size; the swatch beside the colors sets a fill, its opacity and a hatch; the sample beside the width picks a line type (dashed, dotted, or from the pattern library) |
 | Pattern library | Bluebeam line type (`.blx`) and hatch (`.bhx`) files: import your own from the line type and hatch lists, or point `F1` at a shared folder (your firm's standards); markups keep their pattern, so they draw the same elsewhere |
@@ -27,8 +30,9 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `W` / `F` / `Z` | Fit width / fit page / zoom to the selected markups — or click the zoom % in the status bar for fit, actual size and presets |
 | `Ctrl+F` | Find text in the document: matches are highlighted on the sheets; `Enter` / `F3` next, `Shift` for previous, `Esc` closes |
 | Tabs | Opening another PDF opens it in a new tab (the strip appears once two are open); `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or middle-click closes, drag a tab to reorder; each keeps its own markups, view and undo |
-| `\` | Split screen: two places side by side, each with its own zoom. Click a pane (or scroll in it) to work there; pick a tab while a pane is active to show another document in it, and click the other document's tab (marked ⬌) or pane to switch back |
-| Pages | Drag a thumbnail (sidebar or overview) to move the page; right-click one to insert a blank page or pages from another PDF before or after it, or to delete it. In the overview, `Ctrl+click` / `Shift+click` / `Ctrl+A` pick several pages to drag or delete (`Del`) together. Markups go with their pages, `Ctrl+Z` undoes it, and exports follow the new order |
+| `\` | Split screen: two places side by side, each with its own zoom. Click a pane (or scroll in it) to work there; pick a tab while a pane is active to show another document in it, and click the other document's tab (marked ⬌) or pane to switch back. Each side's file name shows above it; drag a tab onto a side to show it there, and ⇄ swaps the sides |
+| My toolbar | **Panels ▸ My toolbar…** puts a row of buttons you pick under the main toolbar: tools, and actions such as insert, delete or rotate a page, undo, flatten, split and export |
+| Pages | Drag a thumbnail (sidebar or overview) to move the page; right-click one to insert a blank page or pages from another PDF before or after it, rotate it (90° either way or 180°), or delete it. In the overview, `Ctrl+click` / `Shift+click` / `Ctrl+A` pick several pages to drag or delete (`Del`) together. Markups go with their pages, `Ctrl+Z` undoes it, and exports follow the new order |
 | `Ctrl+N` | New blank document: Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages, saved where you choose |
 | Drop an image | A PNG or JPEG dropped on a sheet is placed there as a markup, full color (tool menu ▸ **Insert image…** too); resize it by its corners |
 | `I` | Stamps: seal and signature images (PNG/JPEG) and the date; place them, then copy the set to the same spot on other sheets |
