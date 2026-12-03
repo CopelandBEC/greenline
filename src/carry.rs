@@ -247,6 +247,15 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     };
     let mut out = Vec::new();
+    // Where each exported page's stamps are now, and which pages' stamps each page has.
+    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    let mut from: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (k, a) in c.annots.iter().enumerate() {
+        for (pi, _) in at.get(&k).into_iter().flatten() {
+            went.entry(a.page).or_default().insert(*pi);
+            from.entry(*pi).or_default().insert(a.page);
+        }
+    }
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
         for (pi, stamp) in at.get(&k).into_iter().flatten() {
             let Some(m) = maps.get(pi) else { continue };
@@ -267,9 +276,12 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             out.push(b);
         }
     }
-    // Scales stay with their page, found again by its size and how many objects
-    // it's drawn with: where it was, or else the one other page like it. With
-    // none, or several, it's let go rather than put on the wrong sheet.
+    // Scales stay with their page. It's found again by its stamps (pages that
+    // have only its stamps, a copy of it too) if it still looks the same (its
+    // size and how many objects it's drawn with: a stamp moved on its own
+    // takes no scale along); else as the one page that looks like it. Pages
+    // alike (same-size scans, say) can't be told apart: the scale is let go
+    // rather than put on the wrong sheet.
     let mut objects: HashMap<usize, usize> = HashMap::new();
     let mut fits = |p: usize, q: usize| -> bool {
         let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
@@ -282,14 +294,16 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     };
     let n = sizes.len();
     let mut scales = Vec::new();
+    let one = |p: usize| BTreeSet::from([p]);
     for s in &c.scales {
-        let to = if fits(s.page, s.page) {
-            Some(s.page)
+        let by_stamps: Vec<usize> = went.get(&s.page).into_iter().flatten().copied().filter(|q| from.get(q) == Some(&one(s.page)) && fits(s.page, *q)).collect();
+        let to = if by_stamps.is_empty() {
+            let like: Vec<usize> = (0..n).filter(|&q| fits(s.page, q)).collect();
+            if like.len() == 1 { like } else { Vec::new() }
         } else {
-            let like: Vec<usize> = (0..n).filter(|&q| q != s.page && fits(s.page, q)).collect();
-            (like.len() == 1).then(|| like[0])
+            by_stamps
         };
-        if let Some(pi) = to {
+        for pi in to {
             let mut t = s.clone();
             if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
                 let f = |p| crate::annot::turn_point(p, d, size);

@@ -1604,11 +1604,11 @@ pub(crate) mod tests {
         let mut turned = annots[2].clone();
         turned.turn(90, vec2(600.0, 400.0));
         assert!(near(&c.annots[1], &turned) && near(&c.annots[2], &turned), "turned with its page: {:?} vs {:?}", c.annots[1].kind, turned.kind);
-        // Scales stay with their page, its region turned with it (the copy is
-        // like it in every way, so it gets none rather than a guess).
+        // Scales stay with their page (its stamps tell it from the blank page
+        // like it), copied with it, its region turned with it.
         let f90 = |p| crate::annot::turn_point(p, 90, vec2(600.0, 400.0));
         let region90 = Rect::from_two_pos(f90(region.min), f90(region.max));
-        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (0, None)]);
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (2, Some(region90)), (0, None)]);
 
         // A page inserted from another export: its stamp is left as it is, and stays through an export.
         let b_annots = vec![annot(0, Kind::Rect { rect: rect.translate(vec2(100.0, 300.0)) })];
@@ -1644,9 +1644,6 @@ pub(crate) mod tests {
         let doc = pdfium.load_pdf_from_file(&f("inserted.pdf"), None).unwrap();
         assert_eq!((named(&doc, 0).len(), named(&doc, 1).len(), named(&doc, 2).len()), (3, 1, 1), "the inserted page's stamp kept");
         drop(doc);
-        // Scales alone are carried too.
-        export(pdfium, &f("src.pdf"), None, &f("scaled.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
-        assert_eq!(carried(&f("scaled.pdf")).unwrap().scales, scales);
 
         // A smaller copy as it is carries them on; with its pages swapped, it lets them go and keeps the stamps.
         shrink(pdfium, &f("out.pdf"), None, &f("small.pdf"), SHRINK_DPI).unwrap();
@@ -1689,6 +1686,8 @@ pub(crate) mod tests {
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "a"), crate::measure::Scale::from_ratio(1, None, 96.0, "b")];
         export(pdfium, &f("src.pdf"), None, &f("out.pdf"), &[annot(0, Kind::Rect { rect })], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
         assert_eq!(carried(&f("out.pdf")).scales, scales, "found where they were");
+        export(pdfium, &f("src.pdf"), None, &f("scaled.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        assert_eq!(carried(&f("scaled.pdf")).scales, scales, "carried without markups too");
 
         // The stamp moved to the taller page, at the same place in PDF space.
         let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
@@ -1721,6 +1720,17 @@ pub(crate) mod tests {
         drop(doc);
         let c = carried(&f("swapped.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
+
+        // Pages alike swapped with no stamps to tell them apart: their scales are let go, not guessed.
+        let blank = f("blank.pdf");
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for _ in 0..2 {
+            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        }
+        doc.save_to_file(&blank).unwrap();
+        drop(doc);
+        export(pdfium, &blank, None, &f("alike.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        assert!(carried(&f("alike.pdf")).scales.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
