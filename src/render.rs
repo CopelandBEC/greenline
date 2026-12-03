@@ -1609,6 +1609,16 @@ pub(crate) mod tests {
         let region90 = Rect::from_two_pos(f90(region.min), f90(region.max));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.region)).collect::<Vec<_>>(), [(1, Some(region90)), (2, Some(region90)), (0, None)]);
 
+        // A blank sketch page copied elsewhere: its copy (told by its stamps) has its scale too.
+        let mut doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.save_to_file(&f("sketch.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("sketch.pdf")).unwrap();
+        assert_eq!(c.scales.iter().map(|s| s.page).collect::<Vec<_>>(), [1, 0, 2]);
+
         // A page inserted from another export: its stamp is left as it is, and stays through an export.
         let b_annots = vec![annot(0, Kind::Rect { rect: rect.translate(vec2(100.0, 300.0)) })];
         export(pdfium, &f("src.pdf"), None, &f("b.pdf"), &b_annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
@@ -1742,6 +1752,33 @@ pub(crate) mod tests {
         doc.save_to_file(&f("scans_swapped.pdf")).unwrap();
         drop(doc);
         let c = carried(&f("scans_swapped.pdf"));
+        assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
+
+        // Sheets drawn as one compound path each (the same frame, a line inside at another height), swapped.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for y in [100.0, 200.0] {
+            let black = Some(PdfColor::new(0, 0, 0, 255));
+            let mut path = PdfPagePathObject::new(&doc, PdfPoints::new(1.0), PdfPoints::new(1.0), black, Some(PdfPoints::new(1.0)), None).unwrap();
+            for (x, yy) in [(399.0, 1.0), (399.0, 299.0), (1.0, 299.0)] {
+                path.line_to(PdfPoints::new(x), PdfPoints::new(yy)).unwrap();
+            }
+            path.close_path().unwrap();
+            path.move_to(PdfPoints::new(50.0), PdfPoints::new(y)).unwrap();
+            path.line_to(PdfPoints::new(350.0), PdfPoints::new(y)).unwrap();
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+            page.objects_mut().add_path_object(path).unwrap();
+        }
+        doc.save_to_file(&f("paths.pdf")).unwrap();
+        drop(doc);
+        export(pdfium, &f("paths.pdf"), None, &f("paths_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let mut doc = pdfium.load_pdf_from_file(&f("paths_out.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("paths_out.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("paths_swapped.pdf")).unwrap();
+        drop(doc);
+        let c = carried(&f("paths_swapped.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
 
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.

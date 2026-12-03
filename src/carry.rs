@@ -58,8 +58,8 @@ pub struct PageAt {
 }
 
 /// What a page is drawn with, to tell it again: each object's kind and place
-/// (inside forms too, as CAD sheets often are), an image's stored data, a
-/// text's text. 0: drawn with nothing (a blank page).
+/// (inside forms too, as CAD sheets often are), a path's points, an image's
+/// stored data, a text's text. 0: drawn with nothing (a blank page).
 pub fn look(page: &PdfPage) -> u64 {
     let mut bytes = Vec::new();
     for o in page.objects().iter() {
@@ -81,6 +81,15 @@ fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
     }
     if let Some(t) = o.as_text_object() {
         bytes.extend(t.text().as_bytes());
+    }
+    if let Some(path) = o.as_path_object() {
+        let segments = path.segments();
+        for seg in segments.iter() {
+            bytes.push(seg.segment_type() as u8);
+            for v in [seg.x(), seg.y()] {
+                bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
+            }
+        }
     }
     if let Some(form) = o.as_x_object_form_object().filter(|_| depth < 8) {
         for inner in form.iter() {
@@ -311,10 +320,11 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     // in another app (or saved over by one) is no longer told, and its scale
     // is let go rather than put on the wrong sheet.
     let mut looks: HashMap<usize, u64> = HashMap::new();
-    let mut fits = |p: usize, q: usize| -> bool {
+    // `copy`: q has p's stamps, so even a blank page is told as its copy.
+    let mut fits = |p: usize, q: usize, copy: bool| -> bool {
         let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
         let (Some(want), Some(rot)) = (then.look, rotation.get(&q)) else { return false };
-        if (upright(*size, *rot) - then.upright()).length() > 0.5 || want == 0 && p != q {
+        if (upright(*size, *rot) - then.upright()).length() > 0.5 || want == 0 && p != q && !copy {
             return false;
         }
         want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
@@ -324,10 +334,11 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     for s in &c.scales {
         // Where it was, if it's still there, and its copies (pages that have its
         // stamps), without looking at every page of a big set; else wherever it went.
-        let to: Vec<usize> = if fits(s.page, s.page) {
-            std::iter::once(s.page).chain(went.get(&s.page).into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q)).collect()
+        let to: Vec<usize> = if fits(s.page, s.page, false) {
+            std::iter::once(s.page).chain(went.get(&s.page).into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q, true)).collect()
         } else {
-            (0..n).filter(|&q| fits(s.page, q)).collect()
+            let copies = went.get(&s.page);
+            (0..n).filter(|&q| fits(s.page, q, copies.is_some_and(|c| c.contains(&q)))).collect()
         };
         for pi in to {
             let mut t = s.clone();
