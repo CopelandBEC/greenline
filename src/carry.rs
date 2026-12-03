@@ -70,6 +70,12 @@ pub fn look(page: &PdfPage) -> u64 {
 
 fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
     bytes.push(o.object_type() as u8);
+    // How it's placed (a form mirrored keeps its bounds).
+    if let Ok(m) = o.matrix() {
+        for v in [m.a(), m.b(), m.c(), m.d(), m.e(), m.f()] {
+            bytes.extend(((v * 1000.0).round() as i64).to_le_bytes());
+        }
+    }
     if let Ok(q) = o.bounds() {
         let r = q.to_rect();
         for v in [r.left(), r.bottom(), r.right(), r.top()] {
@@ -423,11 +429,23 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
     };
     let mut out = HashMap::new();
     let pages: BTreeSet<usize> = c.scales.iter().map(|s| s.page).collect();
+    // Whether page q has some of exported page p's stamps, and whether any of them are left at all.
+    let holds = |p: usize, q: usize| held.get(&q).is_some_and(|on| had.get(&p).is_some_and(|own| !on.is_disjoint(own)));
+    let left = |p: usize| had.get(&p).is_some_and(|own| own.iter().any(|k| sv.at.contains_key(k)));
     for p in pages {
-        let mut to: Vec<usize> = if fits(p, p) {
+        let mut to: Vec<usize> = if fits(p, p) && (holds(p, p) || !left(p)) {
             std::iter::once(p).chain(copies.get(&p).into_iter().flatten().copied().filter(|&q| q != p)).filter(|&q| fits(p, q)).collect()
         } else {
-            (0..sv.sizes.len()).filter(|&q| fits(p, q)).collect()
+            // Moved, or its stamps were: the pages like it with its stamps, else the one page like it.
+            let like: Vec<usize> = (0..sv.sizes.len()).filter(|&q| fits(p, q)).collect();
+            let with: Vec<usize> = like.iter().copied().filter(|&q| holds(p, q)).collect();
+            if !with.is_empty() {
+                with
+            } else if like.len() == 1 {
+                like
+            } else {
+                Vec::new()
+            }
         };
         to.dedup();
         out.insert(p, to);

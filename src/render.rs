@@ -1917,6 +1917,17 @@ pub(crate) mod tests {
         got.sort();
         assert_eq!(got, [(0, "b"), (1, "a")]);
 
+        // Template pages again, only the first marked and scaled, swapped: its scale goes with it alone.
+        export(pdfium, &f("template.pdf"), None, &f("template1.pdf"), &sketches[..1], &HashMap::new(), ExportMode::Editable, "test", &first).unwrap();
+        let mut doc = pdfium.load_pdf_from_file(&f("template1.pdf"), None).unwrap();
+        let again = pdfium.load_pdf_from_file(&f("template1.pdf"), None).unwrap();
+        doc.pages_mut().copy_page_from_document(&again, 0, 2).unwrap();
+        drop(again);
+        doc.pages().get(0).unwrap().delete().unwrap();
+        doc.save_to_file(&f("template1_swapped.pdf")).unwrap();
+        drop(doc);
+        assert_eq!(carried(&f("template1_swapped.pdf")).scales.iter().map(|s| s.page).collect::<Vec<_>>(), [1]);
+
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
         let mut drawn = pdfium.create_new_pdf().unwrap();
         for y in [100.0, 200.0] {
