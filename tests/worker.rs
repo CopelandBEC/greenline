@@ -16,6 +16,11 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let pdf = dir.join("blank.pdf");
+    // Thumbnails kept on disk go to a throwaway data folder (this process's own).
+    std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+    std::env::set_var("APPDATA", dir.join("data"));
+    // Thumbnail helpers: this build's command line (newer Cargo keeps test programs away from it).
+    std::env::set_var("GREENLINE_CLI", env!("CARGO_BIN_EXE_greenline-cli"));
     let w = Worker::spawn(egui::Context::default()).unwrap();
 
     w.send(Req::Create { path: pdf.clone(), size: vec2(1224.0, 792.0), pages: 3 });
@@ -33,7 +38,7 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
         keep.thumbs_missing.insert(0);
         keep.thumbs_generation = 1;
     }
-    w.send(Req::Render { generation: 1, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [1224, 792], layer: Layer::Base });
+    w.send(Req::Render { generation: 1, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [1224, 792], layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
     let Resp::Rendered { layer: Layer::Base, image, .. } = next(&w) else { panic!("base") };
     assert_eq!(image.size, [1224, 792]);
     assert!(image.pixels.iter().all(|c| *c == egui::Color32::WHITE), "a blank page renders white and opaque");
@@ -41,17 +46,33 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let Resp::Rendered { layer: Layer::Thumb, image, scale: s, .. } = next(&w) else { panic!("thumbnail") };
     assert_eq!((image.size, s), (size, scale));
 
-    // Asked for again (the sidebar dropped it, say): answered from the one made.
+    // Asked for again (the sidebar dropped it, say): answered from the one
+    // made, kept on disk.
     let t = Instant::now();
-    w.send(Req::Render { generation: 1, view: 7, page: 0, scale, origin: [0, 0], size, layer: Layer::Thumb });
+    w.send(Req::Render { generation: 1, view: 7, page: 0, scale, origin: [0, 0], size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
     let Resp::Rendered { layer: Layer::Thumb, image, .. } = next(&w) else { panic!("thumbnail again") };
     assert_eq!(image.size, size);
     assert!(t.elapsed() < Duration::from_secs(1));
+    let kept = || std::fs::read_dir(dir.join("data/greenline/thumbs")).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "png")).count()).unwrap_or(0);
+    assert_eq!(kept(), 1);
+
+    // Another page's thumbnail, not rendered whole: made by a helper process
+    // (or the worker, without one) and kept too. Every page of the document
+    // shown is made meanwhile.
+    w.keep.lock().unwrap().thumbs.insert(2);
+    w.send(Req::Render { generation: 1, view: 7, page: 2, scale, origin: [0, 0], size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
+    let Resp::Rendered { layer: Layer::Thumb, page: 2, image, .. } = next(&w) else { panic!("page 3's thumbnail") };
+    assert_eq!(image.size, size);
+    let t = Instant::now();
+    while kept() < 3 && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(kept(), 3, "every page kept");
 
     // Tiles come in the order asked for; tiles no longer wanted are dropped.
     w.keep.lock().unwrap().tiles = [(7, 1, [0, 0]), (7, 1, [512, 0])].into_iter().collect();
     for origin in [[512, 0], [0, 0], [1024, 0]] {
-        w.send(Req::Render { generation: 1, view: 7, page: 1, scale: 2.0, origin, size: [512, 512], layer: Layer::Patch });
+        w.send(Req::Render { generation: 1, view: 7, page: 1, scale: 2.0, origin, size: [512, 512], layer: Layer::Patch, flat: Vec::new(), flat_key: 0 });
     }
     let mut got = Vec::new();
     while let Ok(r) = w.rx.recv_timeout(Duration::from_millis(1500)) {
@@ -69,8 +90,8 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let Resp::Relaid { generation: 2, pages } = next(&w) else { panic!("relaid") };
     assert_eq!(pages, [vec2(100.0, 50.0), vec2(1224.0, 792.0), vec2(1224.0, 792.0)]);
     w.keep.lock().unwrap().base.insert((7, 0));
-    w.send(Req::Render { generation: 1, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [10, 10], layer: Layer::Base });
-    w.send(Req::Render { generation: 2, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [100, 50], layer: Layer::Base });
+    w.send(Req::Render { generation: 1, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [10, 10], layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
+    w.send(Req::Render { generation: 2, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [100, 50], layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
     let Resp::Rendered { generation: 2, image, .. } = next(&w) else { panic!("the old generation's render is dropped") };
     assert_eq!(image.size, [100, 50]);
 

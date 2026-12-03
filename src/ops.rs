@@ -20,17 +20,18 @@ default green, highlight yellow), "width" (line width in points, default 2),
 "group" (any string: ops on one page with the same group select and move together),
 "bold", "italic", "underline" (true: the whole note of a callout or text box; or a list of
 words or phrases in the note, ["NOT", "air barrier"], for just those, wherever they appear),
-"fill" (a colour as for "color", or "white": fills a cloud, rect, polygon, area, callout or
+"fill" (a color as for "color", or "white": fills a cloud, rect, ellipse, polygon, area, callout or
 text box) with "opacity" (0 to 100, default 50),
 "line" (a line type: dashed, dotted, dash-dot, or a name from the pattern library; for
 shapes, lines, arrows, polylines and callouts),
 "hatch" (a hatch: diagonal, crosshatch, horizontal, or a name from the pattern library; for
-clouds, rects, polygons and areas) with "hatch_scale" (default 1).
+clouds, rects, ellipses, polygons and areas) with "hatch_scale" (default 1).
 `greenline-cli patterns` lists the library's line types and hatches; where two libraries
 share a name, write "library/name" (built-ins are "built-in/dashed").
 
   {"op": "cloud",     "page": 4, "rect": [x0, y0, x1, y1]}
   {"op": "rect",      "page": 4, "rect": [...]}
+  {"op": "ellipse",   "page": 4, "rect": [...]}                     the ellipse in the box (a circle in a square)
   {"op": "highlight", "page": 4, "rect": [...]}
   {"op": "arrow",     "page": 4, "from": [x, y], "to": [x, y]}       arrowhead at "to"
   {"op": "line",      "page": 4, "from": [x, y], "to": [x, y]}
@@ -45,6 +46,8 @@ share a name, write "library/name" (built-ins are "built-in/dashed").
         kept that size; "fit": true sizes the text to the biggest that fits it),
         "align" (left, center, right) and "valign" (top, middle, bottom: the text in a
         box taller than it)
+        callouts and arrows take "end": how the leaders or the arrow end at the tip
+        (arrow, the default; open_arrow, dot, open_dot, dash, slash or none)
   {"op": "length",    "page": 4, "points": [[x, y], [x, y], ...], "name": "Sill"}
   {"op": "area",      "page": 4, "rect": [...] | "points": [[x, y], ...], "name": "W1"}
         measurements: the value (12'-6", 15.00 sf) comes from the page's scale and is
@@ -203,6 +206,13 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
         } else if f.o.contains_key("hatch_scale") {
             return Err(ctx("\"hatch_scale\" goes with \"hatch\"".into()));
         }
+        // How a callout's leaders and an arrow end.
+        if let Some(v) = f.o.get("end").filter(|v| !v.is_null()) {
+            if !a.takes_end() {
+                return Err(ctx("\"end\" is for callouts and arrows".into()));
+            }
+            a.style.end = serde_json::from_value(v.clone()).map_err(|_| ctx("\"end\" must be arrow, open_arrow, dot, open_dot, dash, slash or none".into()))?;
+        }
         // A note's box and alignment.
         let note_keys = ["box_height", "fit", "align", "valign"];
         if !is_note {
@@ -339,7 +349,7 @@ impl Fields<'_> {
         Ok(self.color_of("color")?.unwrap_or(default))
     }
 
-    /// A colour name, "white" or "#rrggbb" under `key`, if given.
+    /// A color name, "white" or "#rrggbb" under `key`, if given.
     fn color_of(&self, key: &str) -> Result<Option<Rgb>, String> {
         let Some(v) = self.o.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
         let s = v.as_str().ok_or(format!("\"{key}\" must be a name or \"#rrggbb\""))?.trim();
@@ -352,7 +362,7 @@ impl Fields<'_> {
         }
         COLORS.iter().find(|(_, name)| name.eq_ignore_ascii_case(s)).map(|(c, _)| Some(*c)).ok_or_else(|| {
             let names: Vec<String> = COLORS.iter().map(|(_, n)| n.to_lowercase()).collect();
-            format!("unknown colour \"{s}\": use {} or #rrggbb", names.join(", "))
+            format!("unknown color \"{s}\": use {} or #rrggbb", names.join(", "))
         })
     }
 
@@ -388,6 +398,7 @@ impl Fields<'_> {
         Ok(match name {
             "cloud" => Kind::Cloud { rect: self.rect("rect", page)? },
             "rect" => Kind::Rect { rect: self.rect("rect", page)? },
+            "ellipse" => Kind::Ellipse { rect: self.rect("rect", page)? },
             "highlight" => Kind::Highlight { rect: self.rect("rect", page)? },
             "arrow" => Kind::Arrow { a: self.point("from", page)?, b: self.point("to", page)? },
             "line" => Kind::Line { a: self.point("from", page)?, b: self.point("to", page)? },
@@ -423,7 +434,7 @@ impl Fields<'_> {
                 Kind::Measure { pts, area: true, name: self.opt_text("name"), value: String::new(), size: self.size(10.0)? }
             }
             "" | "?" => return Err("needs \"op\"".into()),
-            other => return Err(format!("unknown op \"{other}\": cloud, rect, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),
+            other => return Err(format!("unknown op \"{other}\": cloud, rect, ellipse, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),
         })
     }
 
@@ -465,7 +476,7 @@ fn trim(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// A labelled grid every `step` points for `render --grid`, so a model reading
+/// A labeled grid every `step` points for `render --grid`, so a model reading
 /// the image can tell where things are.
 pub fn grid(page: usize, size: Vec2, step: f32) -> Vec<Annot> {
     let mut out = Vec::new();
@@ -589,9 +600,11 @@ mod tests {
         assert!(bad(json!([{"op": "callout", "page": 1, "target": [5, 5], "at": [50, 50], "text": " "}])).contains("empty"));
         assert!(bad(json!([{"op": "circle", "page": 1}])).contains("unknown op"));
         assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "align": "center"}])).contains("for callouts and text boxes"));
+        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "end": "dot"}])).contains("for callouts and arrows"));
+        assert!(bad(json!([{"op": "arrow", "page": 1, "from": [0, 0], "to": [9, 9], "end": "blob"}])).contains("open_dot"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "align": "middle"}])).contains("left, center or right"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "box_height": 2}])).contains("at least"));
-        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown colour"));
+        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown color"));
         assert!(bad(json!([{"op": "scale", "page": 1, "preset": "1/5\" = 1'"}])).contains("unknown preset"));
         assert!(bad(json!([])).contains("no ops"));
         assert!(bad(json!([{"op": "scale", "page": 1, "ratio": 48}, {"op": "scale", "page": 1, "ratio": 96}])).contains("already has a scale"));

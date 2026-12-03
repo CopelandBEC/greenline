@@ -69,7 +69,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "render",
-        doc: "A picture of a page or region, with optional markups, proposals, draft ops and a labelled grid.",
+        doc: "A picture of a page or region, with optional markups, proposals, draft ops and a labeled grid.",
         params: &[
             PDF, PAGE,
             p("region", Ty::Rect, false, RECT_DOC),
@@ -109,7 +109,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "shrink",
-        doc: "Write a smaller copy of the PDF: big colour and grey images (scans, photos) brought down to dpi and recompressed. The original is never changed; check_pages lists pages that look different afterwards.",
+        doc: "Write a smaller copy of the PDF: big color and gray images (scans, photos) brought down to dpi and recompressed. The original is never changed; check_pages lists pages that look different afterwards.",
         params: &[PDF, p("out", Ty::Str, false, "Output PDF (default: <name>_smaller.pdf beside the original)"), p("dpi", Ty::Num, false, "Resolution images are brought down to (default 200)")],
     },
 ];

@@ -4,7 +4,8 @@
 
 use crate::annot::{Annot, Prim, Rgb};
 use crate::pages::Layout;
-use egui::{pos2, vec2, Pos2, Vec2};
+use crate::thumbs::{Msg, Thumbnailer};
+use egui::{pos2, vec2, Pos2, Rect, Vec2};
 use pdfium_render::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,13 +46,19 @@ pub enum Req {
     Probe { path: PathBuf },
     /// A tab closed: let its document go.
     Close { generation: u64 },
-    /// Render the region `origin..origin+size` (pixels) of the page drawn at `scale` px/pt, for view `view`.
-    Render { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], size: [usize; 2], layer: Layer },
+    /// Render the region `origin..origin+size` (pixels) of the page drawn at `scale` px/pt, for view `view`,
+    /// with `flat` (the page's flattened markups and erased areas) on the sheet, under the PDF's own
+    /// comments as in an export; `flat_key` names that set, and comes back with the render.
+    Render { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], size: [usize; 2], layer: Layer, flat: Vec<Annot>, flat_key: u64 },
     Export { src: PathBuf, layout: Option<Layout>, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String },
     /// A page's text, for the scales written on it.
     PageText { generation: u64, page: usize },
     /// Write a new PDF of `pages` blank pages, `size` points each.
     Create { path: PathBuf, size: Vec2, pages: usize },
+    /// A picture of the region inside `outline` (view points) of page `page`, at
+    /// `scale` px/pt: the sheet with `flat` (its flattened markups and erased
+    /// areas) burned in, without the PDF's own comments; outside the outline clear.
+    Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot> },
     /// Write a smaller copy of `src` (its pages arranged as `layout`) to `out` (`shrink`).
     Shrink { src: PathBuf, layout: Option<Layout>, out: PathBuf, dpi: f32 },
     /// Find `query` on `pages` in turn, for search `id`. The worker searches one
@@ -69,13 +76,17 @@ pub enum Resp {
     /// A PDF to insert pages from: the file picked, its stored name and page sizes, or why not.
     Probed(PathBuf, Result<(String, Vec<Vec2>), String>),
     OpenFailed { generation: u64, error: String },
-    Rendered { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage> },
+    /// `flat_key`: the flattened markups it has on it (the request's; 0 for none).
+    Rendered { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat_key: u64 },
     RenderFailed { generation: u64, view: u64, page: usize, layer: Layer, error: String },
     /// Output path and the number of characters that had no font.
     Exported(Result<(PathBuf, usize), String>),
-    PageText { generation: u64, page: usize, text: String },
+    /// The page's text, and its runs (one line in one font) with their boxes in view points.
+    PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
+    /// A snapshot (`Req::Snapshot`): the picture and its size in points, or why not.
+    Snapshot(Result<(egui::ColorImage, Vec2), String>),
     /// A smaller copy written (its path and what was done), or why not.
     Shrunk(Result<(PathBuf, Shrunk), String>),
     /// Matches on one page for search `id`: per match, a box per line it spans;
@@ -87,6 +98,8 @@ pub struct Worker {
     tx: mpsc::Sender<Req>,
     pub rx: mpsc::Receiver<Resp>,
     pub keep: Arc<Mutex<Keep>>,
+    /// Thumbnails go here, not to the worker (`thumbs`).
+    thumbs: mpsc::Sender<Msg>,
 }
 
 impl Worker {
@@ -97,6 +110,8 @@ impl Worker {
         let keep = Arc::new(Mutex::new(Keep::default()));
         let keep2 = keep.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let thumbs = Thumbnailer::spawn(resp_tx.clone(), tx.clone(), keep.clone(), ctx.clone());
+        let thumbs2 = thumbs.clone();
         std::thread::Builder::new().name("pdfium".into()).spawn(move || {
             let pdfium = match crate::pages::bind(&lib) {
                 Ok(p) => {
@@ -108,14 +123,24 @@ impl Worker {
                     return;
                 }
             };
-            run(&pdfium, req_rx, resp_tx, keep2, ctx);
+            run(&pdfium, req_rx, resp_tx, keep2, thumbs2, ctx);
         })?;
         ready_rx.recv()?.map_err(anyhow::Error::msg)?;
-        Ok(Self { tx, rx, keep })
+        Ok(Self { tx, rx, keep, thumbs })
     }
 
     pub fn send(&self, req: Req) {
+        if let Req::Render { generation, view, page, scale, size, layer: Layer::Thumb, .. } = req {
+            let _ = self.thumbs.send(Msg::Want { generation, view, page, scale, size });
+            return;
+        }
         let _ = self.tx.send(req);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.thumbs.send(Msg::Quit);
     }
 }
 
@@ -144,6 +169,7 @@ fn run(
     rx: mpsc::Receiver<Req>,
     tx: mpsc::Sender<Resp>,
     keep: Arc<Mutex<Keep>>,
+    thumbs_tx: mpsc::Sender<Msg>,
     ctx: egui::Context,
 ) {
     // One open document per tab, by the generation it was opened as.
@@ -151,6 +177,10 @@ fn run(
     // Declared after `docs`, so dropped before them: a page must close before its document.
     let mut loaded = Loaded::default();
     let mut thumbs = Thumbs::default();
+    // Declared after `docs` too: closed before them.
+    let mut flat_pages = FlatPages::default();
+    // Each document's source, held open as it was read, to open it again with flattened markups on a page.
+    let mut sources: HashMap<u64, (crate::pages::Held, Option<Layout>)> = HashMap::new();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // Thumbnails and a search take turns.
     let mut thumb_turn = false;
@@ -168,11 +198,15 @@ fn run(
         let resp = match req {
             Req::Open { generation, path, layout } => {
                 let source = || pdfium.load_pdf_from_file(&path, None).map(|d| d.pages().len() as usize).map_err(|e| anyhow::anyhow!("{e:?}"));
-                match crate::pages::open(pdfium, &path, layout.as_ref()).and_then(|d| Ok((page_sizes(&d)?, d))) {
-                    Ok((pages, d)) => {
+                let held = crate::pages::Held::open(&path);
+                match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
+                    Ok((pages, d, held)) => {
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
                         docs.insert(generation, d);
+                        sources.insert(generation, (held, layout.clone()));
+                        // Before the viewer hears of it, so its thumbnails find it.
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Opened { generation, pages, source }
                     }
                     Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
@@ -181,10 +215,17 @@ fn run(
             Req::Relayout { from, generation, path, layout } => {
                 loaded.forget(from);
                 thumbs.forget(from);
+                flat_pages.forget(from);
                 docs.remove(&from);
-                match crate::pages::open(pdfium, &path, layout.as_ref()).and_then(|d| Ok((page_sizes(&d)?, d))) {
-                    Ok((pages, d)) => {
+                // The file it was read from, still: arranged anew, it's the same document.
+                let kept = sources.remove(&from).map(|(h, _)| h);
+                let _ = thumbs_tx.send(Msg::Close { generation: from });
+                let held = kept.map_or_else(|| crate::pages::Held::open(&path), Ok);
+                match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
+                    Ok((pages, d, held)) => {
                         docs.insert(generation, d);
+                        sources.insert(generation, (held, layout.clone()));
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
                         Resp::Relaid { generation, pages }
                     }
                     Err(e) => Resp::RelayoutFailed { generation, error: e.to_string() },
@@ -197,26 +238,42 @@ fn run(
                 });
                 Resp::Probed(path, probed.map_err(|e| e.to_string()))
             }
-            Req::Render { generation, view, page, scale, origin, size, layer } => {
+            Req::Render { generation, view, page, scale, origin, size, layer, flat, flat_key } => {
                 let Some(d) = docs.get(&generation) else { continue };
                 // A thumbnail made from this page's last whole-page render costs nothing.
-                if layer == Layer::Thumb {
+                if layer == Layer::Thumb && flat.is_empty() {
                     if let Some(image) = thumbs.get(generation, page, size) {
-                        if tx.send(Resp::Rendered { generation, view, page, scale, origin, layer, image }).is_err() {
+                        if tx.send(Resp::Rendered { generation, view, page, scale, origin, layer, image, flat_key: 0 }).is_err() {
                             return;
                         }
                         ctx.request_repaint();
                         continue;
                     }
                 }
-                let rendered = loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))));
+                let rendered = if flat.is_empty() {
+                    loaded.get(d, generation, page).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
+                } else {
+                    let open = || -> anyhow::Result<(PdfDocument, usize)> {
+                        let (held, layout) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
+                        Ok((crate::pages::open_page(pdfium, held, layout.as_ref(), page)?, page))
+                    };
+                    flat_pages.get(open, (generation, page, flat_key), &flat).and_then(|p| Ok((render_page_region(p, scale, origin, size)?, vec2(p.width().value, p.height().value))))
+                };
                 match rendered {
                     Ok((image, page_size)) => {
                         let image = Arc::new(image);
-                        if tx.send(Resp::Rendered { generation, view, page, scale, origin, layer, image: image.clone() }).is_err() {
+                        if tx.send(Resp::Rendered { generation, view, page, scale, origin, layer, image: image.clone(), flat_key }).is_err() {
                             return;
                         }
                         ctx.request_repaint();
+                        // With flattened markups on it, it's no thumbnail of the page (those are kept by
+                        // the page alone, and draw the markups over themselves).
+                        if !flat.is_empty() {
+                            continue;
+                        }
+                        if layer == Layer::Thumb {
+                            let _ = thumbs_tx.send(Msg::Made { generation, page, image: image.clone() });
+                        }
                         // A thumbnail the sidebar or overview is waiting for, from this
                         // whole-page render (after sending it, so the view isn't kept waiting).
                         let wanted = {
@@ -226,7 +283,8 @@ fn run(
                         if layer == Layer::Base && wanted {
                             let (thumb_scale, thumb_size) = thumb_size(page_size);
                             if let Some(thumb) = thumbs.add(generation, page, &image, thumb_size) {
-                                if tx.send(Resp::Rendered { generation, view, page, scale: thumb_scale, origin: [0, 0], layer: Layer::Thumb, image: thumb }).is_err() {
+                                let _ = thumbs_tx.send(Msg::Made { generation, page, image: thumb.clone() });
+                                if tx.send(Resp::Rendered { generation, view, page, scale: thumb_scale, origin: [0, 0], layer: Layer::Thumb, image: thumb, flat_key: 0 }).is_err() {
                                     return;
                                 }
                                 ctx.request_repaint();
@@ -239,8 +297,15 @@ fn run(
             }
             Req::PageText { generation, page } => {
                 let Some(d) = docs.get(&generation) else { continue };
-                let text = loaded.get(d, generation, page).ok().and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default();
-                Resp::PageText { generation, page, text }
+                let p = loaded.get(d, generation, page).ok();
+                let text = p.and_then(|p| p.text().ok().map(|t| t.all())).unwrap_or_default();
+                let runs = p
+                    .and_then(|p| crate::pdf::text_runs(p).ok())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| (egui::Rect::from_min_max(pos2(r.rect[0] as f32, r.rect[1] as f32), pos2(r.rect[2] as f32, r.rect[3] as f32)), r.text))
+                    .collect();
+                Resp::PageText { generation, page, text, runs }
             }
             Req::Search { generation, id, mut pages, query } => {
                 let Some(d) = docs.get(&generation) else { continue };
@@ -254,10 +319,17 @@ fn run(
             }
             Req::Close { generation } => {
                 // Its pages before the document they belong to.
+                let _ = thumbs_tx.send(Msg::Close { generation });
                 loaded.forget(generation);
                 thumbs.forget(generation);
+                flat_pages.forget(generation);
                 docs.remove(&generation);
+                sources.remove(&generation);
                 continue;
+            }
+            Req::Snapshot { generation, page, outline, scale, flat } => {
+                let Some(d) = docs.get(&generation) else { continue };
+                Resp::Snapshot(snapshot(pdfium, d, page, &outline, scale, &flat).map_err(|e| e.to_string()))
             }
             Req::Create { path, size, pages } => Resp::Created(create_blank(pdfium, &path, size, pages).map(|_| path).map_err(|e| e.to_string())),
             Req::Shrink { src, layout, out, dpi } => Resp::Shrunk(shrink(pdfium, &src, layout.as_ref(), &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),
@@ -320,6 +392,70 @@ fn next_request(queue: &mut VecDeque<Req>, keep: &Mutex<Keep>, thumb_turn: &mut 
     }
 }
 
+/// The region inside `outline` (view points) of page `page` of `doc` at `scale`
+/// px/pt, with the flattened markups `flat` burned in on a copy of the page
+/// (the document shown isn't touched), without the PDF's own comments; pixels
+/// outside the outline are clear. Also its size in points.
+pub fn snapshot(pdfium: &Pdfium, doc: &PdfDocument, page: usize, outline: &[Pos2], scale: f32, flat: &[Annot]) -> anyhow::Result<(egui::ColorImage, Vec2)> {
+    if outline.len() < 3 {
+        anyhow::bail!("a snapshot needs at least three corners");
+    }
+    let mut copy = pdfium.create_new_pdf()?;
+    copy.pages_mut().copy_page_from_document(doc, page as PdfPageIndex, 0)?;
+    let images = load_images(flat)?;
+    {
+        let mut fonts = TextFonts::for_doc(&mut copy);
+        let mut images = Images { src: &images, scaled: HashMap::new(), opaque: HashMap::new() };
+        let mut p = copy.pages().get(0)?;
+        p.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        let m = ViewToUser::for_page(&p)?;
+        for a in flat {
+            emit_prims(&mut copy, p.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?;
+        }
+        p.regenerate_content()?;
+    }
+    let p = copy.pages().get(0)?;
+    let sheet = Rect::from_min_size(Pos2::ZERO, vec2(p.width().value, p.height().value));
+    let bounds = outline.iter().fold(Rect::NOTHING, |r, q| r.union(Rect::from_min_max(*q, *q))).intersect(sheet);
+    if !bounds.is_positive() {
+        anyhow::bail!("the outline is off the sheet");
+    }
+    // At most 4000 px across.
+    let scale = scale.min(4000.0 / bounds.width().max(bounds.height()));
+    let origin = [(bounds.min.x * scale).floor() as i32, (bounds.min.y * scale).floor() as i32];
+    let size = [((bounds.max.x * scale).ceil() as i32 - origin[0]).max(1) as usize, ((bounds.max.y * scale).ceil() as i32 - origin[1]).max(1) as usize];
+    let full_w = (p.width().value * scale).round().max(1.0) as Pixels;
+    let full_h = (p.height().value * scale).round().max(1.0) as Pixels;
+    let cfg = PdfRenderConfig::new().set_fixed_size(full_w, full_h).set_origin(-origin[0] as Pixels, -origin[1] as Pixels).set_reverse_byte_order(true).render_annotations(false);
+    let mut bmp = PdfBitmap::empty(size[0] as Pixels, size[1] as Pixels, PdfBitmapFormat::BGRA)?;
+    p.render_into_bitmap_with_config(&mut bmp, &cfg)?;
+    let mut image = opaque_image(&bmp.as_raw_bytes(), size);
+    // Outside the outline: clear (each pixel by its middle, even-odd).
+    let pts: Vec<Pos2> = outline.iter().map(|q| pos2(q.x * scale - origin[0] as f32, q.y * scale - origin[1] as f32)).collect();
+    for y in 0..size[1] {
+        let cy = y as f32 + 0.5;
+        // Where the outline crosses this row, left to right.
+        let mut xs: Vec<f32> = (0..pts.len())
+            .filter_map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                ((a.y <= cy) != (b.y <= cy)).then(|| a.x + (cy - a.y) / (b.y - a.y) * (b.x - a.x))
+            })
+            .collect();
+        xs.sort_by(f32::total_cmp);
+        let inside = |x: f32| xs.iter().filter(|&&c| c < x).count() % 2 == 1;
+        for x in 0..size[0] {
+            if !inside(x as f32 + 0.5) {
+                image.pixels[y * size[0] + x] = egui::Color32::TRANSPARENT;
+            }
+        }
+    }
+    Ok((image, size_pt(size, scale)))
+}
+
+fn size_pt(size: [usize; 2], scale: f32) -> Vec2 {
+    vec2(size[0] as f32, size[1] as f32) / scale
+}
+
 /// Writes a new PDF of `pages` blank pages of `size` points. It never replaces
 /// a file: `path` is created exclusively (failing if anything is there), and
 /// removed again if writing fails.
@@ -350,6 +486,77 @@ pub fn page_sizes(doc: &PdfDocument) -> Result<Vec<Vec2>, PdfiumError> {
 
 pub fn render_region(doc: &PdfDocument, page: usize, scale: f32, origin: [i32; 2], size: [usize; 2]) -> anyhow::Result<egui::ColorImage> {
     render_page_region(&doc.pages().get(page as PdfPageIndex)?, scale, origin, size)
+}
+
+/// Page `page` of `doc` with `flat` (flattened markups and erased areas) on the
+/// sheet: `doc` is the document opened again just for this (as the worker opened
+/// it, so its hidden layers, form fields and the rest draw just as they do; `page`
+/// counted in it), with
+/// them added to the page's objects (never written into its content), so the PDF's
+/// own comments draw over them as in an export. Everything they take (fonts, images
+/// and their masks) is that document's, let go with it; the worker's own copy is
+/// never touched. A markup whose picture can't be read is left out (it's missing
+/// on the canvas too).
+fn page_with_flat<'a>((mut doc, page): (PdfDocument<'a>, usize), flat: &[Annot]) -> anyhow::Result<FlatPage<'a>> {
+    let mut fonts = TextFonts::for_doc(&mut doc);
+    let mut pictures = HashMap::new();
+    for a in flat {
+        if let crate::annot::Kind::Image { image, .. } = &a.kind {
+            if !pictures.contains_key(image) {
+                if let Ok(img) = crate::stamps::decode(image) {
+                    pictures.insert(image.clone(), img);
+                }
+            }
+        }
+    }
+    let mut images = Images { src: &pictures, scaled: HashMap::new(), opaque: HashMap::new() };
+    let mut p = doc.pages().get(page as PdfPageIndex)?;
+    p.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+    let m = ViewToUser::for_page(&p)?;
+    for a in flat.iter().filter(|a| !matches!(&a.kind, crate::annot::Kind::Image { image, .. } if !pictures.contains_key(image))) {
+        emit_prims(&mut doc, p.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?;
+    }
+    Ok(FlatPage { page: p, _doc: doc })
+}
+
+/// A page with flattened markups on it, and the copy of the document it's in.
+struct FlatPage<'a> {
+    // Before the document: a page closes before its document.
+    page: PdfPage<'a>,
+    _doc: PdfDocument<'a>,
+}
+
+/// Pages with flattened markups on them (`page_with_flat`), by generation, page and
+/// `flat_key`: made once for a set of them and drawn from at any scale or tile,
+/// so rendering again adds nothing; a few kept, the oldest closed.
+#[derive(Default)]
+struct FlatPages<'a> {
+    pages: Vec<((u64, usize, u64), FlatPage<'a>)>,
+}
+
+const FLAT_PAGES: usize = 3;
+
+impl<'a> FlatPages<'a> {
+    /// `open` opens the page's document again, when this set isn't kept.
+    fn get(&mut self, open: impl FnOnce() -> anyhow::Result<(PdfDocument<'a>, usize)>, key: (u64, usize, u64), flat: &[Annot]) -> anyhow::Result<&PdfPage<'a>> {
+        if let Some(i) = self.pages.iter().position(|(k, _)| *k == key) {
+            let e = self.pages.remove(i);
+            self.pages.push(e);
+        } else {
+            // The page's earlier set of them is done with.
+            self.pages.retain(|(k, _)| (k.0, k.1) != (key.0, key.1));
+            let p = page_with_flat(open()?, flat)?;
+            if self.pages.len() >= FLAT_PAGES {
+                self.pages.remove(0);
+            }
+            self.pages.push((key, p));
+        }
+        Ok(&self.pages.last().unwrap().1.page)
+    }
+
+    fn forget(&mut self, generation: u64) {
+        self.pages.retain(|(k, _)| k.0 != generation);
+    }
 }
 
 /// Renders the region `origin..origin+size` (pixels) of `p` drawn at `scale` px/pt.
@@ -413,7 +620,7 @@ impl<'a> Loaded<'a> {
 }
 
 /// Thumbnail size: physical pixels on the long side.
-const THUMB_PX: f32 = 420.0;
+pub(crate) const THUMB_PX: f32 = 420.0;
 
 /// The scale (px/pt) and pixel size of the thumbnail of a page `s` points in size.
 pub fn thumb_size(s: Vec2) -> (f32, [usize; 2]) {
@@ -690,6 +897,15 @@ struct TextFonts {
     missing: usize,
 }
 
+impl TextFonts {
+    /// The standard faces, loaded into `doc`; system faces are loaded as text needs them.
+    fn for_doc(doc: &mut PdfDocument) -> Self {
+        let f = doc.fonts_mut();
+        let helvetica = [f.helvetica(), f.helvetica_bold(), f.helvetica_oblique(), f.helvetica_bold_oblique()];
+        TextFonts { helvetica, embedded: Default::default(), missing: 0 }
+    }
+}
+
 /// Adds `prims` (page view points) to `objects` — a page's content or an
 /// annotation's appearance — mapped into PDF user space by `m`.
 fn emit_prims<'a>(
@@ -830,9 +1046,7 @@ pub fn export(
 
 /// `export`'s work on the document opened for it (let go before the arranged copy it was read from is removed).
 fn write_export(mut doc: PdfDocument, out: &Path, annots: &[Annot], images: &HashMap<String, image::RgbaImage>, mode: ExportMode, author: &str, seq: u64) -> anyhow::Result<usize> {
-    let f = doc.fonts_mut();
-    let helvetica = [f.helvetica(), f.helvetica_bold(), f.helvetica_oblique(), f.helvetica_bold_oblique()];
-    let mut fonts = TextFonts { helvetica, embedded: Default::default(), missing: 0 };
+    let mut fonts = TextFonts::for_doc(&mut doc);
     let mut images = Images { src: images, scaled: HashMap::new(), opaque: HashMap::new() };
     let n = doc.pages().len();
 
@@ -847,8 +1061,12 @@ fn write_export(mut doc: PdfDocument, out: &Path, annots: &[Annot], images: &Has
         // Regenerating the content stream after every object is quadratic: once at the end.
         page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
         let m = ViewToUser::for_page(&page)?;
-        for a in annots.iter().filter(|a| a.page == pi) {
+        // Flattened markups and erased areas are part of the sheet: burned in
+        // first, in their order (an editable export too), the rest over them.
+        let on_page = annots.iter().filter(|a| a.page == pi);
+        for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
             match mode {
+                _ if a.style.flat => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Flatten => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Editable => {
                     let b = a.bounds().expand(a.width + 2.0);
@@ -906,7 +1124,7 @@ fn data_key(raw: &[u8]) -> u64 {
     crate::sidecar::fnv(&raw[..raw.len().min(1 << 16)]) ^ raw.len() as u64
 }
 
-/// The new JPEG for an image object, if it's worth replacing: colour or grey
+/// The new JPEG for an image object, if it's worth replacing: color or gray
 /// (not a 1-bit scan, which is stored compactly already), without
 /// transparency, big, placed at more than `dpi`, and coming out at least a
 /// fifth smaller (all its uses together, when pages share it).
@@ -1025,7 +1243,7 @@ fn page_look(page: &PdfPage) -> Option<egui::ColorImage> {
 /// Whether two looks of a page differ beyond recompression's slight blur.
 /// They're compared in blocks of 6x6 pixels, averaged: fine detail sampled
 /// from a coarser image can alias differently pixel by pixel, while what
-/// matters (something missing, moved or the wrong colour) shows in the blocks.
+/// matters (something missing, moved or the wrong color) shows in the blocks.
 fn looks_different(a: &egui::ColorImage, b: &egui::ColorImage) -> bool {
     if a.size != b.size {
         return true;
@@ -1059,7 +1277,7 @@ fn looks_different(a: &egui::ColorImage, b: &egui::ColorImage) -> bool {
     total as f64 / blocks.max(1) as f64 > 4.0 || big * 200 > blocks
 }
 
-/// Writes a copy of `src` (its pages arranged as `layout`) to `out` with its big colour and grey images brought
+/// Writes a copy of `src` (its pages arranged as `layout`) to `out` with its big color and gray images brought
 /// down to `dpi` and recompressed as JPEGs. Everything else (vector drawing,
 /// text, 1-bit scans, annotations) is left as it is; `src` is never changed.
 pub fn shrink(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
@@ -1220,7 +1438,7 @@ pub(crate) mod tests {
             let img = render_region(&doc, p, 1.0, [0, 0], [w, h]).unwrap();
             let px = |x: usize, y: usize| img.pixels[y * w + x];
             let c = px(90, 80);
-            assert!(c.r() > 200 && c.g() < 230 && c.g() > 100, "{mode:?} page {p}: highlight centre {c:?}");
+            assert!(c.r() > 200 && c.g() < 230 && c.g() > 100, "{mode:?} page {p}: highlight center {c:?}");
             let outside = px(200, 80);
             assert!(outside.g() > 245, "page {p}: outside highlight {outside:?}");
             // Text runs left-to-right as displayed: ink along the line, little above/below.
@@ -1288,7 +1506,7 @@ pub(crate) mod tests {
     }
 
     /// A photo (no transparency) is embedded as a JPEG at up to 300 dpi: a
-    /// fraction of the size, the right way up and in the right colours.
+    /// fraction of the size, the right way up and in the right colors.
     #[test]
     fn export_photos_compactly() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1336,7 +1554,7 @@ pub(crate) mod tests {
         let (src, out) = (dir.join("scan.pdf"), dir.join("scan_smaller.pdf"));
         let mut doc = pdfium.create_new_pdf().unwrap();
         let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(612.0), PdfPoints::new(792.0))).unwrap();
-        // A 400 dpi grey "scan" over most of the page.
+        // A 400 dpi gray "scan" over most of the page.
         let mut seed = 3u32;
         let scan = image::RgbaImage::from_fn(2400, 3000, |x, y| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1372,7 +1590,7 @@ pub(crate) mod tests {
         let img = render_region(&doc, 0, 1.0, [0, 0], [612, 792]).unwrap();
         let px = |x: usize, y: usize| img.pixels[y * 612 + x];
         assert!(px(300, 392).r() > 200 && px(300, 392).g() < 80, "the line stays on top of the scan: {:?}", px(300, 392));
-        assert!(px(300, 300).r() > 180 && px(300, 300).r() == px(300, 300).b(), "the scan, grey: {:?}", px(300, 300));
+        assert!(px(300, 300).r() > 180 && px(300, 300).r() == px(300, 300).b(), "the scan, gray: {:?}", px(300, 300));
         // Nothing worth doing: an honest report, and still a copy.
         let again = dir.join("again.pdf");
         let r = shrink(pdfium, &out, None, &again, SHRINK_DPI).unwrap();
@@ -1391,7 +1609,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("greenline-test11-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (src, out) = (dir.join("clipped.pdf"), dir.join("clipped_smaller.pdf"));
-        // A 400 dpi grey scan, stored as a fine JPEG (one of its own on each page).
+        // A 400 dpi gray scan, stored as a fine JPEG (one of its own on each page).
         let scan = |mut seed: u32| {
             let img = image::GrayImage::from_fn(2400, 3000, |x, y| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1563,8 +1781,8 @@ pub(crate) mod tests {
         let raw = [10, 20, 30, 0, 40, 50, 60, 128, 9, 9, 9, 9, 70, 80, 90, 255, 1, 2, 3, 4, 9, 9, 9, 9];
         let img = opaque_image(&raw, [2, 2]);
         assert_eq!(img.pixels, [egui::Color32::from_rgb(10, 20, 30), egui::Color32::from_rgb(40, 50, 60), egui::Color32::from_rgb(70, 80, 90), egui::Color32::from_rgb(1, 2, 3)]);
-        // A one-pixel line on white shrinks to a clear grey line, not to nothing;
-        // black and white stripes to a dark grey; a white page stays white.
+        // A one-pixel line on white shrinks to a clear gray line, not to nothing;
+        // black and white stripes to a dark gray; a white page stays white.
         let line = egui::ColorImage::new([80, 80], (0..80 * 80).map(|i| if i % 80 == 33 { egui::Color32::BLACK } else { egui::Color32::WHITE }).collect());
         let t = shrink_image(&line, [8, 8]);
         assert!(t.pixels[3].r() < 140 && t.pixels[2].r() == 255 && t.pixels[4].r() == 255, "{:?}", &t.pixels[..8]);
@@ -1576,13 +1794,41 @@ pub(crate) mod tests {
         assert_eq!(thumb_size(vec2(2592.0, 1728.0)).1, [420, 280]);
     }
 
+    /// A snapshot is the sheet with its flattened markups (erasing included),
+    /// clear outside its outline, and never touches the document shown.
+    #[test]
+    fn snapshots_take_the_sheet_and_its_flattened_markups() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(200.0), PdfPoints::new(100.0))).unwrap();
+        let mk = |kind: Kind, style: crate::annot::Style| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style };
+        let flat = crate::annot::Style { flat: true, ..Default::default() };
+        // A filled black box on the left, flattened; half of it erased.
+        let mut boxed = mk(Kind::Rect { rect: Rect::from_min_max(pos2(10.0, 10.0), pos2(90.0, 90.0)) }, flat.clone());
+        boxed.style.fill = Some(crate::annot::Fill { color: [0, 0, 0], alpha: 255 });
+        let erase = mk(Kind::Poly { pts: crate::annot::rect_pts(Rect::from_min_max(pos2(50.0, 0.0), pos2(100.0, 100.0))), closed: true }, crate::annot::Style { flat: true, erase: true, ..Default::default() });
+        // A triangle over the left half of the page.
+        let outline = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(0.0, 100.0)];
+        let (img, size) = snapshot(pdfium, &doc, 0, &outline, 1.0, &[boxed, erase]).unwrap();
+        assert_eq!(img.size, [100, 100]);
+        assert!((size - vec2(100.0, 100.0)).length() < 0.01);
+        let px = |x: usize, y: usize| img.pixels[y * 100 + x];
+        assert_eq!(px(20, 20), egui::Color32::BLACK, "the flattened box");
+        assert_eq!(px(60, 20), egui::Color32::WHITE, "erased");
+        assert_eq!(px(5, 5).a(), 255, "inside the outline");
+        assert_eq!(px(90, 90), egui::Color32::TRANSPARENT, "outside the outline");
+        // The document itself has nothing added.
+        assert_eq!(doc.pages().get(0).unwrap().objects().len(), 0);
+    }
+
     /// A search takes turns with thumbnails, behind base renders; a stale one is dropped.
     #[test]
     fn searches_share_the_worker() {
         let keep = Mutex::new(Keep { base: HashSet::from([(1, 0)]), thumbs: HashSet::from([1, 2]), thumbs_generation: 1, search: 7, ..Default::default() });
-        let thumb = |page| Req::Render { generation: 1, view: 0, page, scale: 0.1, origin: [0, 0], size: [10, 10], layer: Layer::Thumb };
+        let thumb = |page| Req::Render { generation: 1, view: 0, page, scale: 0.1, origin: [0, 0], size: [10, 10], layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 };
         let search = |id| Req::Search { generation: 1, id, pages: VecDeque::from([0, 1, 2]), query: "x".into() };
-        let mut q = VecDeque::from([search(6), thumb(1), thumb(2), search(7), Req::Render { generation: 1, view: 1, page: 0, scale: 1.0, origin: [0, 0], size: [10, 10], layer: Layer::Base }]);
+        let mut q = VecDeque::from([search(6), thumb(1), thumb(2), search(7), Req::Render { generation: 1, view: 1, page: 0, scale: 1.0, origin: [0, 0], size: [10, 10], layer: Layer::Base, flat: Vec::new(), flat_key: 0 }]);
         let mut turn = false;
         let mut order = Vec::new();
         while let Some(r) = next_request(&mut q, &keep, &mut turn) {
@@ -1719,6 +1965,87 @@ pub(crate) mod tests {
         assert!(c.r() > 200 && c.g() < 50, "existing annotation missing: {c:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// The canvas's renders with flattened markups on the sheet: an erased area
+    /// whites out the sheet but not the PDF's own comment over it, as in an
+    /// export; a layer switched off stays hidden and a form field stays drawn;
+    /// and nothing stays on the page after.
+    #[test]
+    fn renders_put_erasures_under_the_pdfs_own_comments() {
+        // A black block of sheet (view 0..300 x 0..200) with a red square comment over part of it (view 40..140 x 50..100),
+        // a green block on a layer that's off (view 600..700 x 1300..1400) and a blue form field (view 800..900 x 50..100).
+        let content = b"0 0 0 rg 0 1200 300 200 re f /OC /oc1 BDC 0 1 0 rg 600 0 100 100 re f EMC";
+        let ap = b"1 0 0 rg 0 0 100 50 re f";
+        let field = b"0 0 1 rg 0 0 100 50 re f";
+        let form = |body: &[u8]| [format!("<< /Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << >> /Length {} >>\nstream\n", body.len()).as_bytes(), body, b"\nendstream"].concat();
+        let objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [7 0 R] /D << /OFF [7 0 R] >> >> /AcroForm << /Fields [8 0 R] >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 1000 1400] >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Properties << /oc1 7 0 R >> >> /Contents 6 0 R /Annots [4 0 R 8 0 R] >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Square /Rect [40 1300 140 1350] /F 4 /AP << /N 5 0 R >> >>".to_vec(),
+            form(ap),
+            [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), content, b"\nendstream"].concat(),
+            b"<< /Type /OCG /Name (Hidden) >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (field) /V (Filled) /Rect [800 1300 900 1350] /P 3 0 R /F 4 /AP << /N 9 0 R >> >>".to_vec(),
+            form(field),
+        ];
+        let mut data = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(data.len());
+            data.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+            data.extend(o);
+            data.extend(b"\nendobj\n");
+        }
+        let xref = data.len();
+        data.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for o in offsets {
+            data.extend(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        data.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF", objs.len() + 1).as_bytes());
+
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let load = || pdfium.load_pdf_from_byte_slice(&data, None).map_err(|e| anyhow::anyhow!("{e:?}"));
+        let open = || load().map(|d| (d, 0));
+        let doc = load().unwrap();
+        let page = doc.pages().get(0).unwrap();
+        let mut erase = annot(0, Kind::Poly { pts: vec![pos2(0.0, 0.0), pos2(300.0, 0.0), pos2(300.0, 200.0), pos2(0.0, 200.0)], closed: true });
+        erase.style.flat = true;
+        erase.style.erase = true;
+        let at = |img: &egui::ColorImage, x: usize, y: usize| img.pixels[y * 1000 + x];
+        let objects = page.objects().len();
+        let plain = render_page_region(&page, 1.0, [0, 0], [1000, 1400]).unwrap();
+        assert_eq!(at(&plain, 200, 150), egui::Color32::BLACK, "the sheet");
+        assert!(at(&plain, 90, 75).r() > 200 && at(&plain, 90, 75).g() < 50, "the comment");
+        assert_eq!(at(&plain, 650, 1350), egui::Color32::WHITE, "the hidden layer");
+        let blue = |c: egui::Color32| c.b() > 200 && c.r() < 50 && c.g() < 50;
+        assert!(blue(at(&plain, 850, 75)), "the form field: {:?}", at(&plain, 850, 75));
+        let mut flat_pages = FlatPages::default();
+        // A picture that can't be read is left out; the rest still drawn.
+        let gone = annot(0, Kind::Image { rect: Rect::from_min_size(pos2(500.0, 500.0), vec2(50.0, 50.0)), image: "no-such-picture.png".into(), name: "Gone".into() });
+        let flat = [erase.clone(), Annot { style: erase.style.clone(), ..gone }];
+        for _ in 0..2 {
+            // Made once for this set, drawn from again: nothing more added.
+            let p = flat_pages.get(open, (1, 0, 7), &flat).unwrap();
+            assert_eq!(p.objects().len(), objects + 1);
+            let img = render_page_region(p, 1.0, [0, 0], [1000, 1400]).unwrap();
+            assert_eq!(at(&img, 200, 150), egui::Color32::WHITE, "erased");
+            let c = at(&img, 90, 75);
+            assert!(c.r() > 200 && c.g() < 50, "the comment stays over the erasure: {c:?}");
+            assert_eq!(at(&img, 650, 1350), egui::Color32::WHITE, "the hidden layer stays hidden");
+            assert!(blue(at(&img, 850, 75)), "the form field stays: {:?}", at(&img, 850, 75));
+        }
+        assert_eq!(flat_pages.pages.len(), 1);
+        // Another set for the page: the old one closed.
+        flat_pages.get(open, (1, 0, 9), &[]).unwrap();
+        assert_eq!(flat_pages.pages.len(), 1);
+        drop(flat_pages);
+        assert_eq!(page.objects().len(), objects, "the document's own page untouched");
+        let after = render_page_region(&page, 1.0, [0, 0], [1000, 1400]).unwrap();
+        assert_eq!(at(&after, 200, 150), egui::Color32::BLACK);
+        assert_eq!(doc.pages().len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -1837,6 +2164,78 @@ mod bench {
                 p.render_into_bitmap_with_config(&mut bmp, &cfg).unwrap();
                 eprintln!("   {px}px: {:?}", t.elapsed());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod open_bench {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Opening a document the way the app does, through the worker: the first
+    /// page's whole-page render for a fitted view, and every page's thumbnail
+    /// (the overview), timed from the open. Opened twice: the second time is a
+    /// re-open. Binds PDFium itself, so run it on its own (and with a data
+    /// folder of its own for a first open):
+    /// XDG_DATA_HOME=$(mktemp -d) GREENLINE_SAMPLE=/path.pdf cargo test --release --lib bench_open -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_open() {
+        let src = PathBuf::from(std::env::var("GREENLINE_SAMPLE").unwrap());
+        let w = Worker::spawn(egui::Context::default()).unwrap();
+        for (round, generation) in [("first open", 1u64), ("re-open", 2)] {
+            let t = Instant::now();
+            w.send(Req::Open { generation, path: src.clone(), layout: None });
+            let pages = loop {
+                match w.rx.recv().unwrap() {
+                    Resp::Opened { pages, .. } => break pages,
+                    Resp::OpenFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            };
+            let opened = t.elapsed();
+            let n = pages.len();
+            {
+                let mut k = w.keep.lock().unwrap();
+                k.base = [(generation, 0)].into_iter().collect();
+                k.thumbs = (0..n).collect();
+                k.thumbs_missing = (0..n).collect();
+                k.thumbs_generation = generation;
+            }
+            let s = pages[0];
+            let need = 1100.0 / s.x.max(s.y);
+            let scale = 2f32.powf((need.log2() * 2.0).ceil() / 2.0);
+            let size = [(s.x * scale).round() as usize, (s.y * scale).round() as usize];
+            w.send(Req::Render { generation, view: generation, page: 0, scale, origin: [0, 0], size, layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
+            for (i, &p) in pages.iter().enumerate() {
+                let (scale, size) = thumb_size(p);
+                w.send(Req::Render { generation, view: generation, page: i, scale, origin: [0, 0], size, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
+            }
+            let (mut base, mut thumbs, mut at) = (None, HashSet::new(), Vec::new());
+            while base.is_none() || thumbs.len() < n {
+                match w.rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    Resp::Rendered { layer: Layer::Base, .. } => base = Some(t.elapsed()),
+                    Resp::Rendered { layer: Layer::Thumb, page, .. } => {
+                        if thumbs.insert(page) {
+                            at.push(t.elapsed());
+                        }
+                        if std::env::var_os("GREENLINE_BENCH_PAGES").is_some() {
+                            eprintln!("  thumbnail {page} at {:?}", t.elapsed());
+                        }
+                    }
+                    Resp::RenderFailed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            eprintln!(
+                "{round}: {n} pages; opened {opened:?}, first page sharp {:?}, first thumbnail {:?}, 8 thumbnails {:?}, all thumbnails {:?}",
+                base.unwrap(),
+                at[0],
+                at[n.min(8) - 1],
+                at[n - 1]
+            );
+            w.send(Req::Close { generation });
         }
     }
 }
