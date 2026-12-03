@@ -662,9 +662,10 @@ pub struct App {
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
     grab: Option<([usize; 2], Vec2, u64)>,
-    /// When text was last pasted (Ctrl+V with an image alone on the clipboard
-    /// gives no paste event: its key coming up then reads the image instead).
-    text_pasted: f64,
+    /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
+    /// press comes as a paste event (text on the clipboard) or nothing at all
+    /// (a picture alone): so V coming up after neither reads a picture.
+    v_key: (bool, bool),
 
     library: stamps::Library,
     /// Library images as textures, by stored name; `tex_failed` ones won't load.
@@ -846,7 +847,7 @@ impl App {
             clip_steps: 0,
             tab_to_pane: None,
             grab: None,
-            text_pasted: f64::NEG_INFINITY,
+            v_key: (false, false),
             library: stamps::Library::default(),
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
@@ -2729,6 +2730,27 @@ impl App {
         }
     }
 
+    /// A tab dropped on a side of split screen (`on_other`: the side not active) shows there.
+    /// One already showing on the other side trades places with it.
+    fn drop_tab_on_pane(&mut self, i: usize, on_other: bool) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let tab_gen = self.tabs[i].parked.as_ref().map(|p| p.generation).or(self.tabs[i].view_of.as_ref().map(|v| v.0));
+        let shown_here = i == self.cur_tab;
+        let shown_there = tab_gen.is_some_and(|g| self.other.as_ref().is_some_and(|p| p.doc == Some(g)));
+        if shown_here || shown_there {
+            if shown_here == on_other {
+                self.active_left = !self.active_left;
+            }
+            return;
+        }
+        if on_other {
+            self.activate_other();
+        }
+        self.switch_tab(i);
+    }
+
     /// Draws split screen's other pane into `r`, and keeps its view in bounds.
     fn paint_other(&mut self, ui: &mut Ui, r: Rect, now: f64) {
         let page = self.other.as_mut().and_then(|o| o.page.take());
@@ -3914,16 +3936,22 @@ impl App {
         }
         // Copy, cut and paste come as events of their own (not key presses).
         if !self.overview && !self.pages.is_empty() {
-            let (events, at, now) = ctx.input(|i| (i.events.clone(), i.pointer.hover_pos(), i.time));
+            let (events, at) = ctx.input(|i| (i.events.clone(), i.pointer.hover_pos()));
             for e in events {
                 match e {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
-                    // Ctrl+V with a picture alone on the clipboard: no paste event, but its key coming up.
-                    egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command && now - self.text_pasted > 1.0 => self.paste_picture(at),
+                    egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_key.0 = true,
+                    // Ctrl+V with a picture alone on the clipboard: no paste event, only its key coming up
+                    // (whichever of Ctrl and V comes up first).
+                    egui::Event::Key { key: Key::V, pressed: false, .. } => {
+                        if std::mem::take(&mut self.v_key) == (false, false) {
+                            self.paste_picture(at);
+                        }
+                    }
                     // Ctrl+Shift+V: in place, where they were copied from.
                     egui::Event::Paste(text) => {
-                        self.text_pasted = now;
+                        self.v_key.1 = true;
                         if ctx.input(|i| i.modifiers.shift) {
                             self.paste_in_place(text, at);
                         } else {
@@ -8047,12 +8075,7 @@ impl eframe::App for App {
             if let Some((i, at)) = self.tab_to_pane.take() {
                 if let Some(right) = right {
                     let other_rect = if self.active_left { right } else { left };
-                    if other_rect.contains(at) {
-                        self.activate_other();
-                    }
-                    if i < self.tabs.len() && i != self.cur_tab {
-                        self.switch_tab(i);
-                    }
+                    self.drop_tab_on_pane(i, other_rect.contains(at));
                 }
             }
             let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
@@ -9788,6 +9811,16 @@ mod tests {
         assert!(app.find(a).is_some());
         assert_eq!(app.other.as_ref().unwrap().doc, Some(2));
         assert_eq!(app.with_other(|o| o.annots.len()), Some(2));
+        // A shown document's tab dropped on the other side: the two trade sides.
+        let left = app.active_left;
+        app.drop_tab_on_pane(1, false);
+        assert_eq!((app.active_left, app.cur_tab, app.other.as_ref().unwrap().doc), (!left, 0, Some(2)), "b to the side it was dropped on");
+        app.drop_tab_on_pane(0, true);
+        assert_eq!(app.active_left, left, "and a back");
+        // Dropped on its own side: stays.
+        app.drop_tab_on_pane(1, true);
+        app.drop_tab_on_pane(0, false);
+        assert_eq!((app.active_left, app.cur_tab, app.other.as_ref().unwrap().doc), (left, 0, Some(2)));
         // Closing b, shown in the other pane: that pane shows a again.
         app.close_tab(1);
         assert_eq!(app.tabs.len(), 1);
@@ -10287,6 +10320,28 @@ mod tests {
         let (_, _, epoch, _) = app.pictures.1.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         assert_eq!(epoch, app.picture_epoch);
         assert_eq!(app.tool, Tool::Select);
+    }
+
+    #[test]
+    fn ctrl_v_reads_a_picture_whichever_key_comes_up_first() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0)]);
+        let ctx = egui::Context::default();
+        let key = |pressed: bool, command: bool| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE } };
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+            std::mem::take(&mut app.pictures_in_flight)
+        };
+        // Ctrl+V with a picture alone: its press comes as nothing; V up, Ctrl already up.
+        assert_eq!(frame(&mut app, vec![key(false, false)]), 1);
+        // V alone (the Select tool): not a paste.
+        assert_eq!(frame(&mut app, vec![key(true, false)]), 0);
+        assert_eq!(frame(&mut app, vec![key(false, false)]), 0);
+        // Text pasted, then V up: that was the paste.
+        assert_eq!(frame(&mut app, vec![egui::Event::Paste("note".into())]), 0);
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 0);
+        // And a picture straight after it still pastes.
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 1);
     }
 
     #[test]
