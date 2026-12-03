@@ -208,7 +208,8 @@ fn cli_path() -> Option<PathBuf> {
 type Decoded = (String, Result<egui::ColorImage, String>);
 
 /// A stored image (stored name, file name, pixels) or why not, where it was dropped, and the placing epoch it began in.
-type PictureDone = (Result<(String, String, Vec2), String>, Option<(usize, Pos2)>, u64);
+/// The stored image, where it goes, its epoch, and whether it keeps its size exactly (a snapshot pasted back).
+type PictureDone = (Result<(String, String, Vec2), String>, Option<(usize, Pos2)>, u64, bool);
 
 /// A document in a background tab: everything that belongs to it, parked while
 /// another tab is shown, with its view. The worker keeps the PDF open under
@@ -1905,14 +1906,14 @@ impl App {
         let epoch = self.picture_epoch;
         self.pictures_in_flight += 1;
         std::thread::spawn(move || {
-            tx.send((stamps::store_picture(&src).map_err(|e| e.to_string()), target, epoch)).ok();
+            tx.send((stamps::store_picture(&src).map_err(|e| e.to_string()), target, epoch, false)).ok();
         });
         self.toast("Adding the image…".into());
     }
 
     /// An image stored by `place_picture`: placed where it was dropped, or
     /// ready to place with the next click.
-    fn picture_ready(&mut self, stored: Result<(String, String, Vec2), String>, target: Option<(usize, Pos2)>, epoch: u64) {
+    fn picture_ready(&mut self, stored: Result<(String, String, Vec2), String>, target: Option<(usize, Pos2)>, epoch: u64, exact: bool) {
         // Cancelled since (Esc, another tool, another document): let it go.
         if epoch != self.picture_epoch || self.pages.is_empty() {
             return;
@@ -1922,10 +1923,10 @@ impl App {
             Err(e) => return self.toast(format!("Could not add the image: {e}")),
         };
         let aspect = px.x / px.y.max(1.0);
-        // As if at 150 dpi, but within 60% of the page either way.
+        // As if at 150 dpi, but within 60% of the page either way (a snapshot: its own size, its scale).
         let page = target.map_or(self.current_page(), |t| t.0).min(self.pages.len() - 1);
         let ps = self.pages[page];
-        let width = (px.x / 150.0 * 72.0).max(24.0).min(ps.x * 0.6).min(ps.y * 0.6 * aspect);
+        let width = if exact { (px.x / 150.0 * 72.0).max(1.0) } else { (px.x / 150.0 * 72.0).max(24.0).min(ps.x * 0.6).min(ps.y * 0.6 * aspect) };
         let place = Place::Image { image, name, aspect, width };
         // Several without a spot (dropped on the overview): placed one after another.
         if target.is_none() && self.placing.is_some() {
@@ -3173,7 +3174,7 @@ impl App {
     fn with_group(&self, id: u64, single: bool) -> Vec<u64> {
         match self.find(id) {
             Some(a) if !single && a.group.is_some() => {
-                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group).map(|b| b.id).collect()
+                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && b.style.flat == a.style.flat).map(|b| b.id).collect()
             }
             Some(_) => vec![id],
             None => vec![],
@@ -3534,14 +3535,16 @@ impl App {
                 arboard::Error::ContentNotAvailable => "nothing to paste: copy markups, text or a picture first".to_string(),
                 e => e.to_string(),
             });
+            let mut exact = false;
             let stored = got.and_then(|img| {
                 let size = [img.width, img.height];
                 let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
-                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi).
+                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly.
+                exact = grab.is_some_and(|g| g.0 == size);
                 let px = grab.filter(|g| g.0 == size).map_or(px, |g| g.1 / 72.0 * 150.0);
                 Ok((image, name, px))
             });
-            tx.send((stored, target, epoch)).ok();
+            tx.send((stored, target, epoch, exact)).ok();
         });
     }
 
@@ -5956,15 +5959,16 @@ impl App {
             };
             let sole = self.sole().map(|a| a.id);
             // A wholly selected group: one outline round it, not one round each piece.
-            let mut groups: HashMap<u64, (Rect, bool)> = HashMap::new();
+            // (Flattened pieces are part of the sheet: a group of their own.)
+            let mut groups: HashMap<(u64, bool), (Rect, bool)> = HashMap::new();
             for a in self.annots.iter().filter(|a| a.page == i) {
                 if let Some(g) = a.group {
-                    let e = groups.entry(g).or_insert((Rect::NOTHING, true));
+                    let e = groups.entry((g, a.style.flat)).or_insert((Rect::NOTHING, true));
                     e.0 = e.0.union(a.bounds());
                     e.1 &= self.selected.contains(&a.id);
                 }
             }
-            let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&g).is_some_and(|e| e.1)) && sole != Some(a.id);
+            let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&(g, a.style.flat)).is_some_and(|e| e.1)) && sole != Some(a.id);
             for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || marquee.is_some_and(|r| a.touches(r)))) {
                 if !in_group(a) {
                     let b = a.bounds();
@@ -6697,6 +6701,14 @@ impl App {
         // Pages turned: what was rendered or read of them doesn't follow them.
         let turned: HashSet<usize> = (0..old.pages.len()).filter_map(|p| to(p).filter(|&n| new.pages.get(n).is_some_and(|q| q.rotate != old.pages[p].rotate))).collect();
         let kept = |p: usize| to(p).filter(|n| !turned.contains(n));
+        // How far each old page turns, and its size before: proposals on it turn with it.
+        let turns: Vec<Option<(i32, Vec2)>> = (0..old.pages.len())
+            .map(|p| {
+                let n = to(p)?;
+                let d = new.pages.get(n)?.rotate as i32 - old.pages[p].rotate as i32;
+                (d.rem_euclid(360) != 0).then(|| (d, self.pages.get(p).copied().unwrap_or_default()))
+            })
+            .collect();
         let keep_view = (!self.pages.is_empty()).then(|| {
             let c = self.current_page();
             (c, self.offset.y - self.page_y[c])
@@ -6791,7 +6803,7 @@ impl App {
         }
         self.dirty = true;
         self.save_sidecar();
-        self.carry_proposals(crate::pages::fingerprint(Some(&old)), &map)
+        self.carry_proposals(crate::pages::fingerprint(Some(&old)), &map, &turns)
     }
 
     /// Proposals made for the arrangement `old` follow their pages to the
@@ -6799,7 +6811,7 @@ impl App {
     /// markups file, and mark what they propose with it).
     /// Those on pages deleted are taken out and returned, as partial batches
     /// (with their old page numbers).
-    fn carry_proposals(&mut self, old: u64, map: &[Option<usize>]) -> Vec<proposals::Proposal> {
+    fn carry_proposals(&mut self, old: u64, map: &[Option<usize>], turns: &[Option<(i32, Vec2)>]) -> Vec<proposals::Proposal> {
         let new = crate::pages::fingerprint(self.layout.as_ref());
         let (Some(path), Some(file)) = (self.path.clone(), self.props_path.clone()) else { return Vec::new() };
         if old == new || self.dirty || !file.exists() {
@@ -6812,8 +6824,25 @@ impl App {
             for b in p.batches.iter_mut().filter(|b| b.layout == old) {
                 let (annots, gone_annots): (Vec<Annot>, Vec<Annot>) = std::mem::take(&mut b.annots).into_iter().partition(|a| to(a.page).is_some());
                 let (scales, gone_scales): (Vec<Scale>, Vec<Scale>) = std::mem::take(&mut b.scales).into_iter().partition(|x| to(x.page).is_some());
-                b.annots = annots.into_iter().map(|a| Annot { page: to(a.page).unwrap(), ..a }).collect();
-                b.scales = scales.into_iter().map(|x| Scale { page: to(x.page).unwrap(), ..x }).collect();
+                let turn = |p: usize| turns.get(p).copied().flatten();
+                b.annots = annots
+                    .into_iter()
+                    .map(|mut a| {
+                        if let Some((d, size)) = turn(a.page) {
+                            a.turn(d, size);
+                        }
+                        Annot { page: to(a.page).unwrap(), ..a }
+                    })
+                    .collect();
+                b.scales = scales
+                    .into_iter()
+                    .map(|mut x| {
+                        if let (Some((d, size)), Some(r)) = (turn(x.page), x.region.as_mut()) {
+                            *r = Rect::from_two_pos(annot::turn_point(r.min, d, size), annot::turn_point(r.max, d, size));
+                        }
+                        Scale { page: to(x.page).unwrap(), ..x }
+                    })
+                    .collect();
                 if !gone_annots.is_empty() || !gone_scales.is_empty() {
                     taken.push(proposals::Proposal { annots: gone_annots, scales: gone_scales, ..b.clone() });
                 }
@@ -7228,7 +7257,9 @@ impl App {
         }
         let k = self.text_k.unwrap_or((1.0, 0.8));
         let clip = painter.with_clip_rect(r);
-        for a in self.annots.iter().filter(|a| a.page == i) {
+        // Flattened ones first, as on the canvas and in exports: they're part of the sheet.
+        let on_page = self.annots.iter().filter(|a| a.page == i);
+        for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
             let g = a.geom();
             // In a thumbnail markups show where they are, not what they say.
             if !speck(&clip, r.min, z, a, &g, 6.0) {
@@ -7901,9 +7932,9 @@ impl eframe::App for App {
         self.poll_dialog();
         self.poll_patterns();
         self.poll_cli();
-        while let Ok((stored, target, generation)) = self.pictures.1.try_recv() {
+        while let Ok((stored, target, generation, exact)) = self.pictures.1.try_recv() {
             self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
-            self.picture_ready(stored, target, generation);
+            self.picture_ready(stored, target, generation, exact);
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -8086,6 +8117,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // No more files taken from other launches; any not opened yet go to one of their own.
+        crate::instance::closing();
         self.commit_edit();
         // Background saves finish (the process mustn't end mid-write), and any that failed get another go.
         self.settle_saves();
@@ -8827,6 +8860,7 @@ mod tests {
         assert_eq!(app.selected, vec![a, b]);
         app.click(pos2(300.0, 350.0), false, ADD);
         assert_eq!(app.selected, vec![a], "modifier-click toggles off");
+        app.set_tool(Tool::Select);
         app.click(pos2(300.0, 350.0), false, PLAIN);
         assert_eq!(app.selected, vec![b], "plain click replaces");
         app.click(pos2(550.0, 50.0), false, PLAIN);
@@ -9517,10 +9551,20 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_pastes_back_at_the_size_it_was_taken() {
+        let mut app = app();
+        // 400 pt wide on a 600 pt sheet: more than a dropped picture's 60%, kept for its scale.
+        let px = vec2(400.0, 100.0) / 72.0 * 150.0;
+        app.picture_ready(Ok(("sn.png".into(), "Snapshot".into(), px)), Some((0, pos2(300.0, 400.0))), app.picture_epoch, true);
+        let Kind::Image { rect, .. } = &app.annots.last().unwrap().kind else { panic!() };
+        assert!((rect.width() - 400.0).abs() < 0.01 && (rect.height() - 100.0).abs() < 0.01, "{rect:?}");
+    }
+
+    #[test]
     fn a_dropped_picture_fits_the_sheet_and_stays_on_it() {
         let mut app = app();
         // A tall image dropped near the bottom-right corner.
-        app.picture_ready(Ok(("ab.png".into(), "Photo".into(), vec2(600.0, 2400.0))), Some((0, pos2(590.0, 790.0))), app.picture_epoch);
+        app.picture_ready(Ok(("ab.png".into(), "Photo".into(), vec2(600.0, 2400.0))), Some((0, pos2(590.0, 790.0))), app.picture_epoch, false);
         let a = app.annots.last().unwrap();
         let Kind::Image { rect, name, .. } = &a.kind else { panic!() };
         assert_eq!(name, "Photo");
@@ -9528,22 +9572,22 @@ mod tests {
         assert!(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)).contains_rect(*rect), "{rect:?}");
         assert!((rect.width() / rect.height() - 0.25).abs() < 1e-3);
         // Two without a spot: placed one after the other.
-        app.picture_ready(Ok(("e1.png".into(), "One".into(), vec2(100.0, 100.0))), None, app.picture_epoch);
-        app.picture_ready(Ok(("e2.png".into(), "Two".into(), vec2(100.0, 100.0))), None, app.picture_epoch);
+        app.picture_ready(Ok(("e1.png".into(), "One".into(), vec2(100.0, 100.0))), None, app.picture_epoch, false);
+        app.picture_ready(Ok(("e2.png".into(), "Two".into(), vec2(100.0, 100.0))), None, app.picture_epoch, false);
         assert!(matches!(&app.placing, Some(Place::Image { name, .. }) if name == "One"));
         app.click(pos2(200.0, 200.0), false, PLAIN);
         assert!(matches!(&app.placing, Some(Place::Image { name, .. }) if name == "Two"));
         app.click(pos2(300.0, 300.0), false, PLAIN);
         assert!(app.placing.is_none());
         // A very narrow, tall one still fits.
-        app.picture_ready(Ok(("f.png".into(), "Tall".into(), vec2(60.0, 2400.0))), Some((0, pos2(300.0, 400.0))), app.picture_epoch);
+        app.picture_ready(Ok(("f.png".into(), "Tall".into(), vec2(60.0, 2400.0))), Some((0, pos2(300.0, 400.0))), app.picture_epoch, false);
         let Kind::Image { rect, .. } = &app.annots.last().unwrap().kind else { panic!() };
         assert!(rect.height() <= 480.01, "{rect:?}");
         // One still being stored when placing was cancelled is let go.
         let n = app.annots.len();
         let started = app.picture_epoch;
         app.set_tool(Tool::Rect);
-        app.picture_ready(Ok(("cd.png".into(), "Old".into(), vec2(100.0, 100.0))), Some((0, pos2(100.0, 100.0))), started);
+        app.picture_ready(Ok(("cd.png".into(), "Old".into(), vec2(100.0, 100.0))), Some((0, pos2(100.0, 100.0))), started, false);
         assert_eq!(app.annots.len(), n);
         assert!(app.placing.is_none());
     }
@@ -10158,6 +10202,15 @@ mod tests {
         app.selected = vec![a];
         app.set_flat(false);
         assert!(!app.find(a).unwrap().style.flat);
+        // Half a group flattened: picking the other half leaves it be.
+        app.selected = vec![a, b];
+        app.group_selected();
+        app.selected = vec![a];
+        app.set_flat(true);
+        app.selected.clear();
+        app.set_tool(Tool::Select);
+        app.click(pos2(300.0, 350.0), false, PLAIN);
+        assert_eq!(app.selected, vec![b], "the flattened half is part of the sheet now");
     }
 
     #[test]
@@ -10758,6 +10811,25 @@ mod tests {
         assert!(app.layout.is_none());
         let props = proposals::load_file(&dir.join("doc.proposals.json")).unwrap();
         assert_eq!(props.batches[0].layout, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proposals_turn_with_their_page() {
+        let (app, dir) = reviewing("turn");
+        let mut app = with_pages(app, &[vec2(600.0, 800.0); 3]);
+        app.poll_proposals(10.0);
+        let file = dir.join("doc.proposals.json");
+        let before = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        assert_eq!(before.page, 0);
+        app.rotate_pages(&[0], 90);
+        let turned = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        let mut want = before.clone();
+        want.turn(90, vec2(600.0, 800.0));
+        assert_eq!(turned.bounds(), want.bounds(), "where it points on the turned sheet");
+        app.undo();
+        let back = proposals::load_file(&file).unwrap().batches[0].annots[0].clone();
+        assert!((back.bounds().min - before.bounds().min).length() < 1e-3 && (back.bounds().max - before.bounds().max).length() < 1e-3);
         std::fs::remove_dir_all(&dir).ok();
     }
 

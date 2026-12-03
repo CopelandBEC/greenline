@@ -266,12 +266,24 @@ fn allow_foreground() {
 #[cfg(not(windows))]
 fn allow_foreground() {}
 
-/// Set when the window has closed, so a launch arriving now isn't swallowed:
+/// Set when the window is closing, so a launch arriving now isn't swallowed:
 /// it gets no answer and starts its own window once this process exits.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
+/// The window is closing: no more launches are taken, and files handed over
+/// that it hasn't opened yet go to a launch of their own (which opens its
+/// window once this one has gone).
 pub fn closing() {
-    CLOSING.store(true, Ordering::SeqCst);
+    let left: Vec<PathBuf> = {
+        let mut q = INBOX.lock().unwrap_or_else(|e| e.into_inner());
+        CLOSING.store(true, Ordering::SeqCst);
+        q.drain(..).flatten().collect()
+    };
+    if !left.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(&left).spawn();
+        }
+    }
 }
 
 /// Reads one request; `None` if it isn't one (wrong token, cut short, too long).
@@ -301,17 +313,17 @@ fn read_request(s: impl Read, token: &str) -> Option<Vec<PathBuf>> {
 impl Server {
     /// Listens on a thread; `deliver` gets each request's paths (empty: just
     /// come to the front).
-    pub fn serve(self, deliver: impl Fn(Vec<PathBuf>) + Send + 'static) {
+    /// `deliver` answers false if it can't take them (closing): the launch gets no answer.
+    pub fn serve(self, deliver: impl Fn(Vec<PathBuf>) -> bool + Send + 'static) {
         std::thread::Builder::new()
             .name("instance".into())
             .spawn(move || {
                 let Server { _lock, listener, token } = self;
                 let handle = |s: &mut dyn ReadWrite| {
                     let Some(paths) = read_request(&mut *s, &token) else { return };
-                    if CLOSING.load(Ordering::SeqCst) {
+                    if CLOSING.load(Ordering::SeqCst) || !deliver(paths) {
                         return;
                     }
-                    deliver(paths);
                     let _ = s.write_all(b"ok\n");
                 };
                 match &listener {
@@ -339,8 +351,9 @@ impl Server {
     pub fn serve_window(self, ctx: egui::Context) {
         self.serve(move |paths| {
             eprintln!("greenline: another launch handed over {} file(s)", paths.len());
-            hand_to_window(paths);
+            let taken = hand_to_window(paths);
             ctx.request_repaint();
+            taken
         });
     }
 }
@@ -350,9 +363,16 @@ impl<T: Read + Write> ReadWrite for T {}
 
 static INBOX: Mutex<Vec<Vec<PathBuf>>> = Mutex::new(Vec::new());
 
-/// Queues paths for the window to open as if another launch had sent them.
-pub fn hand_to_window(paths: Vec<PathBuf>) {
-    INBOX.lock().unwrap_or_else(|e| e.into_inner()).push(paths);
+/// Queues paths for the window to open as if another launch had sent them;
+/// false if the window is closing (checked under the same lock `closing` takes,
+/// so nothing queued is left behind).
+pub fn hand_to_window(paths: Vec<PathBuf>) -> bool {
+    let mut q = INBOX.lock().unwrap_or_else(|e| e.into_inner());
+    if CLOSING.load(Ordering::SeqCst) {
+        return false;
+    }
+    q.push(paths);
+    true
 }
 
 /// Paths handed over by other launches since the last call, or `None` if
@@ -403,7 +423,7 @@ mod tests {
             let dir = scratch(&format!("{t:?}"));
             let Launch::First(server) = launch_in(&dir, t, &[], Duration::ZERO) else { panic!("{t:?}: first launch should listen") };
             let (tx, rx) = mpsc::channel();
-            server.serve(move |p| tx.send(p).unwrap());
+            server.serve(move |p| tx.send(p).is_ok());
             let want = vec![PathBuf::from("/x/one.pdf"), PathBuf::from("/x/two.pdf")];
             assert!(matches!(launch_in(&dir, t, &want, Duration::from_secs(2)), Launch::Sent), "{t:?}");
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), want);
@@ -424,7 +444,7 @@ mod tests {
             std::fs::write(dir.join("instance.port"), "1 dead").unwrap();
             let Launch::First(server) = launch_in(&dir, t, &[PathBuf::from("/x.pdf")], Duration::ZERO) else { panic!("{t:?}") };
             let (tx, rx) = mpsc::channel();
-            server.serve(move |p| tx.send(p).unwrap());
+            server.serve(move |p| tx.send(p).is_ok());
             assert!(matches!(launch_in(&dir, t, &[PathBuf::from("/y.pdf")], Duration::from_secs(2)), Launch::Sent));
             assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), vec![PathBuf::from("/y.pdf")]);
             let _ = std::fs::remove_dir_all(&dir);
@@ -466,7 +486,7 @@ mod tests {
                     match launch_in(&dir, t, std::slice::from_ref(&mine), Duration::from_secs(3)) {
                         Launch::First(s) => {
                             tx.send(vec![mine]).unwrap();
-                            s.serve(move |p| tx.send(p).unwrap());
+                            s.serve(move |p| tx.send(p).is_ok());
                             true
                         }
                         Launch::Sent => false,

@@ -22,7 +22,7 @@ fn second_launch_hands_its_file_to_the_running_window() {
 
     let instance::Launch::First(server) = instance::launch(&[], false) else { panic!("should be the first instance") };
     let (tx, rx) = std::sync::mpsc::channel();
-    server.serve(move |p| tx.send(p).unwrap());
+    server.serve(move |p| tx.send(p).is_ok());
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_greenline"))
         .arg(PathBuf::from("docs").join("sheet.pdf"))

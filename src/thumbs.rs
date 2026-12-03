@@ -460,7 +460,8 @@ impl Thumbnailer {
         self.wants.retain(|_| it.next().unwrap_or(false));
         let mut wants = std::mem::take(&mut self.wants);
         wants.retain(|w| {
-            let Some(d) = self.docs.get_mut(&w.generation) else { return false };
+            // Not heard of yet: the worker is still opening it (pages just moved or turned). Kept for then.
+            let Some(d) = self.docs.get_mut(&w.generation) else { return true };
             let (key, st) = (d.key(w.page), d.state.get(w.page).copied().unwrap_or(State::Worker));
             match (key, st) {
                 (_, State::Busy) | (_, State::Missing) => true,
@@ -485,7 +486,8 @@ impl Thumbnailer {
         let no_helpers = !self.enough_helpers();
         let mut wants = std::mem::take(&mut self.wants);
         wants.retain(|w| {
-            let st = self.docs.get(&w.generation).and_then(|d| d.state.get(w.page).copied()).unwrap_or(State::Worker);
+            let Some(d) = self.docs.get(&w.generation) else { return true };
+            let st = d.state.get(w.page).copied().unwrap_or(State::Worker);
             if st == State::Worker || st == State::Unknown || (st == State::Missing && no_helpers) {
                 let _ = self.worker.send(Req::Render { generation: w.generation, view: w.view, page: w.page, scale: w.scale, origin: [0, 0], size: w.size, layer: Layer::Thumb });
                 return false;

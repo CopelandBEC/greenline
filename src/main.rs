@@ -35,7 +35,7 @@ fn main() -> eframe::Result {
             }
             // Further files on the command line open in tabs beside the first.
             if !more.is_empty() {
-                instance::hand_to_window(more);
+                let _ = instance::hand_to_window(more);
             }
             Ok(Box::new(app::App::new(cc, path)))
         }),
