@@ -217,9 +217,10 @@ fn run(
                 thumbs.forget(from);
                 flat_pages.forget(from);
                 docs.remove(&from);
-                sources.remove(&from);
+                // The file it was read from, still: arranged anew, it's the same document.
+                let kept = sources.remove(&from).map(|(h, _)| h);
                 let _ = thumbs_tx.send(Msg::Close { generation: from });
-                let held = crate::pages::Held::open(&path);
+                let held = kept.map_or_else(|| crate::pages::Held::open(&path), Ok);
                 match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
                     Ok((pages, d, held)) => {
                         docs.insert(generation, d);
