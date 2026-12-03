@@ -3578,6 +3578,59 @@ impl App {
         self.changed();
     }
 
+    /// Right-click on a markup: it's selected (unless it already is) and a menu
+    /// of what can be done with the selection opens. Right-dragging still pans.
+    fn markup_menu(&mut self, resp: &egui::Response) {
+        if resp.secondary_clicked() && self.tool == Tool::Select && self.editing.is_none() {
+            let hit = resp.interact_pointer_pos().and_then(|s| self.markup_page_at(s).and_then(|pg| self.hit(pg, self.screen_to_page(pg, s))));
+            match hit {
+                Some(id) if !self.selected.contains(&id) => self.selected = self.with_group(id, false),
+                Some(_) => {}
+                None => self.selected.clear(),
+            }
+        }
+        egui::Popup::context_menu(resp).show(|ui| {
+            if self.selected.is_empty() {
+                ui.close();
+                return;
+            }
+            let ctx = ui.ctx().clone();
+            if ui.add(egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+                self.copy_selection(&ctx, true);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+                self.copy_selection(&ctx, false);
+                ui.close();
+            }
+            if ui.add(egui::Button::new("Delete").shortcut_text("Del")).clicked() {
+                self.delete_selected();
+                ui.close();
+            }
+            ui.separator();
+            self.stack_buttons(ui);
+            ui.separator();
+            if self.selected.len() > 1 && ui.add(egui::Button::new("Group").shortcut_text("Ctrl+G")).clicked() {
+                self.group_selected();
+                ui.close();
+            }
+            if self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.group.is_some()) && ui.add(egui::Button::new("Ungroup").shortcut_text("Ctrl+Shift+G")).clicked() {
+                self.ungroup_selected();
+                ui.close();
+            }
+            // How to add to what's selected: done on the sheet, so said here.
+            match self.sole().map(|a| &a.kind) {
+                Some(Kind::Callout { .. }) => {
+                    ui.weak("Ctrl+click the sheet: another leader");
+                }
+                Some(Kind::Poly { .. } | Kind::Measure { .. }) => {
+                    ui.weak("Ctrl+click: add a corner (on a corner: take it away)");
+                }
+                _ => {}
+            }
+        });
+    }
+
     /// Bring to front, forward, backward, send to back: for the Arrange and right-click menus.
     fn stack_buttons(&mut self, ui: &mut Ui) {
         for (how, name, keys) in [
@@ -4063,7 +4116,7 @@ impl App {
                         Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
                         // Ctrl+click on empty space drops a leader on the selected callout.
-                        Some((pg, _)) if mods.ctrl && self.sole_callout(pg).is_some() => CursorIcon::Crosshair,
+                        Some((pg, _)) if mods.ctrl && (self.sole_callout(pg).is_some() || self.sole_outline(pg).is_some()) => CursorIcon::Crosshair,
                         _ => CursorIcon::Default,
                     }
                 }
@@ -4152,11 +4205,13 @@ impl App {
             Drag::Handle { id, handle, .. } => {
                 let (id, h) = (*id, *handle);
                 let shift = self.shift;
+                let size = page.and_then(|pg| self.pages.get(pg).copied()).unwrap_or(Vec2::splat(f32::INFINITY));
                 if let Some(a) = self.annots.iter_mut().find(|a| a.id == id) {
-                    // Shift: a line's end kept straight from its other end.
+                    // Shift: a line's end kept straight from its other end; a rectangle square.
                     let p = match (&a.kind, h) {
                         (Kind::Arrow { b, .. } | Kind::Line { b, .. }, Handle::A) if shift => straight(*b, p),
                         (Kind::Arrow { a, .. } | Kind::Line { a, .. }, Handle::B) if shift => straight(*a, p),
+                        (Kind::Rect { .. } | Kind::Cloud { .. } | Kind::Highlight { .. }, Handle::Corner(fixed)) if shift => square_on(size, fixed, p),
                         _ => p,
                     };
                     Self::apply_handle(a, h, p);
@@ -4243,6 +4298,12 @@ impl App {
             self.add_leader_at(page, p);
             return;
         }
+        // The same with one polyline, polygon or measurement selected adds a
+        // corner on its nearest side (Ctrl+click a corner takes it away).
+        if mods.ctrl && self.sole_outline(page).is_some_and(|id| self.hit(page, p).is_none_or(|h| h == id)) {
+            self.add_vertex_at(page, p);
+            return;
+        }
         // The click that ends typing is otherwise swallowed.
         if was_editing {
             return;
@@ -4283,6 +4344,60 @@ impl App {
         self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Callout { .. })).map(|a| a.id)
     }
 
+    /// The selected markup when it's one polyline, polygon or measurement on `page`.
+    fn sole_outline(&self, page: usize) -> Option<u64> {
+        self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Poly { .. } | Kind::Measure { .. })).map(|a| a.id)
+    }
+
+    /// Ctrl+click with one polyline, polygon or measurement selected: a corner
+    /// at `p`, put into its side nearest `p`; on one of its corners, that
+    /// corner taken away (while it keeps enough to be what it is).
+    fn add_vertex_at(&mut self, page: usize, p: Pos2) {
+        let Some(id) = self.sole_outline(page) else { return };
+        let tol = HIT_PX / self.zoom;
+        let Some(a) = self.find(id) else { return };
+        let (pts, closed) = match &a.kind {
+            Kind::Poly { pts, closed } => (pts.clone(), *closed),
+            Kind::Measure { pts, area, .. } => (pts.clone(), *area),
+            _ => return,
+        };
+        let least = if closed { 3 } else { 2 };
+        let corner = pts.iter().position(|q| (*q - p).length() <= tol);
+        let mut new = pts.clone();
+        match corner {
+            Some(_) if pts.len() <= least => {
+                self.toast(format!("A {} needs at least {least} corners", if closed { "closed shape" } else { "line" }));
+                return;
+            }
+            Some(i) => {
+                new.remove(i);
+            }
+            None => {
+                let n = pts.len();
+                let sides = if closed { n } else { n.saturating_sub(1) };
+                let Some(i) = (0..sides).min_by(|&i, &j| {
+                    let d = |k: usize| annot::seg_dist(pts[k], pts[(k + 1) % n], p);
+                    d(i).total_cmp(&d(j))
+                }) else {
+                    return;
+                };
+                new.insert(i + 1, p);
+            }
+        }
+        self.snapshot();
+        if let Some(a) = self.find_mut(id) {
+            match &mut a.kind {
+                Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => *pts = new,
+                _ => {}
+            }
+        }
+        self.set_tool(Tool::Select);
+        self.changed();
+        if corner.is_none() {
+            self.toast("Corner added — drag it into place · Ctrl+click a corner to take it away".into());
+        }
+    }
+
     /// Ctrl+click on empty space with one callout selected: a new leader whose
     /// arrowhead sits at `tip` and whose tail meets the first leader's bend.
     /// Switches to Select so its tip can be dragged straight away.
@@ -4303,7 +4418,13 @@ impl App {
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
         // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
         let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
-        let end = if self.shift && straightened { straight_on(self.pages[page], start, end) } else { bounds.clamp(end) };
+        let end = if self.shift && straightened {
+            straight_on(self.pages[page], start, end)
+        } else if self.shift && squares(self.tool) && self.building.is_none() {
+            square_on(self.pages[page], start, end)
+        } else {
+            bounds.clamp(end)
+        };
         if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon) {
             self.create_measure(page, start, end);
             return;
@@ -5323,7 +5444,13 @@ impl App {
             let drag = if self.inactive { &Drag::None } else { &self.drag };
             match drag {
                 Drag::Create { page, start, cur } if *page == i && self.building.is_none() => {
-                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) { straight_on(self.pages[i], *start, *cur) } else { *cur };
+                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
+                        straight_on(self.pages[i], *start, *cur)
+                    } else if self.shift && squares(self.tool) {
+                        square_on(self.pages[i], *start, *cur)
+                    } else {
+                        *cur
+                    };
                     let preview = self.preview_kind(*start, cur);
                     if let Some(kind) = preview {
                         let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion) { [0, 150, 255] } else { self.color() };
@@ -7398,6 +7525,7 @@ impl eframe::App for App {
             let resp = ui.interact(rect, pane_id(self.active_left), Sense::click_and_drag());
             self.shortcuts(&ctx);
             self.canvas_input(ui, &resp);
+            self.markup_menu(&resp);
             self.clamp_offset();
             if self.zoom != self.view_key.0 {
                 self.last_view_change = now;
@@ -7648,6 +7776,21 @@ fn clip_along(from: Pos2, to: Pos2, bounds: Rect) -> Pos2 {
 
 /// `straight`, stopped where it leaves a page of `size` (cut short along itself,
 /// so it keeps its angle).
+/// With Shift, a rectangle dragged from `from` to `p` is square: as big as
+/// the longer side of the drag, toward `p`, kept on a page of `size`.
+fn square_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
+    let d = p - from;
+    let room = |v: f32, at: f32, max: f32| if v >= 0.0 { max - at } else { at };
+    let side = d.x.abs().max(d.y.abs()).min(room(d.x, from.x, size.x)).min(room(d.y, from.y, size.y)).max(0.0);
+    let sign = |v: f32| if v < 0.0 { -1.0 } else { 1.0 };
+    from + vec2(sign(d.x) * side, sign(d.y) * side)
+}
+
+/// The tools whose drag is a rectangle, made square with Shift.
+fn squares(tool: Tool) -> bool {
+    matches!(tool, Tool::Rect | Tool::Cloud | Tool::Highlight | Tool::Area)
+}
+
 fn straight_on(size: Vec2, from: Pos2, p: Pos2) -> Pos2 {
     clip_along(from, straight(from, p), Rect::from_min_size(Pos2::ZERO, size))
 }
@@ -9454,6 +9597,49 @@ mod tests {
         app.arrange_markups(Arrange::PageCenter);
         assert_eq!(anchor(app.find(copy).unwrap()), rel);
         assert_ne!(tip(app.find(copy).unwrap()), at);
+    }
+
+    #[test]
+    fn shift_draws_and_resizes_rectangles_square() {
+        assert_eq!(square_on(vec2(600.0, 800.0), pos2(100.0, 100.0), pos2(200.0, 150.0)), pos2(200.0, 200.0));
+        assert_eq!(square_on(vec2(600.0, 800.0), pos2(100.0, 100.0), pos2(40.0, 300.0)), pos2(0.0, 200.0), "kept on the page");
+        let mut app = app();
+        app.set_tool(Tool::Rect);
+        app.shift = true;
+        let shift = Mods { shift: true, add: true, ..Default::default() };
+        let (from, to) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 160.0)));
+        drag(&mut app, from, to, shift);
+        let Kind::Rect { rect } = app.annots[0].kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0)));
+    }
+
+    #[test]
+    fn ctrl_click_adds_and_takes_away_corners() {
+        let mut app = app();
+        let id = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(300.0, 300.0)], closed: false });
+        app.selected = vec![id];
+        let ctrl = Mods { ctrl: true, add: true, ..Default::default() };
+        let pts = |app: &App| match &app.find(id).unwrap().kind {
+            Kind::Poly { pts, .. } => pts.clone(),
+            _ => panic!(),
+        };
+        // Beside the second side: a corner put into it.
+        app.click(app.page_to_screen(0, pos2(310.0, 200.0)), false, ctrl);
+        assert_eq!(pts(&app), vec![pos2(100.0, 100.0), pos2(300.0, 100.0), pos2(310.0, 200.0), pos2(300.0, 300.0)]);
+        assert_eq!(app.selected, vec![id]);
+        // On the line itself too.
+        app.click(app.page_to_screen(0, pos2(200.0, 100.0)), false, ctrl);
+        assert_eq!(pts(&app)[1], pos2(200.0, 100.0));
+        // A corner Ctrl+clicked goes; one undo step brings it back.
+        app.click(app.page_to_screen(0, pos2(200.0, 100.0)), false, ctrl);
+        assert_eq!(pts(&app).len(), 4);
+        app.undo();
+        assert_eq!(pts(&app).len(), 5);
+        // A line keeps its two ends.
+        let line = app.add(0, Kind::Poly { pts: vec![pos2(100.0, 500.0), pos2(300.0, 500.0)], closed: false });
+        app.selected = vec![line];
+        app.click(app.page_to_screen(0, pos2(100.0, 500.0)), false, ctrl);
+        assert!(matches!(&app.find(line).unwrap().kind, Kind::Poly { pts, .. } if pts.len() == 2));
     }
 
     #[test]

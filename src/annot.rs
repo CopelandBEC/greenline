@@ -1320,7 +1320,7 @@ pub fn cloud_pts(rect: Rect) -> Vec<Pos2> {
     pts
 }
 
-fn seg_dist(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+pub fn seg_dist(a: Pos2, b: Pos2, p: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-6 {
