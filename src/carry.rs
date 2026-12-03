@@ -44,6 +44,10 @@ pub struct Carried {
     /// Each page as exported, for stamps on a page turned since.
     #[serde(default)]
     pub pages: Vec<PageAt>,
+    /// Each markup's stamp as exported (PDF user space: left, bottom, right, top),
+    /// to tell how far it was moved since.
+    #[serde(default)]
+    pub rects: Vec<[f32; 4]>,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -106,11 +110,16 @@ pub fn carries(doc: &PdfDocument) -> bool {
 /// the document as opened: the file is left as it is). Nothing to do, and
 /// quick, for a document that carries none.
 pub fn strip(doc: &PdfDocument) -> anyhow::Result<()> {
+    strip_where(doc, &|_| true)
+}
+
+/// `strip`, on the pages (by index) `only` says.
+fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
     if !carries(doc) {
         return Ok(());
     }
     let Some(c) = parse(doc) else { return Ok(()) };
-    for mut page in doc.pages().iter() {
+    for (_, mut page) in doc.pages().iter().enumerate().filter(|(i, _)| only(*i)) {
         let ours: Vec<PdfPageAnnotationIndex> = page
             .annotations()
             .iter()
@@ -142,9 +151,11 @@ fn detach(doc: &mut PdfDocument) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `strip`, and what it carries let go: for an export about to write its own.
-pub fn remove(doc: &mut PdfDocument) -> anyhow::Result<()> {
-    strip(doc)?;
+/// `strip` on the pages `from_source` says came from the document itself
+/// (stamps on pages inserted from a copy of it have no markups to stand for
+/// them), and what it carries let go: for an export about to write its own.
+pub fn remove(doc: &mut PdfDocument, from_source: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
+    strip_where(doc, from_source)?;
     detach(doc)
 }
 
@@ -193,7 +204,8 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     }
     // Each stamp's page and bounds, by its markup's place in the list; and each such page now.
     let mut at: HashMap<usize, Vec<(usize, PdfRect)>> = HashMap::new();
-    let mut now: HashMap<usize, (crate::render::ViewToUser, u16)> = HashMap::new();
+    let mut maps: HashMap<usize, crate::render::ViewToUser> = HashMap::new();
+    let mut rotation: HashMap<usize, u16> = HashMap::new();
     for (pi, page) in doc.pages().iter().enumerate() {
         let mut found = false;
         for a in page.annotations().iter() {
@@ -202,26 +214,36 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
                 found = true;
             }
         }
+        if let Ok(r) = page.rotation() {
+            rotation.insert(pi, rotate_degrees(r));
+        }
         if found {
-            if let (Ok(m), Ok(r)) = (crate::render::ViewToUser::for_page(&page), page.rotation()) {
-                now.insert(pi, (m, rotate_degrees(r)));
+            if let Ok(m) = crate::render::ViewToUser::for_page(&page) {
+                maps.insert(pi, m);
             }
         }
     }
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
+    // How far each page has turned since (degrees), and the size it had.
+    let turned = |page: usize, pi: usize| -> Option<(i32, egui::Vec2)> {
+        let then = c.pages.get(page)?;
+        let d = (360 + *rotation.get(&pi)? as i32 - then.rotate as i32) % 360;
+        (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
+    };
     let mut out = Vec::new();
-    for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
+    // Where each exported page's stamps are now (a page copied elsewhere: more than one).
+    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (k, a) in c.annots.iter().enumerate() {
         for (pi, stamp) in at.get(&k).into_iter().flatten() {
-            let Some((m, rotate)) = now.get(pi) else { continue };
+            went.entry(a.page).or_default().insert(*pi);
+            let Some(m) = maps.get(pi).filter(|_| usable(a)) else { continue };
             let mut b = a.clone();
             // Its page turned since: turned with it, about the page as it was.
-            if let Some(then) = c.pages.get(a.page) {
-                let d = (360 + *rotate as i32 - then.rotate as i32) % 360;
-                if d != 0 {
-                    b.turn(d, egui::vec2(then.size[0], then.size[1]));
-                }
+            if let Some((d, size)) = turned(a.page, *pi) {
+                b.turn(d, size);
             }
-            let was = crate::render::stamp_bounds(&b, m);
+            // Moved since: by as far as its stamp was (a page's turn doesn't move a stamp in user space).
+            let was = c.rects.get(k).map_or_else(|| crate::render::stamp_bounds(&b, m), |r| PdfRect::new(PdfPoints::new(r[1]), PdfPoints::new(r[0]), PdfPoints::new(r[3]), PdfPoints::new(r[2])));
             let d = m.unmap(center(stamp)) - m.unmap(center(&was));
             if d.length() > 0.01 {
                 b.translate_whole(d);
@@ -230,6 +252,29 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
             out.push(b);
         }
     }
+    // Scales go where their page's stamps went. A page with no stamps can be
+    // told only while no page has gone elsewhere; otherwise its scale is let go
+    // rather than put on the wrong sheet.
+    let n = doc.pages().len() as usize;
+    let unmoved = n == c.pages.len() && went.iter().all(|(p, to)| to.len() == 1 && to.contains(p));
+    let mut scales = Vec::new();
+    for s in &c.scales {
+        let to: Vec<usize> = match went.get(&s.page) {
+            Some(to) => to.iter().copied().collect(),
+            None if unmoved && s.page < n => vec![s.page],
+            None => Vec::new(),
+        };
+        for pi in to {
+            let mut t = s.clone();
+            if let (Some((d, size)), Some(r)) = (turned(s.page, pi), t.region) {
+                let f = |p| crate::annot::turn_point(p, d, size);
+                t.region = Some(egui::Rect::from_two_pos(f(r.min), f(r.max)));
+            }
+            t.page = pi;
+            scales.push(t);
+        }
+    }
+    c.scales = scales;
     // Ids afresh (an export's needn't be unique: proposals' are their own), and
     // groups by page (a duplicated page's markups are a group of their own).
     let mut groups: HashMap<(u64, usize), u64> = HashMap::new();

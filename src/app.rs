@@ -1549,8 +1549,12 @@ impl App {
                 self.layout = s.pages;
             }
             Ok(None) => restore = true,
-            // Never autosave over a markups file we couldn't read.
-            Err(e) => why = Some(format!("saved markups unreadable ({e})")),
+            // Never autosave over a markups file we couldn't read (but an editable
+            // export's own markups are shown, read-only, as its stamps aren't drawn).
+            Err(e) => {
+                why = Some(format!("saved markups unreadable ({e})"));
+                restore = true;
+            }
         }
         self.read_only = why.is_some();
         self.read_only_why = why.unwrap_or_default();
