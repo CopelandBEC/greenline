@@ -3056,9 +3056,10 @@ impl App {
             for end in annot::End::ALL {
                 let picked = ui
                     .horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(60.0, 18.0), Sense::hover());
+                        let (r, sample) = ui.allocate_exact_size(vec2(60.0, 18.0), Sense::click());
                         paint_end_sample(ui.painter(), r.shrink2(vec2(4.0, 0.0)), end, ink);
-                        ui.selectable_label(end == shown, end.name()).clicked()
+                        sample_hover(ui, &sample);
+                        ui.selectable_label(end == shown, end.name()).clicked() || sample.clicked()
                     })
                     .inner;
                 if picked {
@@ -6444,11 +6445,12 @@ impl App {
                 last_set = Some(set.as_str());
                 let on = shown.as_ref().is_some_and(|s| *s.pattern == **h);
                 let row = ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::hover());
+                    let (r, sample) = ui.allocate_exact_size(vec2(28.0, 18.0), Sense::click());
                     paint_hatch_sample(ui.painter(), r, h, &self.textures);
-                    ui.selectable_label(on, h.name.trim())
+                    sample_hover(ui, &sample);
+                    ui.selectable_label(on, h.name.trim()).clicked() || sample.clicked()
                 });
-                if row.inner.clicked() {
+                if row.inner {
                     pick = Some(Some(h.clone()));
                 }
             }
@@ -6477,9 +6479,10 @@ impl App {
             egui::ScrollArea::vertical().id_salt("linetypes").max_height(360.0).show(ui, |ui| {
                 let row = |ui: &mut Ui, lt: Option<&LineType>, name: &str, on: bool| {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(90.0, 18.0), Sense::hover());
+                        let (r, sample) = ui.allocate_exact_size(vec2(90.0, 18.0), Sense::click());
                         paint_line_sample(ui.painter(), r, lt, ink, &self.textures);
-                        ui.selectable_label(on, name).clicked()
+                        sample_hover(ui, &sample);
+                        ui.selectable_label(on, name).clicked() || sample.clicked()
                     })
                     .inner
                 };
@@ -8634,6 +8637,13 @@ fn paint_end_sample(p: &Painter, r: Rect, end: annot::End, ink: Color32) {
     };
     a.style.end = end;
     paint_prims(p, r.min, k, &a.prims(), (1.0, 0.0), 1.0, &HashMap::new());
+}
+
+/// A pattern sample in a list answers clicks like its name: outlined under the pointer.
+fn sample_hover(ui: &Ui, sample: &egui::Response) {
+    if sample.hovered() {
+        ui.painter().rect_stroke(sample.rect, 3.0, Stroke::new(1.0, ui.visuals().widgets.hovered.bg_stroke.color), egui::StrokeKind::Inside);
+    }
 }
 
 fn paint_hatch_sample(p: &Painter, r: Rect, h: &Hatch, images: &HashMap<String, TextureHandle>) {
