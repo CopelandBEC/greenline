@@ -61,9 +61,9 @@ pub struct PageAt {
     pub to_user: Option<[f32; 6]>,
 }
 
-/// What a page is drawn with, to tell it again: each object's kind and place
-/// (inside forms too, as CAD sheets often are), a path's points, an image's
-/// stored data, a text's text. 0: drawn with nothing (a blank page).
+/// What a page is drawn with, to tell it again: each object's kind, place and
+/// clip (inside forms too, as CAD sheets often are), a path's points, an
+/// image's stored data, a text's text. 0: drawn with nothing (a blank page).
 pub fn look(page: &PdfPage) -> u64 {
     let mut bytes = Vec::new();
     for o in page.objects().iter() {
@@ -91,6 +91,21 @@ fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
     }
     if let Some(t) = o.as_text_object() {
         bytes.extend(t.text().as_bytes());
+    }
+    // What it's clipped to (CAD viewports show parts of one drawing).
+    if let Some(clip) = o.get_clip_path() {
+        for i in 0..clip.len() {
+            let Ok(path) = clip.get(i) else { continue };
+            bytes.push(0xC1);
+            for j in 0..path.len() {
+                if let Ok(seg) = path.get(j) {
+                    bytes.push(seg.segment_type() as u8);
+                    for v in [seg.x(), seg.y()] {
+                        bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
+                    }
+                }
+            }
+        }
     }
     if let Some(path) = o.as_path_object() {
         let segments = path.segments();
