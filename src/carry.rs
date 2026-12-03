@@ -232,6 +232,37 @@ pub fn detach_file(pdfium: &Pdfium, path: &Path) -> anyhow::Result<()> {
     done
 }
 
+/// Pages with scales that are still as exported (`look`): those whose look a
+/// change in place (`refresh_looks`) may bring up to date.
+pub fn unchanged_pages(doc: &PdfDocument) -> Vec<usize> {
+    let Some(c) = parse(doc) else { return Vec::new() };
+    c.pages.iter().enumerate().filter(|(pi, p)| p.look.is_some_and(|l| doc.pages().get(*pi as PdfPageIndex).is_ok_and(|pg| look(&pg) == l))).map(|(pi, _)| pi).collect()
+}
+
+/// After the drawing of `pages` (from `unchanged_pages`) was changed in place,
+/// as a smaller copy recompresses scans: their looks as they are now, so their
+/// scales still find them.
+pub fn refresh_looks(doc: &mut PdfDocument, pages: &[usize]) -> anyhow::Result<()> {
+    let Some(mut c) = parse(doc) else { return Ok(()) };
+    let mut changed = false;
+    for &pi in pages {
+        if let (Some(p), Ok(page)) = (c.pages.get_mut(pi), doc.pages().get(pi as PdfPageIndex)) {
+            let now = Some(look(&page));
+            changed |= p.look != now;
+            p.look = now;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let a = doc.attachments();
+    if let Some(i) = a.as_range().find(|&i| a.get(i).is_ok_and(|x| x.name() == MARKUPS)) {
+        doc.attachments_mut().delete_at_index(i)?;
+    }
+    doc.attachments_mut().create_attachment_from_bytes(MARKUPS, &serde_json::to_vec(&c)?)?;
+    Ok(())
+}
+
 /// Attaches `c` to `doc` (its markups each already a stamp, named by `name`
 /// for its place in the list), with the images its markups use.
 pub fn attach(doc: &mut PdfDocument, c: &Carried) -> anyhow::Result<()> {
@@ -288,11 +319,19 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     };
     let mut out = Vec::new();
-    // Where each exported page's stamps are now: a page copied elsewhere has them there too.
-    let mut went: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    // Copies of each exported page: pages that have just that page's stamps, all of them.
+    let mut held: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    let mut had: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     for (k, a) in c.annots.iter().enumerate() {
+        had.entry(a.page).or_default().insert(k);
         for (pi, _) in at.get(&k).into_iter().flatten() {
-            went.entry(a.page).or_default().insert(*pi);
+            held.entry(*pi).or_default().insert(k);
+        }
+    }
+    let mut copies: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+    for (q, ks) in &held {
+        if let Some(p) = had.iter().find(|(_, all)| *all == ks).map(|(p, _)| *p) {
+            copies.entry(p).or_default().insert(*q);
         }
     }
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
@@ -320,7 +359,7 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     // in another app (or saved over by one) is no longer told, and its scale
     // is let go rather than put on the wrong sheet.
     let mut looks: HashMap<usize, u64> = HashMap::new();
-    // `copy`: q has p's stamps, so even a blank page is told as its copy.
+    // `copy`: q has p's stamps, all of them, so even a blank page is told as its copy.
     let mut fits = |p: usize, q: usize, copy: bool| -> bool {
         let (Some(then), Some(size)) = (c.pages.get(p), sizes.get(q)) else { return false };
         let (Some(want), Some(rot)) = (then.look, rotation.get(&q)) else { return false };
@@ -332,13 +371,13 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     let n = sizes.len();
     let mut scales = Vec::new();
     for s in &c.scales {
-        // Where it was, if it's still there, and its copies (pages that have its
-        // stamps), without looking at every page of a big set; else wherever it went.
+        // Where it was, if it's still there, and its copies, without looking at
+        // every page of a big set; else wherever it went.
+        let copied = copies.get(&s.page);
         let to: Vec<usize> = if fits(s.page, s.page, false) {
-            std::iter::once(s.page).chain(went.get(&s.page).into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q, true)).collect()
+            std::iter::once(s.page).chain(copied.into_iter().flatten().copied().filter(|&q| q != s.page)).filter(|&q| fits(s.page, q, true)).collect()
         } else {
-            let copies = went.get(&s.page);
-            (0..n).filter(|&q| fits(s.page, q, copies.is_some_and(|c| c.contains(&q)))).collect()
+            (0..n).filter(|&q| fits(s.page, q, copied.is_some_and(|c| c.contains(&q)))).collect()
         };
         for pi in to {
             let mut t = s.clone();

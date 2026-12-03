@@ -1352,7 +1352,9 @@ pub fn shrink(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, 
 }
 
 /// `shrink`'s work on the document read from `src`.
-fn shrink_doc(pdfium: &Pdfium, doc: PdfDocument, src: &Path, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
+fn shrink_doc(pdfium: &Pdfium, mut doc: PdfDocument, src: &Path, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
+    // Pages an editable export's scales find by what they're drawn with, which recompressing changes.
+    let scaled = crate::carry::unchanged_pages(&doc);
     let before = std::fs::metadata(src)?.len();
     let n = doc.pages().len();
     // How many times each image's data is used: pages can share one.
@@ -1395,6 +1397,9 @@ fn shrink_doc(pdfium: &Pdfium, doc: PdfDocument, src: &Path, out: &Path, dpi: f3
         }
         page.regenerate_content()?;
         looks.push((pi as usize, look));
+    }
+    if recompressed > 0 {
+        crate::carry::refresh_looks(&mut doc, &scaled)?;
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1780,6 +1785,51 @@ pub(crate) mod tests {
         drop(doc);
         let c = carried(&f("paths_swapped.pdf"));
         assert_eq!(c.scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "a"), (0, "b")]);
+
+        // Two blank sketch pages, a stamp moved from one to the other: no scale goes along.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for _ in 0..2 {
+            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        }
+        doc.save_to_file(&f("blank.pdf")).unwrap();
+        drop(doc);
+        let sketches = [annot(0, Kind::Rect { rect }), annot(1, Kind::Rect { rect: rect.translate(vec2(0.0, 200.0)) })];
+        export(pdfium, &f("blank.pdf"), None, &f("blank_out.pdf"), &sketches, &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("blank_out.pdf"), None).unwrap();
+        let (name, bounds) = {
+            let mut page = doc.pages().get(0).unwrap();
+            let annots = page.annotations_mut();
+            let a = annots.get(0).unwrap();
+            let got = (a.name().unwrap(), a.bounds().unwrap());
+            annots.delete_annotation(a).unwrap();
+            got
+        };
+        doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
+        doc.save_to_file(&f("blank_moved.part")).unwrap();
+        drop(doc);
+        crate::pages::name_stamps(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![name])]).unwrap();
+        let c = carried(&f("blank_moved.pdf"));
+        assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(c.scales, scales, "each blank page keeps its own scale");
+
+        // A smaller copy recompresses a scan: its scale still finds it.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        let noise = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(1200, 900, |x, y| {
+            let v = (crate::sidecar::fnv(&(x * 7919 + y).to_le_bytes()) & 0xff) as u8;
+            image::Rgb([v, v / 2, 255 - v])
+        }));
+        let mut obj = PdfPageImageObject::new(&doc, &noise).unwrap();
+        obj.apply_matrix(PdfMatrix::new(400.0, 0.0, 0.0, 300.0, 0.0, 0.0)).unwrap();
+        let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(300.0))).unwrap();
+        page.objects_mut().add_image_object(obj).unwrap();
+        drop(page);
+        doc.save_to_file(&f("photo.pdf")).unwrap();
+        drop(doc);
+        let one = [scales[0].clone()];
+        export(pdfium, &f("photo.pdf"), None, &f("photo_out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &one).unwrap();
+        let shrunk = shrink(pdfium, &f("photo_out.pdf"), None, &f("photo_small.pdf"), 72.0).unwrap();
+        assert_eq!(shrunk.recompressed, 1);
+        assert_eq!(carried(&f("photo_small.pdf")).scales, one);
 
         // CAD sheets drawn inside a form each, the same size, swapped: told by what's inside.
         let mut drawn = pdfium.create_new_pdf().unwrap();
