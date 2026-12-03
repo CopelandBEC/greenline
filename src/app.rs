@@ -78,6 +78,10 @@ pub enum Tool {
     Calibrate,
     /// Drag a box round a detail that has its own scale (from the scale window).
     ScaleRegion,
+    /// Erase part of the sheet (not the markups on it): drag a box, or click out an outline.
+    Erase,
+    /// Copy part of the sheet to the clipboard as a picture: drag a box, or click out an outline.
+    Snapshot,
 }
 
 /// Polygon shares N with Polyline, taken with Shift.
@@ -96,6 +100,9 @@ const TOOLS: [(Tool, &str, Key); 13] = [
     (Tool::Length, "Length", Key::D),
     (Tool::Area, "Area", Key::E),
 ];
+
+/// Resolution snapshots are taken at.
+const SNAPSHOT_DPI: f32 = 200.0;
 
 const COLOR_KEYS: [Key; 6] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
 const TEXT_SIZES: [f32; 12] = [4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 18.0, 24.0, 32.0, 40.0, 54.0, 72.0];
@@ -633,6 +640,12 @@ pub struct App {
     clip_steps: u32,
     /// A tab dragged down onto a split-screen pane (its index, where dropped).
     tab_to_pane: Option<(usize, Pos2)>,
+    /// The last snapshot copied (its pixel size) and its size in points: a
+    /// picture that size pasted back comes in at that size.
+    grab: Option<([usize; 2], Vec2)>,
+    /// When text was last pasted (Ctrl+V with an image alone on the clipboard
+    /// gives no paste event: its key coming up then reads the image instead).
+    text_pasted: f64,
 
     library: stamps::Library,
     /// Library images as textures, by stored name; `tex_failed` ones won't load.
@@ -812,6 +825,8 @@ impl App {
             clip: None,
             clip_steps: 0,
             tab_to_pane: None,
+            grab: None,
+            text_pasted: f64::NEG_INFINITY,
             library: stamps::Library::default(),
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
@@ -2078,6 +2093,7 @@ impl App {
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
+                Resp::Snapshot(r) => self.snapshot_taken(ctx, r),
                 Resp::Created(Err(e)) => {
                     self.creating = None;
                     self.toast(format!("Could not create the document: {e}"));
@@ -3115,7 +3131,8 @@ impl App {
     fn hit(&self, page: usize, p: Pos2) -> Option<u64> {
         let tol = HIT_PX / self.zoom;
         // The box round a markup first: only the few near the pointer are measured.
-        let mut hits = self.annots.iter().rev().filter(|a| a.page == page && a.bounds().expand(tol).contains(p) && a.distance(p) <= tol);
+        // Flattened ones are part of the sheet: picked from the markup list only.
+        let mut hits = self.annots.iter().rev().filter(|a| a.page == page && !a.style.flat && a.bounds().expand(tol).contains(p) && a.distance(p) <= tol);
         // Prefer a selected one, then topmost.
         hits.clone().find(|a| self.selected.contains(&a.id)).or_else(|| hits.next()).map(|a| a.id)
     }
@@ -3492,6 +3509,35 @@ impl App {
         self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
     }
 
+    /// Ctrl+V with a picture on the clipboard (a snapshot, or from another
+    /// program): placed as an image where the pointer is. A snapshot comes in
+    /// at its own size; anything else as if at 150 dpi.
+    fn paste_picture(&mut self, at: Option<Pos2>) {
+        if let Some(p) = at {
+            self.activate_pane_at(p);
+        }
+        let target = at.filter(|s| self.canvas.contains(*s)).and_then(|s| self.page_at(s).map(|pg| (pg, self.screen_to_page(pg, s))));
+        let (tx, grab, epoch) = (self.pictures.0.clone(), self.grab, self.picture_epoch);
+        if self.tool != Tool::Select {
+            self.set_tool(Tool::Select);
+        }
+        self.pictures_in_flight += 1;
+        std::thread::spawn(move || {
+            let got = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|e| match e {
+                arboard::Error::ContentNotAvailable => "nothing to paste: copy markups, text or a picture first".to_string(),
+                e => e.to_string(),
+            });
+            let stored = got.and_then(|img| {
+                let size = [img.width, img.height];
+                let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
+                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi).
+                let px = grab.filter(|g| g.0 == size).map_or(px, |g| g.1 / 72.0 * 150.0);
+                Ok((image, name, px))
+            });
+            tx.send((stored, target, epoch)).ok();
+        });
+    }
+
     /// Ctrl+Shift+V: markups copied here go back where they were on their page,
     /// onto the page under the pointer (else the one in view); copied from
     /// several pages, each onto its own. Text from elsewhere pastes as with Ctrl+V.
@@ -3651,6 +3697,15 @@ impl App {
             ui.separator();
             self.stack_buttons(ui);
             ui.separator();
+            let (flat, live) = self.selected.iter().filter_map(|&id| self.find(id)).fold((0, 0), |(f, l), a| if a.style.flat { (f + 1, l) } else { (f, l + 1) });
+            if live > 0 && ui.button("Flatten").on_hover_text("Make it part of the sheet: drawn under the other markups, no longer picked on the sheet, erasable, and in snapshots (the PDF itself is still untouched)").clicked() {
+                self.set_flat(true);
+                ui.close();
+            }
+            if flat > 0 && ui.button("Unflatten").on_hover_text("A markup again, over the sheet").clicked() {
+                self.set_flat(false);
+                ui.close();
+            }
             if self.selected.len() > 1 && ui.add(egui::Button::new("Group").shortcut_text("Ctrl+G")).clicked() {
                 self.group_selected();
                 ui.close();
@@ -3670,6 +3725,25 @@ impl App {
                 _ => {}
             }
         });
+    }
+
+    /// Flattens the selected markups into the sheet, or makes them markups again
+    /// (erased areas stay as they are). One undo step.
+    fn set_flat(&mut self, flat: bool) {
+        let n = self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.style.flat != flat && !a.style.erase).count();
+        if n == 0 {
+            return;
+        }
+        self.edit_selected(|a| {
+            if !a.style.erase {
+                a.style.flat = flat;
+            }
+        });
+        if flat {
+            // Part of the sheet now: not picked there.
+            self.selected.clear();
+            self.toast(format!("Flattened {n} markup{} into the sheet · Ctrl+Z to undo", if n == 1 { "" } else { "s" }));
+        }
     }
 
     /// Bring to front, forward, backward, send to back: for the Arrange and right-click menus.
@@ -3814,13 +3888,16 @@ impl App {
         }
         // Copy, cut and paste come as events of their own (not key presses).
         if !self.overview && !self.pages.is_empty() {
-            let (events, at) = ctx.input(|i| (i.events.clone(), i.pointer.hover_pos()));
+            let (events, at, now) = ctx.input(|i| (i.events.clone(), i.pointer.hover_pos(), i.time));
             for e in events {
                 match e {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
+                    // Ctrl+V with a picture alone on the clipboard: no paste event, but its key coming up.
+                    egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } if modifiers.command && now - self.text_pasted > 1.0 => self.paste_picture(at),
                     // Ctrl+Shift+V: in place, where they were copied from.
                     egui::Event::Paste(text) => {
+                        self.text_pasted = now;
                         if ctx.input(|i| i.modifiers.shift) {
                             self.paste_in_place(text, at);
                         } else {
@@ -3875,7 +3952,7 @@ impl App {
             if pressed(Key::A) && !self.pages.is_empty() && !self.overview {
                 let page = self.current_page();
                 self.set_tool(Tool::Select);
-                self.selected = self.annots.iter().filter(|a| a.page == page).map(|a| a.id).collect();
+                self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
             }
             if pressed(Key::Num0) {
                 self.fit_width();
@@ -4296,7 +4373,7 @@ impl App {
             }
             Drag::Marquee { page, start, cur } => {
                 let r = Rect::from_two_pos(start, cur);
-                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && a.touches(r)).map(|a| a.id).collect();
+                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && a.touches(r)).map(|a| a.id).collect();
                 for id in hits {
                     self.select_more(self.with_group(id, false));
                 }
@@ -4324,7 +4401,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
             self.measure_point(page, p, double, mods.shift);
             return;
         }
@@ -4466,7 +4543,7 @@ impl App {
         } else {
             bounds.clamp(end)
         };
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon) {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
             self.create_measure(page, start, end);
             return;
         }
@@ -4510,7 +4587,7 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -4540,7 +4617,7 @@ impl App {
     fn measure_point(&mut self, page: usize, p: Pos2, double: bool, shift: bool) {
         let p = Rect::from_min_size(Pos2::ZERO, self.pages[page]).clamp(p);
         let tol = HIT_PX / self.zoom;
-        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon), self.tool == Tool::Calibrate);
+        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), self.tool == Tool::Calibrate);
         let Some((pg, pts)) = &mut self.building else {
             self.building = Some((page, vec![p]));
             if !calibrating {
@@ -4604,6 +4681,13 @@ impl App {
             }
             Tool::Polygon if pts.len() >= 3 => self.add_poly(page, pts, true),
             Tool::Polygon => self.toast("A polygon needs at least three points".into()),
+            Tool::Erase | Tool::Snapshot if pts.len() >= 3 && measure::not_simple(&pts) => {
+                self.building = Some((page, pts));
+                self.toast("The outline crosses itself: Backspace to take back a point, or Esc to drop it".into());
+            }
+            Tool::Erase if pts.len() >= 3 => self.add_erase(page, pts),
+            Tool::Snapshot if pts.len() >= 3 => self.take_snapshot(page, pts),
+            Tool::Erase | Tool::Snapshot => self.toast("An outline needs at least three points".into()),
             _ => {}
         }
     }
@@ -4637,6 +4721,16 @@ impl App {
                     self.add_poly(page, annot::rect_pts(r), true);
                 }
             }
+            Tool::Erase | Tool::Snapshot => {
+                let r = Rect::from_two_pos(start, end);
+                if r.width().min(r.height()) * self.zoom >= 3.0 {
+                    if self.tool == Tool::Erase {
+                        self.add_erase(page, annot::rect_pts(r));
+                    } else {
+                        self.take_snapshot(page, annot::rect_pts(r));
+                    }
+                }
+            }
             Tool::Calibrate => self.set_calibration(page, start, squared),
             Tool::ScaleRegion => {
                 // A calibration line drawn before belongs to the whole page it's on, not this region.
@@ -4653,12 +4747,45 @@ impl App {
     /// Whether a click at `p` would close the outline being clicked out `pts`:
     /// back on its first point, for an area, polygon or polyline of three points or more.
     fn closes_on(&self, pts: &[Pos2], p: Pos2) -> bool {
-        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
+        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline | Tool::Erase | Tool::Snapshot) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
     }
 
     /// Whether the tool clicks out a polyline or polygon (rather than a measurement).
     fn outlining(&self) -> bool {
-        matches!(self.tool, Tool::Polyline | Tool::Polygon)
+        matches!(self.tool, Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot)
+    }
+
+    /// Erases the part of page `page` inside `pts`: paper white over the sheet
+    /// and its flattened markups, under the rest (a flattened markup of its own).
+    fn add_erase(&mut self, page: usize, pts: Vec<Pos2>) {
+        self.snapshot();
+        let id = self.add(page, Kind::Poly { pts, closed: true });
+        if let Some(a) = self.find_mut(id) {
+            a.style = Style { erase: true, flat: true, ..Style::default() };
+        }
+        self.selected.clear();
+        self.toast("Erased from the sheet (markups stay) · Ctrl+Z to undo".into());
+    }
+
+    /// Asks for a picture of the part of page `page` inside `pts` (the sheet
+    /// and its flattened markups), for the clipboard.
+    fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>) {
+        let Some(w) = &self.worker else { return };
+        let flat: Vec<Annot> = self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect();
+        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat });
+        self.toast("Taking the snapshot…".into());
+    }
+
+    /// A snapshot came back: onto the clipboard, and kept to know it when pasted.
+    fn snapshot_taken(&mut self, ctx: &egui::Context, r: Result<(egui::ColorImage, Vec2), String>) {
+        match r {
+            Ok((image, size)) => {
+                self.grab = Some((image.size, size));
+                ctx.copy_image(image);
+                self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+            }
+            Err(e) => self.toast(format!("Couldn't take the snapshot: {e}")),
+        }
     }
 
     fn add_poly(&mut self, page: usize, pts: Vec<Pos2>, closed: bool) {
@@ -5457,9 +5584,17 @@ impl App {
             // drawn wider than their width when zoomed far out: markups wholly
             // outside it aren't drawn at all.
             let shown = Rect::from_min_max(self.screen_to_page(i, self.canvas.min), self.screen_to_page(i, self.canvas.max)).expand(4.0 / self.zoom);
-            for a in self.annots.iter().filter(|a| a.page == i) {
+            // Flattened markups and erased areas first: part of the sheet, so kept on it.
+            let sheet = Rect::from_min_max(self.page_to_screen(i, Pos2::ZERO), self.page_to_screen(i, self.pages[i].to_pos2()));
+            let on_sheet = pp.with_clip_rect(sheet.intersect(self.canvas));
+            let on_page = self.annots.iter().filter(|a| a.page == i);
+            for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
                 let g = a.geom();
                 if !g.bounds.intersects(shown) {
+                    continue;
+                }
+                if a.style.flat {
+                    paint_prims(&on_sheet, self.page_to_screen(i, Pos2::ZERO), self.zoom, &g.prims, k, 1.0, &self.textures);
                     continue;
                 }
                 if Some(a.id) == self.editing && !self.inactive {
@@ -5494,7 +5629,7 @@ impl App {
                     };
                     let preview = self.preview_kind(*start, cur);
                     if let Some(kind) = preview {
-                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion) { [0, 150, 255] } else { self.color() };
+                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                         let mut a = self.sketch(i, color, kind);
                         measure::relabel(std::slice::from_mut(&mut a), &self.scales, self.prefs.units);
                         paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
@@ -5537,7 +5672,7 @@ impl App {
                     }
                 }
                 let calibrating = self.tool == Tool::Calibrate;
-                let color = if calibrating { [0, 150, 255] } else { self.color() };
+                let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                 let kind = if self.outlining() {
                     Kind::Poly { pts: pts.clone(), closed: (self.tool == Tool::Polygon || closing) && pts.len() >= 3 }
                 } else {
@@ -5657,7 +5792,7 @@ impl App {
             Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), size },
             Tool::Calibrate => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
-            Tool::Polygon => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
+            Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
             Tool::ScaleRegion => Kind::Rect { rect },
             Tool::Select | Tool::Pen => return None,
         })
@@ -5831,6 +5966,8 @@ impl App {
             let label = match self.tool {
                 Tool::Calibrate => "Calibrate",
                 Tool::ScaleRegion => "Scale region",
+                Tool::Erase => "Erase",
+                Tool::Snapshot => "Snapshot",
                 t => TOOLS.iter().find(|(x, ..)| *x == t).map_or("Select", |(_, label, _)| *label),
             };
             ui.menu_button(format!("{label} ⏷"), |ui| {
@@ -5843,6 +5980,15 @@ impl App {
                         self.set_tool(t);
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui.selectable_label(self.tool == Tool::Erase, "Erase").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
+                    self.set_tool(Tool::Erase);
+                    ui.close();
+                }
+                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
+                    self.set_tool(Tool::Snapshot);
+                    ui.close();
                 }
                 ui.separator();
                 if ui.add_enabled(!self.pages.is_empty(), egui::Button::new("Insert image…   (Shift+I)")).on_hover_text("A photo or sketch as a markup (or drop a PNG/JPEG on a sheet)").clicked() {
@@ -9732,6 +9878,34 @@ mod tests {
         drag(&mut app, from, to, shift);
         let Kind::Rect { rect } = app.annots[0].kind else { panic!() };
         assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 300.0)));
+    }
+
+    #[test]
+    fn flattened_markups_and_erasing_are_part_of_the_sheet() {
+        let mut app = app();
+        let a = rect(&mut app, 100.0, 100.0);
+        let b = rect(&mut app, 300.0, 300.0);
+        app.selected = vec![a];
+        app.set_flat(true);
+        assert!(app.find(a).unwrap().style.flat);
+        assert!(app.selected.is_empty());
+        // Not picked on the sheet, by click, box or Ctrl+A.
+        app.click(pos2(100.0, 150.0), false, PLAIN);
+        assert!(app.selected.is_empty());
+        drag(&mut app, pos2(50.0, 50.0), pos2(500.0, 500.0), PLAIN);
+        assert_eq!(app.selected, vec![b]);
+        // Erasing: a box dragged with the tool, flattened, paper white, not selected.
+        app.set_tool(Tool::Erase);
+        drag(&mut app, pos2(90.0, 90.0), pos2(150.0, 150.0), PLAIN);
+        let e = app.annots.last().unwrap();
+        assert!(e.style.erase && e.style.flat && e.kind_name() == "Erased area");
+        assert!(matches!(e.prims()[..], [Prim::Fill { color: annot::WHITE, alpha: 255, .. }]));
+        // Undone, and unflattened from the list (picked there).
+        app.undo();
+        assert!(!app.annots.last().unwrap().style.erase);
+        app.selected = vec![a];
+        app.set_flat(false);
+        assert!(!app.find(a).unwrap().style.flat);
     }
 
     #[test]

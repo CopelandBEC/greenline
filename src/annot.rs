@@ -72,6 +72,15 @@ pub struct Style {
     /// How a callout's leaders and an arrow end at their tips.
     #[serde(skip_serializing_if = "is_default")]
     pub end: End,
+    /// Flattened: part of the sheet now (drawn under the other markups, not
+    /// picked on the sheet, taken by a snapshot, painted over by erasing).
+    /// The source PDF is still never changed.
+    #[serde(skip_serializing_if = "is_false")]
+    pub flat: bool,
+    /// An erased area of the sheet (a closed outline, flattened): paper white,
+    /// over the sheet and the flattened markups under it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub erase: bool,
 }
 
 /// The end of a callout leader or an arrow, at its tip.
@@ -585,6 +594,9 @@ impl Annot {
     }
 
     pub fn kind_name(&self) -> &'static str {
+        if self.style.erase {
+            return "Erased area";
+        }
         match self.kind {
             Kind::Callout { .. } => "Callout",
             Kind::Text { .. } => "Text",
@@ -724,6 +736,7 @@ impl Annot {
         s.runs.hash(&mut h);
         (s.align, s.valign).hash(&mut h);
         s.box_h.map(f32::to_bits).hash(&mut h);
+        (s.end, s.erase).hash(&mut h);
         h.finish()
     }
 
@@ -907,6 +920,12 @@ impl Annot {
     }
 
     pub fn prims(&self) -> Vec<Prim> {
+        if self.style.erase {
+            return match &self.kind {
+                Kind::Poly { pts, .. } if pts.len() >= 3 => vec![Prim::Fill { pts: pts.clone(), color: WHITE, alpha: 255, outline: None }],
+                _ => Vec::new(),
+            };
+        }
         let mut out = self.shape_prims();
         if let Some(lt) = self.style.line.as_deref().filter(|_| self.takes_line_type()) {
             out = out

@@ -121,6 +121,16 @@ pub fn store_picture(src: &Path) -> anyhow::Result<(String, String, Vec2)> {
     Ok((image, name, vec2(p.w as f32, p.h as f32)))
 }
 
+/// A picture from the clipboard (RGBA rows), stored like `store_picture`.
+pub fn store_pasted(size: [usize; 2], rgba: &[u8]) -> anyhow::Result<(String, String, Vec2)> {
+    let img = RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba.to_vec()).ok_or_else(|| anyhow::anyhow!("the clipboard's picture is malformed"))?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png)?;
+    let p = prepare(png.get_ref(), false)?;
+    let image = store(&p)?;
+    Ok((image, "Pasted picture".into(), vec2(p.w as f32, p.h as f32)))
+}
+
 /// Whether `p` looks like an image Greenline can place (by extension).
 pub fn is_picture(p: &Path) -> bool {
     p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "png" | "jpg" | "jpeg"))

@@ -993,6 +993,7 @@ name = "greenline"
 version = "2.1.0-rc.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "chrono",
  "dunce",
  "eframe",
