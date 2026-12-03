@@ -1,6 +1,6 @@
-Greenline 2.1.0-rc.1 — fast PDF markup for drawing, spec and deck review. A release candidate: please try it and report anything off before 2.1.0.
+Greenline 2.1.0 — fast PDF markup for drawing, spec and deck review.
 
-**Install (Windows 10/11, 64-bit):** download `Greenline-2.1.0-rc.1-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
+**Install (Windows 10/11, 64-bit):** download `Greenline-2.1.0-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 Because the installer isn't code-signed yet, Windows may show "Windows protected your PC": click **More info → Run anyway**.
 
 **New in 2.1**
