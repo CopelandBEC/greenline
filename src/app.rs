@@ -2736,9 +2736,10 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
-        let tab_gen = self.tabs[i].parked.as_ref().map(|p| p.generation).or(self.tabs[i].view_of.as_ref().map(|v| v.0));
+        // The tab whose document the other side shows (not another view of it, a page tab:
+        // that one goes where its document is, taking that side's view as switching to it does).
         let shown_here = i == self.cur_tab;
-        let shown_there = tab_gen.is_some_and(|g| self.other.as_ref().is_some_and(|p| p.doc == Some(g)));
+        let shown_there = self.tabs[i].parked.as_ref().is_some_and(|p| self.other.as_ref().is_some_and(|o| o.doc == Some(p.generation)));
         if shown_here || shown_there {
             if shown_here == on_other {
                 self.active_left = !self.active_left;
@@ -3942,6 +3943,8 @@ impl App {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
                     egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_key.0 = true,
+                    // Shift+Insert (Windows) pastes text too: what it pasted isn't a Ctrl+V's.
+                    egui::Event::Key { key: Key::Insert, pressed: false, .. } => self.v_key = (false, false),
                     // Ctrl+V with a picture alone on the clipboard: no paste event, only its key coming up
                     // (whichever of Ctrl and V comes up first).
                     egui::Event::Key { key: Key::V, pressed: false, .. } => {
@@ -10341,6 +10344,10 @@ mod tests {
         assert_eq!(frame(&mut app, vec![egui::Event::Paste("note".into())]), 0);
         assert_eq!(frame(&mut app, vec![key(false, true)]), 0);
         // And a picture straight after it still pastes.
+        assert_eq!(frame(&mut app, vec![key(false, true)]), 1);
+        // Text pasted with Shift+Insert doesn't hold off the next picture.
+        let insert_up = egui::Event::Key { key: Key::Insert, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::SHIFT };
+        assert_eq!(frame(&mut app, vec![egui::Event::Paste("note".into()), insert_up]), 0);
         assert_eq!(frame(&mut app, vec![key(false, true)]), 1);
     }
 
