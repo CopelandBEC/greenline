@@ -98,17 +98,35 @@ impl Library {
 /// Writes a prepared image into the store (once) and returns its stored name.
 fn store(p: &Prepared) -> anyhow::Result<String> {
     let image = format!("{:016x}.{}", crate::sidecar::fnv(&p.bytes), p.ext);
-    let dest = images_dir().join(&image);
+    put(&image, &p.bytes)?;
+    Ok(image)
+}
+
+/// Takes in a stored image under its name `image` from elsewhere (an editable
+/// export carries the ones it uses): kept only if `bytes` are what the name
+/// says, so a file can't put a different picture under a seal's name.
+pub fn keep(image: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let ext = if image.ends_with(".png") { "png" } else { "jpg" };
+    if path(image).is_none() || image != format!("{:016x}.{ext}", crate::sidecar::fnv(bytes)) {
+        anyhow::bail!("image {image:?} doesn't match its contents");
+    }
+    put(image, bytes)
+}
+
+/// Writes `bytes` into the store as `image` unless it's there already.
+fn put(image: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let ext = image.rsplit('.').next().unwrap_or("png");
+    let dest = images_dir().join(image);
     if !dest.exists() {
         std::fs::create_dir_all(images_dir())?;
         // Unique per import: several may store the same image at once (threads).
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = dest.with_extension(format!("{}.{}-{seq}.tmp", p.ext, std::process::id()));
-        std::fs::write(&tmp, &p.bytes)?;
+        let tmp = dest.with_extension(format!("{ext}.{}-{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, &dest)?;
     }
-    Ok(image)
+    Ok(())
 }
 
 /// A photo or sketch placed as a markup: stored as it is (no background knocked

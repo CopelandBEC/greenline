@@ -237,3 +237,35 @@ fn guide_and_help_print_text() {
     assert!(env.fails(&["frobnicate"]).contains("unknown command"));
     assert!(env.fails(&["info", "/no/such.pdf"]).contains("no/such.pdf"));
 }
+
+/// An editable export carries its markups: the command line reads them from
+/// the exported file alone, with its stamps' images, in a data folder that has
+/// never seen either (as on a colleague's machine).
+#[test]
+fn an_editable_export_carries_its_markups() {
+    use greenline::annot::{Annot, Kind};
+    let env = Env::new("carry", true);
+    let data = env.dir.join("data").join(if cfg!(windows) { "Greenline" } else { "greenline" });
+    std::fs::create_dir_all(data.join("images")).unwrap();
+    // A seal in the library, and the sheet's markups file using it.
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let seal = format!("{:016x}.png", greenline::sidecar::fnv(&png));
+    std::fs::write(data.join("images").join(&seal), &png).unwrap();
+    let rect = egui::Rect::from_min_max(egui::pos2(400.0, 300.0), egui::pos2(472.0, 372.0));
+    let a = |id, kind| Annot { id, page: 0, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style: Default::default() };
+    let annots = vec![a(1, Kind::Cloud { rect: rect.translate(egui::vec2(-300.0, -200.0)) }), a(2, Kind::Image { rect, image: seal.clone(), name: "Seal".into() })];
+    let canon = dunce::canonicalize(&env.pdf).unwrap();
+    let file = data.join(format!("sheet-{:016x}.json", greenline::sidecar::fnv(canon.as_os_str().as_encoded_bytes())));
+    std::fs::write(&file, serde_json::to_vec(&serde_json::json!({ "pdf": canon, "annots": annots })).unwrap()).unwrap();
+    assert_eq!(env.run(&["list", env.pdf()])["count"], 2);
+
+    let out = env.dir.join("copied.pdf");
+    env.run(&["export", env.pdf(), "--editable", "--out", out.to_str().unwrap()]);
+    // Elsewhere: no markups file for it, no seal in the library.
+    std::fs::remove_dir_all(&data).unwrap();
+    let listed = env.run(&["list", out.to_str().unwrap()]);
+    assert_eq!(listed["count"], 2, "{listed}");
+    assert!(data.join("images").join(&seal).exists(), "the seal came along");
+}

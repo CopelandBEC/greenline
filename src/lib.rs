@@ -3,6 +3,7 @@
 
 pub mod annot;
 pub mod app;
+pub mod carry;
 pub mod cli;
 pub mod fonts;
 pub mod instance;

@@ -25,8 +25,8 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
 
     w.send(Req::Create { path: pdf.clone(), size: vec2(1224.0, 792.0), pages: 3 });
     assert!(matches!(next(&w), Resp::Created(Ok(_))));
-    w.send(Req::Open { generation: 1, path: pdf.clone(), layout: None });
-    let Resp::Opened { generation: 1, pages, source: 3 } = next(&w) else { panic!("opened") };
+    w.send(Req::Open { generation: 1, path: pdf.clone(), layout: None, restore: false });
+    let Resp::Opened { generation: 1, pages, source: 3, .. } = next(&w) else { panic!("opened") };
     assert_eq!(pages, vec![vec2(1224.0, 792.0); 3]);
 
     // A whole-page render of a page whose thumbnail is wanted and missing: the
@@ -95,6 +95,22 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let Resp::Rendered { generation: 2, image, .. } = next(&w) else { panic!("the old generation's render is dropped") };
     assert_eq!(image.size, [100, 50]);
 
+    // An editable export opened with nothing saved for it: its markups come
+    // back, and its page shows without the stamps (the app draws the markups).
+    let out = dir.join("editable.pdf");
+    let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 200.0));
+    let annot = greenline::annot::Annot { id: 1, page: 0, color: [255, 0, 0], width: 2.0, kind: greenline::annot::Kind::Highlight { rect }, wrap_w: None, group: None, style: Default::default() };
+    w.send(Req::Export { src: pdf.clone(), layout: None, out: out.clone(), annots: vec![annot], mode: greenline::render::ExportMode::Editable, author: "test".into(), scales: Vec::new() });
+    assert!(matches!(next(&w), Resp::Exported(Ok(_))));
+    w.send(Req::Open { generation: 3, path: out.clone(), layout: None, restore: true });
+    let Resp::Opened { generation: 3, carried: Some(c), .. } = next(&w) else { panic!("opened with its markups") };
+    assert_eq!(c.annots.len(), 1);
+    w.keep.lock().unwrap().base.insert((7, 0));
+    w.send(Req::Render { generation: 3, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [1224, 792], layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
+    let Resp::Rendered { generation: 3, image, .. } = next(&w) else { panic!("the export's page") };
+    assert!(image.pixels.iter().all(|c| *c == egui::Color32::WHITE), "the stamp is left out");
+
     w.send(Req::Close { generation: 2 });
+    w.send(Req::Close { generation: 3 });
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -1,4 +1,5 @@
 use crate::annot::{self, Annot, Fill, Kind, Prim, Rgb, Style, COLORS, WHITE};
+use crate::carry;
 use crate::patterns::{self, Hatch, HatchFill, LineType};
 use std::sync::Arc;
 use crate::measure::{self, Scale, Units};
@@ -1537,6 +1538,8 @@ impl App {
             Ok(None) => why = Some("open in another Greenline window".to_string()),
             Err(e) => why = Some(format!("could not lock markups file ({e})")),
         }
+        // No markups of its own yet: an editable export brings back those it carries.
+        let mut restore = false;
         match sidecar::load(&path) {
             Ok(Some(s)) => {
                 self.next_id = first_free_id(&s.annots, &s.accepted);
@@ -1545,15 +1548,19 @@ impl App {
                 self.accepted = s.accepted;
                 self.layout = s.pages;
             }
-            Ok(None) => {}
-            // Never autosave over a markups file we couldn't read.
-            Err(e) => why = Some(format!("saved markups unreadable ({e})")),
+            Ok(None) => restore = true,
+            // Never autosave over a markups file we couldn't read (but an editable
+            // export's own markups are shown, read-only, as its stamps aren't drawn).
+            Err(e) => {
+                why = Some(format!("saved markups unreadable ({e})"));
+                restore = true;
+            }
         }
         self.read_only = why.is_some();
         self.read_only_why = why.unwrap_or_default();
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
-        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone() });
+        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), restore });
         self.props = Proposals::default();
         self.props_path = Some(proposals::file_for(&path));
         self.markups_file = Some(sidecar::file_for(&path));
@@ -1564,12 +1571,17 @@ impl App {
         self.status = "Opening…".into();
     }
 
-    fn on_opened(&mut self, ctx: &egui::Context, pages: Vec<Vec2>, source: usize) {
+    fn on_opened(&mut self, ctx: &egui::Context, pages: Vec<Vec2>, source: usize, carried: Option<carry::Carried>) {
         // Pages a reissued set has gained since it was arranged were added at the end.
         if let Some(l) = &mut self.layout {
             if l.fit(source) && !self.read_only {
                 self.dirty = true;
             }
+        }
+        // An editable export's markups, back as markups and saved as this file's own
+        // (shown, not saved, when another window has it: their stamps aren't drawn).
+        if let Some(c) = carried {
+            self.dirty |= take_carried(c, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted) > 0 && !self.read_only;
         }
         (self.page_y, self.doc_w, self.doc_h) = layout(&pages);
         self.pages = pages;
@@ -1760,7 +1772,7 @@ impl App {
         }
         let (Some(w), Some(src)) = (&self.worker, &self.path) else { return };
         let annots: Vec<Annot> = self.annots.iter().filter(|a| a.text_size().is_none() || !text_of(a).trim().is_empty()).cloned().collect();
-        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), out, annots, mode, author });
+        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), out, annots, mode, author, scales: self.scales.clone() });
         self.status = "Exporting…".into();
         self.status_until = f64::INFINITY;
     }
@@ -2072,12 +2084,15 @@ impl App {
         let msgs: Vec<Resp> = w.rx.try_iter().collect();
         for m in msgs {
             match m {
-                Resp::Opened { generation, pages, source } if generation == self.generation => self.on_opened(ctx, pages, source),
+                Resp::Opened { generation, pages, source, carried } if generation == self.generation => self.on_opened(ctx, pages, source, carried),
                 // A document that finished loading after its tab went to the background.
-                Resp::Opened { generation, pages, source } => {
+                Resp::Opened { generation, pages, source, carried } => {
                     if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
                         if let Some(l) = &mut p.layout {
                             p.dirty |= l.fit(source) && !p.read_only;
+                        }
+                        if let Some(c) = carried {
+                            p.dirty |= take_carried(c, &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted) > 0 && !p.read_only;
                         }
                         (p.page_y, p.doc_w, p.doc_h) = layout(&pages);
                         p.pages = pages;
@@ -8800,6 +8815,18 @@ fn note_of(a: &Annot) -> &str {
 
 /// The first markup id after every markup's and every accept receipt's (an
 /// undone accept's id must not come back for something else).
+/// Takes in the markups an opened editable export carries, if the document has
+/// none yet (they'd be twice over otherwise). Returns how many came in.
+fn take_carried(c: carry::Carried, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String]) -> usize {
+    if !annots.is_empty() || !scales.is_empty() || c.annots.is_empty() && c.scales.is_empty() {
+        return 0;
+    }
+    *annots = c.annots;
+    *scales = c.scales;
+    *next_id = first_free_id(annots, accepted);
+    annots.len().max(1)
+}
+
 fn first_free_id(annots: &[Annot], accepted: &[String]) -> u64 {
     let receipts = accepted.iter().filter_map(|k| k.rsplit_once(':').and_then(|(_, n)| n.parse::<u64>().ok()));
     annots.iter().map(|a| a.id).chain(receipts).max().map_or(1, |m| m + 1)
