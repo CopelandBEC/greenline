@@ -9,6 +9,7 @@ pub mod fonts;
 pub mod instance;
 pub mod mcp;
 pub mod measure;
+pub mod native;
 pub mod ops;
 pub mod pages;
 pub mod patterns;

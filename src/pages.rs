@@ -588,44 +588,6 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
     Ok(())
 }
 
-/// Copies the PDF at `src` to `out` with the last annotations of pages named:
-/// for each `(page, names)`, the page's last `names.len()` annotations (an
-/// export's stamps, just added) get those names (`/NM`) in order.
-pub fn name_stamps(src: &Path, out: &Path, stamps: &[(usize, Vec<String>)]) -> anyhow::Result<()> {
-    let b: &dyn PdfiumLibraryBindings = RAW.get().map(|b| b.as_ref()).ok_or_else(|| anyhow::anyhow!("PDFium isn't loaded"))?;
-    let doc = raw_open(b, src).ok_or_else(|| anyhow::anyhow!("{}: couldn't read it", src.display()))?;
-    for (pi, names) in stamps {
-        let page = unsafe { b.FPDF_LoadPage(doc.1, *pi as std::ffi::c_int) };
-        if page.is_null() {
-            anyhow::bail!("couldn't name the stamps on page {}", pi + 1);
-        }
-        let count = unsafe { b.FPDFPage_GetAnnotCount(page) }.max(0) as usize;
-        let first = count.saturating_sub(names.len());
-        let mut ok = count >= names.len();
-        for (k, name) in names.iter().enumerate().take(count - first) {
-            let annot = unsafe { b.FPDFPage_GetAnnot(page, (first + k) as std::ffi::c_int) };
-            if annot.is_null() {
-                ok = false;
-                continue;
-            }
-            ok &= b.is_true(unsafe { b.FPDFAnnot_SetStringValue_str(annot, "NM", name) });
-            unsafe { b.FPDFPage_CloseAnnot(annot) };
-        }
-        unsafe { b.FPDF_ClosePage(page) };
-        if !ok {
-            anyhow::bail!("couldn't name the stamps on page {}", pi + 1);
-        }
-    }
-    let mut sink = Box::new(Sink { write: FPDF_FILEWRITE { version: 1, WriteBlock: Some(write_block) }, out: std::io::BufWriter::new(std::fs::File::create(out)?), failed: false });
-    let saved = b.is_true(unsafe { b.FPDF_SaveAsCopy(doc.1, &mut sink.write, 0) });
-    let flushed = std::io::Write::flush(&mut sink.out);
-    if !saved || sink.failed {
-        anyhow::bail!("couldn't write {}", out.display());
-    }
-    flushed?;
-    Ok(())
-}
-
 /// Indices into `v` of a longest strictly increasing subsequence.
 fn increasing(v: &[usize]) -> Vec<usize> {
     // tails[k]: index of the smallest last value of a run of length k+1.
