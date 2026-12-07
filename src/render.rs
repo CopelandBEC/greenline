@@ -1124,9 +1124,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         stamps.push((pi, Vec::new()));
                     }
                     let finishes = &mut stamps.last_mut().unwrap().1;
-                    let first = finishes.len();
+                    let parts = crate::native::parts(a);
+                    // Where the first part goes: last, over the rest.
+                    let first = finishes.len() + parts.len() - 1;
                     // Each part a stamp drawn from its prims, made native once saved.
-                    for (k, part) in crate::native::parts(a).iter().enumerate() {
+                    for (k, part) in parts.iter().enumerate().rev() {
                         let bounds = stamp_bounds(part, &m);
                         let mut stamp = page.annotations_mut().create_stamp_annotation()?;
                         stamp.set_bounds(bounds)?;
@@ -1579,7 +1581,7 @@ pub(crate) mod tests {
             text.style.fill = Some(crate::annot::Fill { color: [255, 240, 160], alpha: 255 });
             text.style.runs = vec![crate::annot::Run { len: 4, fmt: crate::annot::Fmt { bold: true, ..Default::default() } }];
             annots.push(text);
-            let mut callout = annot(page, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Flashing".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0), pos2(200.0, 540.0)] });
+            let mut callout = annot(page, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Flashing".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0), pos2(200.0, 540.0), pos2(20.0, 270.0)] });
             callout.style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
             callout.style.end = crate::annot::End::OpenArrow;
             annots.push(callout);
@@ -1612,12 +1614,14 @@ pub(crate) mod tests {
             let page_id = pages[&(page as u32 + 1)];
             let refs: Vec<lopdf::ObjectId> = lo.get_dictionary(page_id).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| o.as_reference().expect("an object of its own")).collect();
             let dicts: Vec<&lopdf::Dictionary> = refs.iter().map(|&r| lo.get_dictionary(r).unwrap()).collect();
-            assert_eq!(dicts.iter().map(|d| s(d, "Subtype")).collect::<Vec<_>>(), ["FreeText", "FreeText", "Line", "Line"]);
+            // The callout's extra leaders first, under it (the third crosses its box).
+            assert_eq!(dicts.iter().map(|d| s(d, "Subtype")).collect::<Vec<_>>(), ["FreeText", "Line", "Line", "Line", "FreeText"]);
             assert!(dicts.iter().all(|d| d.get(b"AP").is_ok() && d.get(b"P").unwrap().as_reference().unwrap() == page_id));
             let names: Vec<String> = dicts.iter().map(|d| s(d, "NM")).collect();
             let k = 2 * page;
-            assert!(names[0].ends_with(&format!(":{k}")) && names[1].ends_with(&format!(":{}", k + 1)) && names[2].ends_with(&format!(":{}.1", k + 1)) && names[3].ends_with(&format!(":{}.2", k + 1)), "{names:?}");
-            let (text, callout) = (dicts[0], dicts[1]);
+            let want = [format!(":{k}"), format!(":{}.3", k + 1), format!(":{}.2", k + 1), format!(":{}.1", k + 1), format!(":{}", k + 1)];
+            assert!(names.iter().zip(&want).all(|(n, w)| n.ends_with(w.as_str())), "{names:?}");
+            let (text, callout) = (dicts[0], dicts[4]);
             assert!(text.get(b"IT").is_err() && s(callout, "IT") == "FreeTextCallout");
             assert_eq!(s(text, "Contents"), "Seal joints & laps\n<typ.>");
             let rc = s(text, "RC");
@@ -1643,8 +1647,8 @@ pub(crate) mod tests {
             let got = [rect[0] + rd[0], rect[1] + rd[3], rect[2] - rd[2], rect[3] - rd[1]];
             assert!(got.iter().zip(&inner).all(|(x, y)| (x - y).abs() < 0.01), "{got:?} vs {inner:?}");
             // Extra leaders: arrows from the bend, grouped with the callout.
-            for (leader, tip) in dicts[2..].iter().zip([pos2(300.0, 520.0), pos2(200.0, 540.0)]) {
-                assert_eq!((leader.get(b"IRT").unwrap().as_reference().unwrap(), s(leader, "RT")), (refs[1], "Group".to_string()));
+            for (leader, tip) in dicts[1..4].iter().zip([pos2(20.0, 270.0), pos2(200.0, 540.0), pos2(300.0, 520.0)]) {
+                assert_eq!((leader.get(b"IRT").unwrap().as_reference().unwrap(), s(leader, "RT")), (refs[4], "Group".to_string()));
                 let want: Vec<f32> = [knee, tip].iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect();
                 assert!(nums(leader, "L").iter().zip(&want).all(|(x, y)| (x - y).abs() < 0.01));
                 assert_eq!(leader.get(b"LE").unwrap().as_array().unwrap().iter().map(|o| String::from_utf8_lossy(o.as_name().unwrap()).into_owned()).collect::<Vec<_>>(), ["None", "OpenArrow"]);
@@ -1738,8 +1742,8 @@ pub(crate) mod tests {
         let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
         let page = doc.pages().get(0).unwrap();
         let got: Vec<(PdfPageAnnotationType, Option<String>)> = page.annotations().iter().map(|a| (a.annotation_type(), a.contents())).collect();
-        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [PdfPageAnnotationType::FreeText, PdfPageAnnotationType::Line]);
-        assert_eq!(got[0].1.as_deref(), Some("Résumé of laps"));
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [PdfPageAnnotationType::Line, PdfPageAnnotationType::FreeText]);
+        assert_eq!(got[1].1.as_deref(), Some("Résumé of laps"));
         drop(page);
         drop(doc);
         let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
@@ -2913,6 +2917,12 @@ mod sample {
 
             label(&mut annots, &mut add, page, pos2(col(3), y1), "8. Non-ASCII text: Ø, ±, ° and an em dash. Check they show.");
             add(&mut annots, page, black, Kind::Text { pos: pos2(col(3), y1 + 20.0), box_w: 220.0, text: "Ø6\" sleeve ±1/4\" at 45° — typ.".into(), size: 12.0 });
+
+            label(&mut annots, &mut add, page, pos2(col(3), y1 + 70.0), "9. Half-transparent fill, text in the middle of a tall box. After an edit, the fill clears and the text moves to the top. Is that acceptable?");
+            let i = add(&mut annots, page, blue, Kind::Text { pos: pos2(col(3), y1 + 95.0), box_w: 200.0, text: "See detail 4/A501".into(), size: 11.0 });
+            annots[i].style.fill = Some(Fill { color: [0, 88, 220], alpha: 60 });
+            annots[i].style.valign = crate::annot::VAlign::Middle;
+            annots[i].style.box_h = Some(70.0);
 
             let y2 = y1 + 220.0;
             label(&mut annots, &mut add, page, pos2(col(0), y2), "Below: shapes, still stamps in this build (step 2 makes them native). Each should move and resize, but not edit.");

@@ -9,7 +9,8 @@
 //! for an arrow), keeping its appearance, and names it for `carry`. The keys
 //! describe the look faithfully (color, width, dashes, fill, font and size),
 //! since Revu redraws an annotation from them once it's edited. What has no
-//! key (a hatch, the symbols along a line) shows until then, and is drawn
+//! key (a hatch, the symbols along a line, a translucent fill, text set in
+//! the middle or at the bottom of a tall box) shows until then, and is drawn
 //! plainly after.
 //!
 //! PDFium can't write the arrays these annotations need (`/CL`, `/L`, `/LE`,
@@ -35,14 +36,16 @@ pub struct Finish {
     /// The native annotation it becomes (`/Subtype` and the keys to set);
     /// `None`: it stays a stamp (a stamp or signature image).
     pub native: Option<Dictionary>,
-    /// A part after a markup's first: the place, among its page's stamps
-    /// being finished, of the first part it's grouped with.
+    /// Another part of a markup than its first: the place, among its page's
+    /// stamps being finished, of the first part, which it's grouped with.
     pub part_of: Option<usize>,
 }
 
 /// The pieces `a` is exported as, each an annotation of its own: `a` itself,
 /// but for a callout with extra leaders, which are arrows from its leader's
 /// bend after the callout with only its first (Revu's callouts have one).
+/// They're written last first, so the callout's box covers its leaders as
+/// it does on the canvas.
 pub fn parts(a: &Annot) -> Vec<Annot> {
     let Kind::Callout { leaders, .. } = &a.kind else { return vec![a.clone()] };
     if leaders.is_empty() {
@@ -86,8 +89,12 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
             d.set("DS", string(&format!("font: Helvetica {}pt; text-align:{align}; color:{}", num(s), hex(a.color))));
             d.set("RC", string(&rich_text(text, &a.style, s, a.color)));
             d.set("Q", a.style.align as i64);
-            // A callout's box is white unless filled otherwise; text has none unless filled.
-            if let Some(f) = a.effective_fill() {
+            // A callout's box is white unless filled otherwise; text has none
+            // unless filled. Revu keeps a fill's opacity apart from the text's,
+            // in no standard key (`/CA` would fade the text too), so a
+            // translucent fill is left out: drawn until edited, then clear
+            // rather than opaque over the drawing.
+            if let Some(f) = a.effective_fill().filter(|f| f.alpha == 255) {
                 d.set("C", color(f.color));
             }
             let border = if callout { a.width * k } else { 0.0 };
@@ -103,6 +110,9 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
                     d.set("IT", name("FreeTextCallout"));
                     d.set("CL", points(&[*anchor, knee, start].map(|p| m.map(p))));
                     d.set("LE", name(ending(a.style.end)));
+                    if filled(a.style.end) {
+                        d.set("IC", color(a.color));
+                    }
                 }
             }
         }
@@ -114,8 +124,7 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
             let end = if arrow { ending(a.style.end) } else { "None" };
             d.set("LE", vec![name("None"), name(end)]);
             d.set("C", color(a.color));
-            // A closed head or dot is filled with the line's color.
-            if arrow && matches!(a.style.end, End::Arrow | End::Dot) {
+            if arrow && filled(a.style.end) {
                 d.set("IC", color(a.color));
             }
             d.set("BS", border_style(a, a.width * k, k));
@@ -133,16 +142,11 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
 pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
     // Only dictionaries are changed, and only they are written again: the
-    // drawings' streams (most of a set) needn't be held, but for the streams
-    // other objects are kept in.
-    let lighter: lopdf::FilterFunc = |id, o| {
-        if let Object::Stream(s) = o {
-            if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") {
-                s.content = Vec::new();
-            }
-        }
-        // lopdf goes on with the object as changed here (an object stream's members, with the one returned).
-        Some((id, o.clone()))
+    // drawings' streams (most of a set) are left unread, but for the streams
+    // other objects are kept in. (Emptied, lopdf would read them in after.)
+    let lighter: lopdf::FilterFunc = |id, o| match o {
+        Object::Stream(s) if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") => None,
+        _ => Some((id, o.clone())),
     };
     let options = lopdf::LoadOptions { filter: Some(lighter), ..Default::default() };
     let prev = lopdf::Document::load_mem_with_options(&bytes, options).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
@@ -161,8 +165,15 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
         doc.opt_clone_object_to_new_document(holder_id)?;
         let mut entries = std::mem::take(annots_in(&mut doc.new_document, holder_id, holder.is_none())?);
         let first = entries.len().checked_sub(finishes.len()).ok_or_else(missing)?;
-        let mut ids: Vec<ObjectId> = Vec::new();
-        for (entry, f) in entries[first..].iter_mut().zip(finishes) {
+        // Each its own object (new ones for those written into the page), so parts can name the first.
+        let ids = entries[first..]
+            .iter()
+            .map(|e| match e {
+                Object::Reference(id) => Ok(*id),
+                _ => doc.new_document.try_new_object_id(),
+            })
+            .collect::<lopdf::Result<Vec<ObjectId>>>()?;
+        for ((entry, f), &id) in entries[first..].iter_mut().zip(finishes).zip(&ids) {
             let mut dict = match entry {
                 Object::Reference(id) => doc.get_prev_documents().get_dictionary(*id)?.clone(),
                 Object::Dictionary(d) => d.clone(),
@@ -184,15 +195,8 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
                 dict.set("IRT", Object::Reference(group));
                 dict.set("RT", name("Group"));
             }
-            let id = match entry {
-                Object::Reference(id) => {
-                    doc.new_document.set_object(*id, dict);
-                    *id
-                }
-                _ => doc.new_document.add_object(dict),
-            };
+            doc.new_document.set_object(id, dict);
             *entry = Object::Reference(id);
-            ids.push(id);
         }
         *annots_in(&mut doc.new_document, holder_id, holder.is_none())? = entries;
     }
@@ -207,6 +211,11 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
 fn annots_in(doc: &mut lopdf::Document, id: ObjectId, in_page: bool) -> lopdf::Result<&mut Vec<Object>> {
     let o = doc.get_object_mut(id)?;
     if in_page { o.as_dict_mut()?.get_mut(b"Annots")?.as_array_mut() } else { o.as_array_mut() }
+}
+
+/// Whether `end` is filled (with the line's color, `/IC`): a closed head or a dot.
+fn filled(end: End) -> bool {
+    matches!(end, End::Arrow | End::Dot)
 }
 
 /// How Revu draws `end` at a line's tip.
