@@ -20,8 +20,10 @@
 //! left as the PDF annotations they are, as is one whose markup can't come
 //! back (its image missing), so nothing carried is ever lost from view.
 //! Flattened markups are burned into the sheet, so they aren't carried. An
-//! annotation resized or edited in another app comes back as it was exported,
-//! where it is now.
+//! annotation edited in another app (2.3's, which are native: its text,
+//! size, points, color, width, fill, ends) comes back edited
+//! (`native::revise`, from the file as saved there); a 2.2 stamp resized there
+//! comes back as it was exported, where it is now.
 
 use crate::annot::{Annot, Kind};
 use crate::measure::Scale;
@@ -328,8 +330,10 @@ pub fn attach(doc: &mut PdfDocument, c: &Carried) -> anyhow::Result<()> {
 /// of their annotations as they are now (see the module's note), numbered afresh
 /// from 1. Images they use that aren't in the library yet are taken in first.
 /// `None` if it carries nothing readable.
-pub fn read(doc: &PdfDocument) -> Option<Carried> {
+pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
     let mut c = parse(doc)?;
+    // What its annotations say now, for edits made to them elsewhere (from 2.3, whose annotations are native).
+    let written = file.filter(|_| c.parts).and_then(|bytes| crate::native::Written::read(bytes, &format!("{NAME}{}:", c.token)).ok());
     let images: BTreeSet<String> = c.annots.iter().filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.clone()) } else { None }).collect();
     for image in images {
         if crate::stamps::path(&image).is_some_and(|p| !p.exists()) {
@@ -342,23 +346,53 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     let mut out = Vec::new();
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
-        for (pi, now) in sv.at.get(&k).into_iter().flatten() {
+        let at = sv.at.get(&k).map(Vec::as_slice).unwrap_or_default();
+        for (j, (pi, now)) in at.iter().enumerate() {
             let Some(m) = sv.maps.get(pi) else { continue };
+            // Which of its annotations on this page it is (a page copied there has more).
+            let nth = at[..j].iter().filter(|(q, _)| q == pi).count();
             let mut b = a.clone();
-            // Where its annotation's center was shown (the center of what it was made
-            // from), on its page turned as this one is now.
-            let mut was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
-            if let Some((d, size)) = sv.turned(&c, a.page, *pi) {
-                b.turn(d, size);
-                was = crate::annot::turn_point(was, d, size);
-            }
-            // Shown elsewhere now (moved, perhaps to another page): it goes along.
+            // This page as it was when exported (turned as the markup's page
+            // was then): edits are read there, where the annotation's keys
+            // still describe the markup, and the turn comes after.
+            let turned = sv.turned(&c, a.page, *pi);
+            let m = match turned {
+                Some((d, size)) => m.before(|p| crate::annot::turn_point(p, d, size)),
+                None => *m,
+            };
+            // Shown elsewhere now (moved, perhaps to another page): it goes
+            // along, by how far its annotation's center is from the center of
+            // what it was made from.
+            let was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
             let d = m.unmap(center(now)) - was;
             if d.length() > 0.01 {
                 b.translate_whole(d);
             }
-            b.page = *pi;
+            let mut more = Vec::new();
+            if let Some(w) = &written {
+                let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
+                if let (Some(now), Some(was)) = (w.get(*pi, &name(&c.token, k), nth), crate::native::exported(a, &m, rotate)) {
+                    more = crate::native::revise(&mut b, &was, now, &m);
+                }
+                // A callout's other leaders, each an arrow of its own there: where their tips are now, if they're still there.
+                // (A tip still where it was exported wasn't moved there on its own: it went along.)
+                if let (Kind::Callout { leaders: then, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
+                    let mut kept = Vec::new();
+                    for (p, (tip, was)) in leaders.iter().zip(then).enumerate() {
+                        let Some(d) = w.get(*pi, &part_name(&c.token, k, p + 1), nth) else { continue };
+                        kept.push(crate::native::tip(d, &m).filter(|t| (*t - *was).length() * m.scale() > 0.05).unwrap_or(*tip));
+                    }
+                    *leaders = kept;
+                }
+            }
+            for x in std::iter::once(&mut b).chain(&mut more) {
+                if let Some((d, size)) = turned {
+                    x.turn(d, size);
+                }
+                x.page = *pi;
+            }
             out.push(b);
+            out.extend(more);
         }
     }
     let homes = homes(doc, &c, &sv);

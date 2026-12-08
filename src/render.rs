@@ -720,6 +720,7 @@ fn shrink_image(image: &egui::ColorImage, size: [usize; 2]) -> egui::ColorImage 
 
 /// Maps page-local view points (displayed page, y down) to PDF user space,
 /// using PDFium's own device<->page transform so /Rotate and CropBox are honoured.
+#[derive(Clone, Copy, Debug)]
 pub struct ViewToUser {
     o: Pos2,
     u: Vec2,
@@ -758,6 +759,13 @@ impl ViewToUser {
             hi = hi.max(*c);
         }
         [lo.x, lo.y, hi.x, hi.y]
+    }
+
+    /// This map for view points that `f` (a turn, a shift: affine) takes to
+    /// this one's: `map(f(p))`.
+    pub fn before(&self, f: impl Fn(Pos2) -> Pos2) -> Self {
+        let o = self.map(f(Pos2::ZERO));
+        Self { o, u: self.map(f(pos2(1.0, 0.0))) - o, v: self.map(f(pos2(0.0, 1.0))) - o }
     }
 
     /// Its numbers, to keep (`from_parts` makes it again).
@@ -1184,7 +1192,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
 
 /// The rectangle (PDF user space) an editable export's stamp for `a` takes.
 pub fn stamp_bounds(a: &Annot, m: &ViewToUser) -> PdfRect {
-    let [l, b, r, t] = m.rect(a.bounds().expand(a.width + 2.0));
+    let [l, b, r, t] = crate::native::stamp_rect(a, m);
     PdfRect::new(PdfPoints::new(b), PdfPoints::new(l), PdfPoints::new(t), PdfPoints::new(r))
 }
 
@@ -1748,6 +1756,154 @@ pub(crate) mod tests {
         assert!(c.annots.len() == annots.len() && c.annots.iter().zip(&annots).all(|(a, b)| a.kind_name() == b.kind_name() && (a.bounds().center() - b.bounds().center()).length() < 0.01));
     }
 
+    /// Markups whose annotations were edited in Revu come back edited: words,
+    /// formatting, size, color, box, a callout's tip and leaders, a line's
+    /// points and ends, a shape's rectangle, fill, width, dashes and clouding,
+    /// a polygon's points, ink's strokes. Those left alone come back exactly.
+    #[test]
+    fn edits_made_in_revu_come_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for r in [PdfPageRenderRotation::None, PdfPageRenderRotation::Degrees90] {
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+            page.set_rotation(r);
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let r = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
+        let mut annots = Vec::new();
+        let mut text = annot(0, Kind::Text { pos: pos2(40.0, 60.0), box_w: 220.0, text: "Seal joints".into(), size: 12.0 });
+        text.style.runs = vec![crate::annot::Run { len: 4, fmt: crate::annot::Fmt { bold: true, ..Default::default() } }];
+        annots.push(text);
+        annots.push(annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Flashing".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0), pos2(200.0, 540.0)] }));
+        annots.push(annot(0, Kind::Arrow { a: pos2(20.0, 20.0), b: pos2(120.0, 40.0) }));
+        annots.push(annot(0, Kind::Line { a: pos2(20.0, 120.0), b: pos2(120.0, 140.0) }));
+        let mut rect = annot(0, Kind::Rect { rect: r(250.0, 30.0, 100.0, 60.0) });
+        rect.style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
+        annots.push(rect);
+        annots.push(annot(0, Kind::Cloud { rect: r(250.0, 120.0, 100.0, 60.0) }));
+        annots.push(annot(0, Kind::Ellipse { rect: r(250.0, 200.0, 100.0, 60.0) }));
+        annots.push(annot(0, Kind::Highlight { rect: r(30.0, 330.0, 100.0, 20.0) }));
+        let mut polygon = annot(0, Kind::Poly { pts: vec![pos2(30.0, 400.0), pos2(90.0, 380.0), pos2(80.0, 450.0)], closed: true });
+        polygon.style.fill = Some(crate::annot::Fill { color: [0, 0, 255], alpha: 90 });
+        annots.push(polygon);
+        annots.push(annot(0, Kind::Poly { pts: vec![pos2(120.0, 400.0), pos2(180.0, 380.0), pos2(170.0, 450.0)], closed: false }));
+        annots.push(annot(0, Kind::Pen { pts: vec![pos2(30.0, 500.0), pos2(60.0, 520.0), pos2(90.0, 505.0)] }));
+        annots.push(annot(1, Kind::Text { pos: pos2(40.0, 60.0), box_w: 220.0, text: "Turned".into(), size: 12.0 }));
+        annots.push(annot(1, Kind::Rect { rect: r(300.0, 200.0, 80.0, 50.0) }));
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried markups").annots;
+
+        // Left alone: exactly as they were.
+        let same = |a: &Annot, b: &Annot| {
+            fn close(x: &serde_json::Value, y: &serde_json::Value) -> bool {
+                use serde_json::Value::*;
+                match (x, y) {
+                    (Number(p), Number(q)) => (p.as_f64().unwrap() - q.as_f64().unwrap()).abs() < 0.01,
+                    (Array(p), Array(q)) => p.len() == q.len() && p.iter().zip(q).all(|(p, q)| close(p, q)),
+                    (Object(p), Object(q)) => p.len() == q.len() && p.iter().all(|(k, v)| q.get(k).is_some_and(|w| close(v, w))),
+                    _ => x == y,
+                }
+            }
+            let v = |a: &Annot| serde_json::to_value(Annot { id: 0, group: None, ..a.clone() }).unwrap();
+            close(&v(a), &v(b))
+        };
+        let back = carried(&f("editable.pdf"));
+        assert_eq!(back.len(), annots.len());
+        for (a, b) in back.iter().zip(&annots) {
+            assert!(same(a, b), "{a:?}\nvs\n{b:?}");
+        }
+
+        // Edited in "Revu": saved whole, as it saves a file.
+        let ms: Vec<ViewToUser> = {
+            let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
+            (0..2).map(|i| ViewToUser::for_page(&pdf.pages().get(i).unwrap()).unwrap()).collect()
+        };
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let pages = lo.get_pages();
+        let ids = |lo: &lopdf::Document, page: usize| -> Vec<(String, lopdf::ObjectId)> {
+            lo.get_dictionary(pages[&(page as u32 + 1)]).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| {
+                let id = o.as_reference().unwrap();
+                (lopdf::decode_text_string(lo.get_dictionary(id).unwrap().get(b"NM").unwrap()).unwrap(), id)
+            }).collect()
+        };
+        let find = |lo: &lopdf::Document, page: usize, suffix: &str| ids(lo, page).into_iter().find(|(n, _)| n.ends_with(suffix)).unwrap().1;
+        let real = |v: &[f32]| -> lopdf::Object { v.iter().map(|&x| lopdf::Object::Real(x as f64)).collect::<Vec<_>>().into() };
+        let text_str = |s: &str| lopdf::Object::string_literal(s);
+        let user = |page: usize, pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = ms[page].map(*p); [q.x, q.y] }).collect() };
+        let first_leader = find(&lo, 0, ":1.1");
+        let mut edit = |page: usize, suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
+            let id = find(&lo, page, suffix);
+            e(lo.get_object_mut(id).unwrap().as_dict_mut().unwrap());
+        };
+        edit(0, ":0", &|d| {
+            d.set("RC", text_str("<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font-size:16pt\"><p>Seal <span style=\"font-style:italic\">all</span> joints</p><p><br/></p><p>typ. &amp; <b>laps</b></p></body>"));
+            d.set("Contents", text_str("Seal all joints\r\rtyp. & laps"));
+            d.set("DA", text_str("/Helv 16 Tf 0 0 1 rg"));
+            d.set("Rect", real(&[40.0, 400.0, 300.0, 560.0]));
+            d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
+            d.set("Q", 1);
+        });
+        edit(0, ":1", &|d| d.set("CL", real(&user(0, &[pos2(350.0, 500.0), pos2(300.0, 400.0), pos2(220.0, 300.0)]))));
+        edit(0, ":1.2", &|d| { let mut l = user(0, &[pos2(0.0, 0.0), pos2(10.0, 590.0)]); l[..2].copy_from_slice(&d.get(b"L").unwrap().as_array().unwrap().iter().take(2).map(|o| o.as_float().unwrap()).collect::<Vec<_>>()); d.set("L", real(&l)); });
+        edit(0, ":2", &|d| {
+            d.set("L", real(&user(0, &[pos2(100.0, 500.0), pos2(10.0, 590.0)])));
+            d.set("LE", vec![lopdf::Object::Name(b"ClosedArrow".to_vec()), lopdf::Object::Name(b"None".to_vec())]);
+        });
+        edit(0, ":3", &|d| d.set("LE", vec![lopdf::Object::Name(b"None".to_vec()), lopdf::Object::Name(b"OpenArrow".to_vec())]));
+        edit(0, ":4", &|d| {
+            d.set("IC", real(&[0.0, 1.0, 0.0]));
+            d.set("C", real(&[0.0, 0.0, 0.0]));
+            d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0);
+        });
+        edit(0, ":5", &|d| { d.remove(b"BE"); });
+        edit(0, ":6", &|d| { d.set("Rect", real(&ms[0].rect(r(200.0, 200.0, 150.0, 80.0)))); d.set("RD", real(&[0.0, 0.0, 0.0, 0.0])); });
+        edit(0, ":7", &|d| { let [l, b, rr, t] = ms[0].rect(r(30.0, 300.0, 200.0, 25.0)); d.set("QuadPoints", real(&[l, t, rr, t, l, b, rr, b])); });
+        edit(0, ":8", &|d| { d.set("Vertices", real(&user(0, &[pos2(30.0, 400.0), pos2(100.0, 380.0), pos2(80.0, 460.0), pos2(20.0, 450.0)]))); d.set("IC", real(&[1.0, 0.0, 0.0])); });
+        edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); });
+        edit(0, ":10", &|d| d.set("InkList", vec![real(&user(0, &[pos2(30.0, 500.0), pos2(70.0, 530.0)])), real(&user(0, &[pos2(100.0, 500.0), pos2(120.0, 520.0), pos2(140.0, 500.0)]))]));
+        edit(1, ":11", &|d| {
+            d.set("Rect", real(&ms[1].rect(r(50.0, 60.0, 200.0, 80.0))));
+            d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
+        });
+        // A leader taken away.
+        let page0 = pages[&1];
+        lo.get_object_mut(page0).unwrap().as_dict_mut().unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().retain(|o| o.as_reference().ok() != Some(first_leader));
+        lo.save(f("revu.pdf")).unwrap();
+
+        let back = carried(&f("revu.pdf"));
+        assert_eq!(back.len(), annots.len() + 1, "ink with two strokes is two pen markups");
+        let Kind::Text { pos, box_w, text, size } = &back[0].kind else { panic!() };
+        assert_eq!((text.as_str(), *size), ("Seal all joints\n\ntyp. & laps", 16.0));
+        assert!((*pos - pos2(40.0, 40.0)).length() < 0.01 && (box_w - 260.0).abs() < 0.01 && back[0].style.box_h.is_some_and(|h| (h - 160.0).abs() < 0.01), "{pos:?} {box_w} {:?}", back[0].style.box_h);
+        let fmts = back[0].style.fmts(text.chars().count());
+        assert!(fmts[5].italic && !fmts[0].italic && !fmts[0].bold && fmts[text.len() - 1].bold, "{:?}", back[0].style);
+        assert_eq!((back[0].color, back[0].style.align), ([0, 0, 255], crate::annot::HAlign::Center));
+        let Kind::Callout { anchor, leaders, .. } = &back[1].kind else { panic!() };
+        assert!((*anchor - pos2(350.0, 500.0)).length() < 0.01, "{anchor:?}");
+        assert!(leaders.len() == 1 && (leaders[0] - pos2(10.0, 590.0)).length() < 0.01, "{leaders:?}");
+        assert!(matches!(back[2].kind, Kind::Arrow { a, b } if (a - pos2(10.0, 590.0)).length() < 0.01 && (b - pos2(100.0, 500.0)).length() < 0.01), "turned round: {:?}", back[2].kind);
+        assert_eq!(back[2].style.end, crate::annot::End::Arrow);
+        assert!(matches!(back[3].kind, Kind::Arrow { .. }) && back[3].style.end == crate::annot::End::OpenArrow);
+        assert_eq!((back[4].color, back[4].width, back[4].style.fill.map(|f| (f.color, f.alpha))), ([0, 0, 0], 4.0, Some(([0, 255, 0], 255))));
+        assert!(back[4].style.hatch.is_some(), "what has no key stays");
+        assert!(matches!(back[4].kind, Kind::Rect { rect } if (rect.min - pos2(251.0, 31.0)).length() < 0.01 && (rect.width() - 98.0).abs() < 0.01), "inside its border, now thicker: {:?}", back[4].kind);
+        assert!(matches!(back[5].kind, Kind::Rect { .. }), "made plain");
+        assert!(matches!(back[6].kind, Kind::Ellipse { rect } if (rect.min - pos2(201.0, 201.0)).length() < 0.01 && (rect.max - pos2(349.0, 279.0)).length() < 0.01), "{:?}", back[6].kind);
+        assert!(matches!(back[7].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 300.0)).length() < 0.01 && (rect.width() - 200.0).abs() < 0.01));
+        assert!(matches!(&back[8].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
+        assert_eq!(back[8].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 255)));
+        assert!(back[9].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[9].style.line);
+        assert!(matches!(&back[10].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 3 && back[11].page == 0), "the stroke added follows");
+        let Kind::Text { pos, box_w, .. } = &back[12].kind else { panic!() };
+        assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
+        assert!(same(&back[13], &annots[12]));
+    }
+
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and
     /// all) still gives its markups back where their stamps were moved to.
     #[test]
@@ -1832,6 +1988,9 @@ pub(crate) mod tests {
         drop(doc);
         let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
         assert_eq!(c.annots.len(), 1);
+        // Its annotations read back through the lock, for edits made elsewhere.
+        let w = crate::native::Written::read(&std::fs::read(f("out.pdf")).unwrap(), &format!("greenline:{}:", c.token)).unwrap();
+        assert!(w.get(0, &crate::carry::name(&c.token, 0), 0).is_some_and(|d| lopdf::decode_text_string(d.get(b"Contents").unwrap()).unwrap() == "Résumé of laps"));
     }
 
     /// An editable export opened again gives its markups back: from the file
