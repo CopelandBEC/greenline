@@ -1158,15 +1158,19 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         }
         page.regenerate_content()?;
     }
-    // Pages with scales measure to them in Revu and Acrobat too (`/VP`), in the units the measurements show.
+    // Pages with scales measure to them in Revu and Acrobat too (`/VP`), in
+    // the units the measurements show; a page that's lost its scales loses them.
     let mut viewports = Vec::new();
     if mode == ExportMode::Editable {
         let units = annots.iter().find_map(|a| if let crate::annot::Kind::Measure { value, .. } = &a.kind { crate::measure::Units::of(value) } else { None });
         let units = units.unwrap_or(if scales.iter().any(|s| s.label.starts_with("1:")) { crate::measure::Units::Metric } else { crate::measure::Units::Imperial });
-        let mut scaled: Vec<usize> = scales.iter().map(|s| s.page).filter(|&p| p < n as usize).collect();
-        scaled.sort();
-        scaled.dedup();
-        for pi in scaled {
+        // The document's own pages, and any with scales: a page inserted from another export keeps that one's.
+        let scaled: std::collections::HashSet<usize> = scales.iter().map(|s| s.page).collect();
+        for pi in (0..n as usize).filter(|&p| from_source(p) || scaled.contains(&p)) {
+            if !scaled.contains(&pi) {
+                viewports.push((pi, Vec::new()));
+                continue;
+            }
             let page = doc.pages().get(pi as PdfPageIndex)?;
             let m = ViewToUser::for_page(&page)?;
             let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales };

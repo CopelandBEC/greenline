@@ -283,7 +283,10 @@ pub fn measure(s: &Scale, k: f32, units: crate::measure::Units) -> Dictionary {
 pub fn viewports(on: &On, page: usize, shown: egui::Rect, units: crate::measure::Units) -> Vec<Dictionary> {
     let k = on.m.scale();
     let mut ours: Vec<&Scale> = on.scales.iter().filter(|s| s.page == page).collect();
-    ours.sort_by(|a, b| b.region.map_or(f32::INFINITY, |r| r.area()).total_cmp(&a.region.map_or(f32::INFINITY, |r| r.area())));
+    // Biggest first; of two alike, the one `measure::scale_at` takes (the first) last.
+    let area = |s: &Scale| s.region.map_or(f32::INFINITY, |r| r.area());
+    ours.reverse();
+    ours.sort_by(|a, b| area(b).total_cmp(&area(a)));
     ours.into_iter()
         .map(|s| {
             let mut vp = Dictionary::new();
@@ -323,7 +326,7 @@ fn cloudy(rect: egui::Rect) -> Dictionary {
 /// the page's last `finishes.len()` annotations, in order. Each becomes an
 /// object of its own (PDFium writes them into the page), with its page in
 /// `/P`. Each page in `viewports` gets those (`viewports`), in place of any
-/// an earlier export gave it, and the rest lose any it gave them. The changes are appended to the file as it is
+/// an earlier export gave it (none: it loses those). The changes are appended to the file as it is
 /// (an incremental update).
 pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports: &[(usize, Vec<Dictionary>)]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
@@ -378,10 +381,9 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
         }
         *annots_in(&mut doc.new_document, holder_id, holder.is_none())? = entries;
     }
-    // Every page's viewports: an earlier export's replaced by this one's (none, for a page that's lost its scales).
-    let ours: HashMap<usize, &Vec<Dictionary>> = viewports.iter().map(|(p, v)| (*p, v)).collect();
-    for (&n, &page_id) in &page_ids {
-        let pi = n as usize - 1;
+    // Each page's viewports: an earlier export's replaced by this one's (none, for a page that's lost its scales).
+    for (pi, ours) in viewports {
+        let page_id = *page_ids.get(&(*pi as u32 + 1)).ok_or_else(|| anyhow::anyhow!("no page {}", pi + 1))?;
         let prev = doc.get_prev_documents();
         let theirs: Vec<Object> = match prev.get_dictionary(page_id)?.get(b"VP") {
             Ok(Object::Reference(id)) => prev.get_object(*id)?.as_array()?.clone(),
@@ -395,11 +397,11 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
             };
             d.and_then(|d| lopdf::decode_text_string(d.get_deref(b"Name", prev).ok()?).ok()).is_some_and(|n| n.starts_with(VIEWPORT))
         };
-        if !theirs.iter().any(earlier) && !ours.contains_key(&pi) {
+        if ours.is_empty() && !theirs.iter().any(earlier) {
             continue;
         }
         let mut vp: Vec<Object> = theirs.into_iter().filter(|o| !earlier(o)).collect();
-        vp.extend(ours.get(&pi).into_iter().flat_map(|v| v.iter().cloned().map(Object::Dictionary)));
+        vp.extend(ours.iter().cloned().map(Object::Dictionary));
         doc.opt_clone_object_to_new_document(page_id)?;
         let page = doc.new_document.get_object_mut(page_id)?.as_dict_mut()?;
         if vp.is_empty() {
@@ -1473,6 +1475,19 @@ mod tests {
         // Together they draw what the callout does.
         let count = |v: &[Annot]| v.iter().map(|a| a.prims().len()).sum::<usize>();
         assert_eq!(count(&p), three.prims().len());
+    }
+
+    #[test]
+    fn viewports_take_scales_as_greenline_does() {
+        let m = ViewToUser::from_parts([0.0, 600.0, 1.0, 0.0, 0.0, -1.0]);
+        let detail = Rect::from_min_max(pos2(10.0, 10.0), pos2(100.0, 100.0));
+        let scales = [Scale::from_ratio(0, Some(detail), 12.0, "A"), Scale::from_ratio(0, None, 48.0, "Page"), Scale::from_ratio(0, Some(detail), 24.0, "B"), Scale::from_ratio(1, None, 96.0, "Other")];
+        let on = On { m: &m, rotate: 0, scales: &scales };
+        let vp = viewports(&on, 0, Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 600.0)), crate::measure::Units::Imperial);
+        let names: Vec<String> = vp.iter().map(|v| lopdf::decode_text_string(v.get(b"Name").unwrap()).unwrap()).collect();
+        // A viewer takes the last that holds a point; Greenline the smallest, the first of two alike.
+        assert_eq!(names, ["Greenline: Page", "Greenline: B", "Greenline: A"]);
+        assert_eq!(crate::measure::scale_at(&scales, 0, pos2(50.0, 50.0)).unwrap().label, "A");
     }
 
     #[test]
