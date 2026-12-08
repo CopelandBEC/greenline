@@ -416,13 +416,17 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
             a.color = c;
         }
     }
-    // (A border without `/W` is a point wide.)
-    let width = |d: &Dictionary| d.get(b"BS").and_then(Object::as_dict).ok().map(|bs| bs.get(b"W").and_then(Object::as_float).unwrap_or(1.0));
+    // (A border without `/W`, or without `/BS` and `/Border`, is a point wide and solid.)
+    let width = |d: &Dictionary| match (d.get(b"BS").and_then(Object::as_dict), d.get(b"Border").ok().and_then(floats)) {
+        (Ok(bs), _) => Some(bs.get(b"W").and_then(Object::as_float).unwrap_or(1.0)),
+        (_, Some(b)) if b.len() >= 3 => Some(b[2]),
+        _ => Some(1.0),
+    };
     if !matches!(a.kind, Kind::Text { .. } | Kind::Highlight { .. }) {
         if let Some(w) = width(now).filter(|w| width(was).is_none_or(|x| (x - w).abs() > 0.01)) {
             a.width = (w / k).max(0.1);
         }
-        let style = |d: &Dictionary| d.get(b"BS").and_then(Object::as_dict).ok().map(|bs| (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(|o| floats(o))));
+        let style = |d: &Dictionary| Some(d.get(b"BS").and_then(Object::as_dict).ok().map_or((b"S".to_vec(), None), |bs| (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(|o| floats(o)))));
         if let (Some(then), Some(now_)) = (style(was), style(now)) {
             // (A width changed alone keeps the dashes as long as the file says: a line type
             // of dashes that grows with the width is matched again. One with symbols, which
@@ -589,16 +593,25 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
     if let (Some((_, r)), Some(boxed)) = (inner(was).zip(inner(now)).filter(moved), a.text_box()) {
         let r = view_rect(r);
         let tol = 0.05 / k;
+        let mut widened = false;
         if let Kind::Text { pos, box_w, .. } | Kind::Callout { pos, box_w, .. } = &mut a.kind {
             if (r.min - boxed.min).length() > tol {
                 *pos = r.min;
             }
             if (r.width() - boxed.width()).abs() > tol {
                 *box_w = r.width();
+                widened = true;
             }
         }
-        if (r.height() - boxed.height()).abs() > tol {
-            a.style.box_h = Some(r.height());
+        if widened {
+            // A width chosen there, as one chosen here (`widen_for_edit` keeps to it).
+            a.wrap_w = Some(r.width());
+        }
+        // Its height as the file has it, measured against the text as it flows now.
+        if widened || (r.height() - boxed.height()).abs() > tol {
+            a.style.box_h = None;
+            let natural = a.text_box().map_or(0.0, |b| b.height());
+            a.style.box_h = (r.height() > natural + tol).then_some(r.height());
         }
     }
     // A callout's arrowhead (`/LE`, a name; filled with an `/IC`).

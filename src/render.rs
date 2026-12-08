@@ -1910,6 +1910,8 @@ pub(crate) mod tests {
             let rc = lopdf::decode_text_string(d.get(b"RC").unwrap()).unwrap().replace("color:#FF0000", "color:#0000FF");
             d.set("RC", text_str(&rc));
         });
+        // Its border taken away: a point wide and solid.
+        edit(1, ":12", &|d| { d.remove(b"BS"); });
         // Twice as wide, its dashes as the file had them.
         edit(1, ":16", &|d| d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0));
         // A leader taken away.
@@ -1948,7 +1950,8 @@ pub(crate) mod tests {
         let Kind::Text { pos, box_w, .. } = &back[13].kind else { panic!() };
         assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
         assert_eq!(back[13].color, [255, 0, 0], "CMYK red");
-        assert!(same(&back[14], &annots[12]));
+        assert_eq!(back[13].wrap_w, Some(200.0), "the width chosen there, kept while editing");
+        assert!(back[14].width == 1.0 && back[14].style.line.is_none(), "{:?}", back[14]);
         let mut whole = annots[13].clone();
         whole.translate_whole(egui::vec2(30.0, 0.0));
         assert!(same(&back[15], &whole), "{:?}", back[15].kind);
