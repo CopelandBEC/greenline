@@ -101,6 +101,8 @@ pub struct Prefs {
     pub toolbar: Vec<crate::quickbar::Action>,
     /// Shared folder of document templates (PDFs a new document can start from).
     pub template_dir: Option<PathBuf>,
+    /// Misspelled words underlined while typing a note.
+    pub spellcheck: bool,
     /// Colors picked with the color menu's custom picker, latest first.
     pub recent_colors: Vec<[u8; 3]>,
 }
@@ -118,6 +120,7 @@ impl Default for Prefs {
             pattern_dir: None,
             toolbar: Vec::new(),
             recent_colors: Vec::new(),
+            spellcheck: true,
             template_dir: None,
         }
     }

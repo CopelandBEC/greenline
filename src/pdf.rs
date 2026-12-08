@@ -86,7 +86,8 @@ pub fn text_lines(chars: &[(char, Rect)], a: usize, b: usize) -> Vec<Rect> {
     let (lo, hi) = (a.min(b), a.max(b).min(chars.len().saturating_sub(1)));
     let mut out: Vec<Rect> = Vec::new();
     let mut last: Option<Rect> = None;
-    for (_, r) in chars.iter().take(hi + 1).skip(lo) {
+    // Spaces don't start or end a line's box (an indent stays clear); between words they're inside it anyway.
+    for (_, r) in chars.iter().take(hi + 1).skip(lo).filter(|(c, _)| !c.is_whitespace()) {
         let same_line = last.is_some_and(|l| {
             let overlap = l.max.y.min(r.max.y) - l.min.y.max(r.min.y);
             overlap > 0.5 * l.height().min(r.height()) && r.center().x > l.min.x - 0.5 * l.height()

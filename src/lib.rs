@@ -18,6 +18,7 @@ pub mod proposals;
 pub mod quickbar;
 pub mod render;
 pub mod sidecar;
+pub mod spell;
 pub mod stamps;
 pub mod templates;
 pub mod theme;

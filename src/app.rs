@@ -764,6 +764,9 @@ impl App {
             Ok(w) => (Some(w), String::from("Ctrl+O to open a PDF (or drop one here)")),
             Err(e) => (None, format!("PDFium failed to load: {e}")),
         };
+        if prefs.spellcheck {
+            crate::spell::warm();
+        }
         let mut app = Self::with(worker, status, prefs);
         let ctx = cc.egui_ctx.clone();
         app.saver = sidecar::Saver::spawn(move || ctx.request_repaint());
@@ -6600,12 +6603,16 @@ impl App {
         let fmts_now = self.find(id).map(|a| a.style.fmts(old_text.chars().count())).unwrap_or(old_fmts);
         let typing = self.typing.or(typing);
         let ink = Color32::from_rgb(color[0], color[1], color[2]);
+        // Misspelled words, but not the one being typed (the cursor at its end).
+        let check = self.prefs.spellcheck;
+        let cursor_at = self.edit_sel.as_ref().map(|r| r.end);
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let t = buf.as_str();
             // The cursor isn't known until the edit is shown: a frame laid out
             // by inference at most, then by what's stored.
             let f = annot::carry_fmts(&old_text, &fmts_now, t, typing, whole, None);
-            let mut job = note_job(t, &f, fs, ink, wrap);
+            let bad: Vec<std::ops::Range<usize>> = if check { crate::spell::misspelled(t).into_iter().filter(|r| Some(r.end) != cursor_at).collect() } else { Vec::new() };
+            let mut job = note_job_checked(t, &f, fs, ink, wrap, &bad);
             job.halign = halign;
             ui.painter().layout_job(job)
         };
@@ -6635,6 +6642,65 @@ impl App {
         if needs_focus {
             resp.request_focus();
         }
+        // Right-click: what the word at the cursor might be, or keep it as it is.
+        let mut menu_open = false;
+        if self.prefs.spellcheck {
+            let at = out.cursor_range.map(|c| c.primary.index.0).or(self.edit_sel.as_ref().map(|r| r.start));
+            let chars: Vec<char> = text.chars().collect();
+            let word = at.and_then(|at| crate::spell::words(&text).into_iter().find(|r| r.start <= at && at <= r.end));
+            let mut keep_focus = false;
+            let mut replaced_to = None;
+            resp.context_menu(|ui| {
+                keep_focus = true;
+                let Some(r) = word.clone() else {
+                    ui.weak("Click into a word for spelling suggestions");
+                    return;
+                };
+                let w: String = chars[r.clone()].iter().collect();
+                match crate::spell::dict() {
+                    None => {
+                        ui.weak("The dictionary is still loading");
+                    }
+                    Some(d) if d.ok(&w) => {
+                        ui.weak(format!("“{w}” is spelled right"));
+                    }
+                    Some(d) => {
+                        let sugg = d.suggest(&w, 6);
+                        if sugg.is_empty() {
+                            ui.weak("No suggestions");
+                        }
+                        for sg in sugg {
+                            if ui.button(&sg).clicked() {
+                                let mut c = chars.clone();
+                                c.splice(r.clone(), sg.chars());
+                                text = c.into_iter().collect();
+                                replaced_to = Some(r.start + sg.chars().count());
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(format!("Add “{w}” to my dictionary")).clicked() {
+                            crate::spell::add_word(&w);
+                            ui.close();
+                        }
+                    }
+                }
+            });
+            // Typing goes on after the word put in.
+            if let Some(at) = replaced_to {
+                let tid = egui::Id::new(("greenline-edit", self.generation, id));
+                if let Some(mut st) = egui::TextEdit::load_state(ctx, tid) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                    st.store(ctx, tid);
+                }
+                self.edit_sel = Some(at..at);
+            }
+            if keep_focus {
+                // The menu took the focus for a moment: typing goes on after it.
+                self.edit_needs_focus = true;
+                menu_open = true;
+            }
+        }
         let sel = out.cursor_range.map(|c| c.as_sorted_char_range()).map(|r| r.start.0..r.end.0);
         if text != old_text {
             let cursor = out.cursor_range.map(|c| c.primary.index.0);
@@ -6657,7 +6723,7 @@ impl App {
             self.edit_sel = sel;
         }
         let done = ctx.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.command && i.key_pressed(Key::Enter)));
-        if done || (!needs_focus && resp.lost_focus()) {
+        if done || (!needs_focus && !menu_open && resp.lost_focus()) {
             self.commit_edit();
         }
     }
@@ -8535,6 +8601,10 @@ impl App {
                     self.reload_patterns();
                 }
             });
+            if ui.checkbox(&mut self.prefs.spellcheck, "Check spelling while typing notes (right-click a word for suggestions)").changed() {
+                self.prefs_dirty = true;
+                crate::spell::warm();
+            }
             ui.horizontal(|ui| {
                 ui.label("Templates folder:");
                 match &self.prefs.template_dir {
@@ -9434,15 +9504,28 @@ fn text_of(a: &Annot) -> &str {
 
 /// A note's text for the editor, each stretch in its own face and underlined where it is.
 fn note_job(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32) -> egui::text::LayoutJob {
+    note_job_checked(text, fmts, size, color, wrap, &[])
+}
+
+/// `note_job`, with the words at `bad` (character ranges) underlined in red: misspelled.
+fn note_job_checked(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32, bad: &[std::ops::Range<usize>]) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut start = 0;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let is_bad = |j: usize| bad.iter().any(|r| r.contains(&j));
     while start < chars.len() {
         let f = fmts.get(start).copied().unwrap_or_default();
-        let end = (start..chars.len()).find(|&j| fmts.get(j).copied().unwrap_or_default() != f).unwrap_or(chars.len());
+        let b = is_bad(start);
+        let end = (start..chars.len()).find(|&j| fmts.get(j).copied().unwrap_or_default() != f || is_bad(j) != b).unwrap_or(chars.len());
         let (b0, b1) = (chars[start].0, chars.get(end).map_or(text.len(), |c| c.0));
-        let underline = if f.underline { Stroke::new((size * 0.06).max(1.0), color) } else { Stroke::NONE };
+        let underline = if b {
+            Stroke::new((size * 0.08).max(1.5), Color32::from_rgb(220, 30, 30))
+        } else if f.underline {
+            Stroke::new((size * 0.06).max(1.0), color)
+        } else {
+            Stroke::NONE
+        };
         job.append(&text[b0..b1], 0.0, egui::TextFormat { font_id: FontId::new(size, helv_styled(f.bold, f.italic)), color, underline, ..Default::default() });
         start = end;
     }
