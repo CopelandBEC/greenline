@@ -1664,6 +1664,90 @@ pub(crate) mod tests {
         assert!(shown.pages().iter().all(|p| p.annotations().is_empty()));
     }
 
+    /// Shapes come out as the PDF's own: rectangles and clouds as squares,
+    /// ellipses as circles, highlights, polylines, polygons, and pen as ink,
+    /// each drawn as before and placed by its keys.
+    #[test]
+    fn editable_export_writes_native_shapes() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-shapes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for r in [PdfPageRenderRotation::None, PdfPageRenderRotation::Degrees90] {
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+            page.set_rotation(r);
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let r = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
+        let mut annots = Vec::new();
+        for page in 0..2 {
+            let mut rect = annot(page, Kind::Rect { rect: r(30.0, 30.0, 120.0, 80.0) });
+            rect.width = 3.0;
+            rect.style.fill = Some(crate::annot::Fill { color: [255, 240, 160], alpha: 255 });
+            rect.style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
+            annots.push(rect);
+            annots.push(annot(page, Kind::Ellipse { rect: r(200.0, 30.0, 100.0, 60.0) }));
+            annots.push(annot(page, Kind::Cloud { rect: r(40.0, 160.0, 160.0, 100.0) }));
+            annots.push(annot(page, Kind::Highlight { rect: r(220.0, 160.0, 120.0, 30.0) }));
+            annots.push(annot(page, Kind::Poly { pts: vec![pos2(30.0, 320.0), pos2(120.0, 300.0), pos2(160.0, 380.0)], closed: false }));
+            let mut polygon = annot(page, Kind::Poly { pts: vec![pos2(200.0, 300.0), pos2(340.0, 320.0), pos2(300.0, 400.0)], closed: true });
+            polygon.style.fill = Some(crate::annot::Fill { color: [0, 120, 255], alpha: 100 });
+            annots.push(polygon);
+            annots.push(annot(page, Kind::Pen { pts: vec![pos2(40.0, 450.0), pos2(80.0, 470.0), pos2(130.0, 440.0), pos2(190.0, 500.0)] }));
+        }
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        export(pdfium, &f("src.pdf"), None, &f("flat.pdf"), &annots, &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
+        let (editable, flat) = (pdfium.load_pdf_from_file(&f("editable.pdf"), None).unwrap(), pdfium.load_pdf_from_file(&f("flat.pdf"), None).unwrap());
+        for page in 0..2 {
+            let size = if page == 0 { [400, 600] } else { [600, 400] };
+            let (a, b) = (render_region(&editable, page, 1.0, [0, 0], size).unwrap(), render_region(&flat, page, 1.0, [0, 0], size).unwrap());
+            let inked = b.pixels.iter().filter(|p| p.r() < 200 || p.g() < 200 || p.b() < 200).count();
+            let off = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| (0..3).any(|i| (x.to_array()[i] as i32 - y.to_array()[i] as i32).abs() > 64)).count();
+            assert!(inked > 2000 && off * 50 < inked, "page {page}: {off} of {inked} inked pixels differ");
+        }
+        drop((editable, flat));
+
+        let lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let pages = lo.get_pages();
+        let name = |d: &lopdf::Dictionary, k: &str| String::from_utf8_lossy(d.get(k.as_bytes()).unwrap().as_name().unwrap()).into_owned();
+        let nums = |o: &lopdf::Object| -> Vec<f32> { o.as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
+        let close = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        for page in 0..2 {
+            let page_id = pages[&(page as u32 + 1)];
+            let dicts: Vec<&lopdf::Dictionary> = lo.get_dictionary(page_id).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
+            assert_eq!(dicts.iter().map(|d| name(d, "Subtype")).collect::<Vec<_>>(), ["Square", "Circle", "Square", "Highlight", "PolyLine", "Polygon", "Ink"]);
+            let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
+            let m = ViewToUser::for_page(&pdf.pages().get(page as PdfPageIndex).unwrap()).unwrap();
+            drop(pdf);
+            let on = |pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect() };
+            let a = &annots[7 * page..7 * page + 7];
+            // A square's border inside its rectangle by /RD; a cloud's bumps outside its rectangle.
+            let inner = |d: &lopdf::Dictionary| { let (r, rd) = (nums(d.get(b"Rect").unwrap()), nums(d.get(b"RD").unwrap())); [r[0] + rd[0], r[1] + rd[3], r[2] - rd[2], r[3] - rd[1]] };
+            let Kind::Rect { rect } = a[0].kind else { unreachable!() };
+            assert!(close(&inner(dicts[0]), &m.rect(rect.expand(1.5))), "{:?}", inner(dicts[0]));
+            assert_eq!(nums(dicts[0].get(b"IC").unwrap()), [1.0, 0.941, 0.627]);
+            let bs = dicts[0].get(b"BS").unwrap().as_dict().unwrap();
+            assert_eq!((name(bs, "S"), nums(bs.get(b"D").unwrap())), ("D".into(), vec![18.0, 10.5]), "dashes at its width");
+            assert!(dicts[1].get(b"IC").is_err(), "not filled");
+            let Kind::Cloud { rect } = a[2].kind else { unreachable!() };
+            assert!(close(&inner(dicts[2]), &m.rect(rect)));
+            assert_eq!(name(dicts[2].get(b"BE").unwrap().as_dict().unwrap(), "S"), "C");
+            let Kind::Highlight { rect } = a[3].kind else { unreachable!() };
+            assert!(close(&nums(dicts[3].get(b"QuadPoints").unwrap()), &on(&[rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()])), "corners as shown");
+            let (Kind::Poly { pts: open, .. }, Kind::Poly { pts: closed, .. }, Kind::Pen { pts: ink }) = (&a[4].kind, &a[5].kind, &a[6].kind) else { unreachable!() };
+            assert!(close(&nums(dicts[4].get(b"Vertices").unwrap()), &on(open)));
+            assert!(close(&nums(dicts[5].get(b"Vertices").unwrap()), &on(closed)));
+            assert!(dicts[5].get(b"IC").is_err(), "a translucent fill is left to its look");
+            assert!(close(&nums(&dicts[6].get(b"InkList").unwrap().as_array().unwrap()[0]), &on(ink)));
+        }
+        drop(lo);
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("editable.pdf")).unwrap()).expect("carried markups");
+        assert!(c.annots.len() == annots.len() && c.annots.iter().zip(&annots).all(|(a, b)| a.kind_name() == b.kind_name() && (a.bounds().center() - b.bounds().center()).length() < 0.01));
+    }
+
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and
     /// all) still gives its markups back where their stamps were moved to.
     #[test]
@@ -2925,7 +3009,7 @@ mod sample {
             annots[i].style.box_h = Some(70.0);
 
             let y2 = y1 + 220.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y2), "Below: shapes, still stamps in this build (step 2 makes them native). Each should move and resize, but not edit.");
+            label(&mut annots, &mut add, page, pos2(col(0), y2), "Below: shapes, native: each should edit in Revu (color, width, fill, points). The hatched polygon and the measurement are still drawn as Greenline drew them.");
             let y3 = y2 + 40.0;
             add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
             add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
