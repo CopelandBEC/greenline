@@ -78,6 +78,8 @@ pub enum Tool {
     Length,
     /// Area measurement: click its corners, close on the first or double-click (or drag a rectangle).
     Area,
+    /// A dimension line whose value is typed in (drawings not to scale): drag, or click its two ends.
+    Dimension,
     /// Draw a line along a known dimension to calibrate the scale (from the scale window).
     Calibrate,
     /// Drag a box round a detail that has its own scale (from the scale window).
@@ -88,8 +90,8 @@ pub enum Tool {
     Snapshot,
 }
 
-/// Polygon shares N with Polyline, taken with Shift.
-const TOOLS: [(Tool, &str, Key); 14] = [
+/// Polygon shares N with Polyline, and Dimension D with Length, taken with Shift.
+const TOOLS: [(Tool, &str, Key); 15] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Callout, "Callout", Key::C),
     (Tool::Text, "Text", Key::T),
@@ -104,7 +106,13 @@ const TOOLS: [(Tool, &str, Key); 14] = [
     (Tool::Polygon, "Polygon", Key::N),
     (Tool::Length, "Length", Key::D),
     (Tool::Area, "Area", Key::E),
+    (Tool::Dimension, "Dimension", Key::D),
 ];
+
+/// The tools on a key another tool has too, taken with Shift.
+fn shifted(t: Tool) -> bool {
+    matches!(t, Tool::Polygon | Tool::Dimension)
+}
 
 /// Resolution snapshots are taken at.
 const SNAPSHOT_DPI: f32 = 200.0;
@@ -656,6 +664,8 @@ pub struct App {
     show_help: bool,
     /// The window for picking "My toolbar" buttons.
     customize_bar: bool,
+    /// The dimension whose value is being typed, and the text so far.
+    dim_edit: Option<(u64, String)>,
     /// Match format: the look picked up, given to each markup clicked (Esc ends).
     matching: Option<Annot>,
     /// The color menu's custom picker, before it's used.
@@ -850,6 +860,7 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            dim_edit: None,
             matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
@@ -3509,6 +3520,7 @@ impl App {
         }
         self.placing = None;
         self.matching = None;
+        self.commit_dim_edit();
         self.queued_pictures.clear();
         self.picture_epoch += 1;
         self.tool = t;
@@ -4243,7 +4255,8 @@ impl App {
             return;
         }
         for (t, _, k) in TOOLS {
-            if pressed(k) && (k != Key::N || shift == (t == Tool::Polygon)) && !(k == Key::E && shift) {
+            let twin = TOOLS.iter().any(|(o, _, ok)| *ok == k && *o != t);
+            if pressed(k) && (!twin || shift == shifted(t)) && !(k == Key::E && shift) {
                 self.set_tool(t);
             }
         }
@@ -4272,6 +4285,8 @@ impl App {
             if let Some(id) = self.sole().filter(|a| a.text_size().is_some()).map(|a| a.id) {
                 self.snapshot();
                 self.start_edit(id);
+            } else if let Some(id) = self.sole().filter(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. })).map(|a| a.id) {
+                self.start_dim_edit(id);
             }
         }
         if pressed(Key::Q) {
@@ -4639,7 +4654,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
             self.measure_point(page, p, double, mods.shift);
             return;
         }
@@ -4689,6 +4704,8 @@ impl App {
                 if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| a.text_size().is_some())) {
                     self.snapshot();
                     self.start_edit(id);
+                } else if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. }))) {
+                    self.start_dim_edit(id);
                 }
             }
             Tool::Callout | Tool::Text => self.create(page, p, p, false),
@@ -4785,7 +4802,7 @@ impl App {
     fn create(&mut self, page: usize, start: Pos2, end: Pos2, dragged: bool) {
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
         // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
-        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
+        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
         let end = if self.shift && straightened {
             straight_on(self.pages[page], start, end)
         } else if self.shift && squares(self.tool) && self.building.is_none() {
@@ -4793,7 +4810,7 @@ impl App {
         } else {
             bounds.clamp(end)
         };
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
             self.create_measure(page, start, end);
             return;
         }
@@ -4838,7 +4855,7 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -4868,10 +4885,12 @@ impl App {
     fn measure_point(&mut self, page: usize, p: Pos2, double: bool, shift: bool) {
         let p = Rect::from_min_size(Pos2::ZERO, self.pages[page]).clamp(p);
         let tol = HIT_PX / self.zoom;
-        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), self.tool == Tool::Calibrate);
+        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), matches!(self.tool, Tool::Calibrate | Tool::Dimension));
         let Some((pg, pts)) = &mut self.building else {
             self.building = Some((page, vec![p]));
-            if !calibrating {
+            if self.tool == Tool::Dimension {
+                self.toast("Click the dimension's other end · Shift keeps it straight · Esc drops it".into());
+            } else if !calibrating {
                 let finish = if area { "click the first point or double-click to close" } else { "double-click or Enter to finish" };
                 self.toast(format!("Click the next point · {finish} · Shift squares it · Backspace takes one back · Esc drops it"));
             }
@@ -4918,6 +4937,7 @@ impl App {
         match self.tool {
             Tool::Calibrate if pts.len() >= 2 => self.set_calibration(page, pts[0], pts[pts.len() - 1]),
             Tool::Length if pts.len() >= 2 => self.add_measure(page, pts, false),
+            Tool::Dimension if pts.len() >= 2 => self.add_dimension(page, pts[0], pts[pts.len() - 1]),
             Tool::Area if pts.len() >= 3 && measure::crosses_itself(&pts) => {
                 // Keep it going, so Backspace can take back the point that crossed.
                 self.building = Some((page, pts));
@@ -4959,6 +4979,7 @@ impl App {
         let squared = if self.shift { straight_on(self.pages[page], start, end) } else { end };
         match self.tool {
             Tool::Length => self.add_measure(page, vec![start, squared], false),
+            Tool::Dimension => self.add_dimension(page, start, squared),
             Tool::Area => {
                 let r = Rect::from_two_pos(start, end);
                 if r.width().min(r.height()) * self.zoom >= 3.0 {
@@ -5044,9 +5065,91 @@ impl App {
         self.add(page, Kind::Poly { pts, closed });
     }
 
+    /// A dimension line from `a` to `b` whose value is typed in: placed, then
+    /// its value edited.
+    fn add_dimension(&mut self, page: usize, a: Pos2, b: Pos2) {
+        if (b - a).length() * self.zoom < 3.0 {
+            return;
+        }
+        self.snapshot();
+        let id = self.add(page, Kind::Measure { pts: vec![a, b], area: false, name: String::new(), value: String::new(), typed: Some(String::new()), size: self.text_size });
+        self.start_dim_edit(id);
+    }
+
+    /// Starts typing a dimension's value.
+    fn start_dim_edit(&mut self, id: u64) {
+        let Some(Kind::Measure { typed: Some(t), .. }) = self.find(id).map(|a| &a.kind) else { return };
+        self.dim_edit = Some((id, t.clone()));
+        self.selected = vec![id];
+    }
+
+    /// Ends typing a dimension's value: an empty new one is dropped.
+    fn commit_dim_edit(&mut self) {
+        let Some((id, text)) = self.dim_edit.take() else { return };
+        let text = text.trim().to_string();
+        let Some(a) = self.find(id) else { return };
+        let Kind::Measure { typed: Some(old), .. } = &a.kind else { return };
+        if text.is_empty() && old.is_empty() {
+            self.annots.retain(|a| a.id != id);
+            self.selected.retain(|&s| s != id);
+            self.changed();
+            return;
+        }
+        if text.is_empty() || &text == old {
+            return;
+        }
+        if !old.is_empty() {
+            self.snapshot();
+        }
+        if let Some(Kind::Measure { typed, .. }) = self.find_mut(id).map(|a| &mut a.kind) {
+            *typed = Some(text);
+        }
+        measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
+        self.changed();
+    }
+
+    /// The box a dimension's value is typed in, over where it's drawn.
+    fn dim_editor(&mut self, ctx: &egui::Context) {
+        let Some((id, mut text)) = self.dim_edit.clone() else { return };
+        let Some(a) = self.find(id) else {
+            self.dim_edit = None;
+            return;
+        };
+        let Kind::Measure { pts, size, .. } = &a.kind else { return };
+        let mid = pts[0] + (pts[pts.len() - 1] - pts[0]) * 0.5;
+        let fs = (size * self.zoom).max(9.0);
+        let at = self.page_to_screen(a.page, mid);
+        let w = (fs * 8.0).max(90.0);
+        let out = egui::Area::new(egui::Id::new("greenline-dim-edit"))
+            .fixed_pos(at - vec2(w / 2.0, fs * 0.9))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
+                    egui::TextEdit::singleline(&mut text)
+                        .id(egui::Id::new(("greenline-dim-edit", id)))
+                        .hint_text("e.g. 12'-6\"")
+                        .desired_width(w)
+                        .font(FontId::new(fs.min(28.0), helv()))
+                        .show(ui)
+                        .response
+                })
+                .inner
+            })
+            .inner;
+        if !out.has_focus() && !out.lost_focus() {
+            out.request_focus();
+        }
+        if let Some(e) = self.dim_edit.as_mut() {
+            e.1 = text;
+        }
+        if out.lost_focus() || ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) {
+            self.commit_dim_edit();
+        }
+    }
+
     fn add_measure(&mut self, page: usize, pts: Vec<Pos2>, area: bool) {
         self.snapshot();
-        let id = self.add(page, Kind::Measure { pts, area, name: String::new(), value: String::new(), size: self.text_size });
+        let id = self.add(page, Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: self.text_size });
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         let Some(a) = self.find(id) else { return };
         let msg = if let Kind::Measure { pts, .. } = &a.kind {
@@ -6078,7 +6181,7 @@ impl App {
             let drag = if self.inactive { &Drag::None } else { &self.drag };
             match drag {
                 Drag::Create { page, start, cur } if *page == i && self.building.is_none() => {
-                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
+                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
                         straight_on(self.pages[i], *start, *cur)
                     } else if self.shift && squares(self.tool) {
                         square_on(self.pages[i], *start, *cur)
@@ -6134,7 +6237,8 @@ impl App {
                 let kind = if self.outlining() {
                     Kind::Poly { pts: pts.clone(), closed: (self.tool == Tool::Polygon || closing) && pts.len() >= 3 }
                 } else {
-                    Kind::Measure { pts: pts.clone(), area: self.tool == Tool::Area && pts.len() >= 3, name: String::new(), value: String::new(), size: self.text_size }
+                    let typed = (self.tool == Tool::Dimension).then(String::new);
+                    Kind::Measure { pts: pts.clone(), area: self.tool == Tool::Area && pts.len() >= 3, name: String::new(), value: String::new(), typed, size: self.text_size }
                 };
                 let mut a = self.sketch(i, color, kind);
                 if !calibrating && !self.outlining() {
@@ -6251,8 +6355,9 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: cur },
             Tool::Line => Kind::Line { a: start, b: cur },
-            Tool::Length => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), size },
-            Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), size },
+            Tool::Length => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: None, size },
+            Tool::Dimension => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: Some(String::new()), size },
+            Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), typed: None, size },
             Tool::Calibrate => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
             Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
@@ -6443,7 +6548,7 @@ impl App {
                     if t == Tool::Length {
                         ui.separator();
                     }
-                    let key = if t == Tool::Polygon { format!("Shift+{}", k.name()) } else { k.name().to_string() };
+                    let key = if shifted(t) { format!("Shift+{}", k.name()) } else { k.name().to_string() };
                     if ui.selectable_label(self.tool == t, format!("{label}   ({key})")).clicked() {
                         self.set_tool(t);
                         ui.close();
@@ -8139,6 +8244,7 @@ impl App {
                     ("K / R / B / H", "Revision cloud / rectangle / ellipse / highlight (drag; Shift: square or circle)"),
                     ("A / L / P", "Arrow / line / pen"),
                     ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
+                    ("Shift+D", "Dimension (not to scale): drag or click its two ends, then type its value (double-click or Enter on it to change the value)"),
                     ("D / E", "Measure length / area: click the points, double-click or Enter to finish (drag: one segment / a rectangle)"),
                     ("Y", "Review: markups proposed by agents (greenline-cli); accept or reject each, or a whole batch"),
                     ("U", "Scale: pick the drawing scale, use one written on the sheet, calibrate, or add a region for a detail"),
@@ -8390,6 +8496,7 @@ impl eframe::App for App {
         });
         }
         self.text_editor(&ctx);
+        self.dim_editor(&ctx);
         self.scale_window(&ctx);
         self.goto_overlay(&ctx);
         self.find_bar(&ctx);
@@ -9961,7 +10068,7 @@ mod tests {
         app.find_mut(t).unwrap().fit_box_w();
         let before = app.find(t).unwrap().text_box().unwrap();
         // A measurement last in the selection doesn't confuse the toggle.
-        let m = app.add(0, Kind::Measure { pts: vec![pos2(0.0, 0.0), pos2(50.0, 0.0)], area: false, name: String::new(), value: String::new(), size: 10.0 });
+        let m = app.add(0, Kind::Measure { pts: vec![pos2(0.0, 0.0), pos2(50.0, 0.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 });
         app.selected = vec![t, m];
         app.toggle_format(0);
         assert_eq!(app.shown_format()[0], true);
@@ -11661,7 +11768,7 @@ mod tests {
                 1 => Kind::Cloud { rect: r },
                 2 => Kind::Rect { rect: r },
                 3 => Kind::Poly { pts: vec![pos2(x, y), pos2(x + 100.0, y), pos2(x + 100.0, y + 60.0), pos2(x + 50.0, y + 30.0), pos2(x, y + 60.0)], closed: true },
-                4 => Kind::Measure { pts: vec![pos2(x, y), pos2(x + 100.0, y + 40.0)], area: false, name: String::new(), value: String::new(), size: 10.0 },
+                4 => Kind::Measure { pts: vec![pos2(x, y), pos2(x + 100.0, y + 40.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 },
                 5 => Kind::Pen { pts: (0..120).map(|k| pos2(x + k as f32 * 0.8, y + 30.0 + (k as f32 * 0.3).sin() * 20.0)).collect() },
                 6 => Kind::Text { pos: pos2(x, y), box_w: 110.0, text: "Provide backer rod and sealant at all control joints".into(), size: 10.0 },
                 _ => Kind::Arrow { a: pos2(x, y), b: pos2(x + 90.0, y + 50.0) },
@@ -11961,5 +12068,29 @@ mod tests {
         assert!(app.matching.is_none());
         app.undo();
         assert_eq!(app.find(line).unwrap().color, COLORS[0].0);
+    }
+
+    #[test]
+    fn a_dimension_reads_as_typed_whatever_the_scale() {
+        let mut app = app();
+        app.set_tool(Tool::Dimension);
+        let (a, b) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 100.0)));
+        drag(&mut app, a, b, PLAIN);
+        let (id, _) = app.dim_edit.clone().expect("typing its value");
+        app.dim_edit.as_mut().unwrap().1 = "12'-6\"".into();
+        app.commit_dim_edit();
+        let d = app.find(id).unwrap();
+        assert_eq!(d.label(), "12'-6\"");
+        assert_eq!(d.kind_name(), "Dimension");
+        // A scale on the page changes nothing.
+        app.apply_scale(0, 4.0, "1/4\" = 1'-0\"".into());
+        assert_eq!(app.find(id).unwrap().label(), "12'-6\"");
+        // Left empty, a new one goes.
+        app.set_tool(Tool::Dimension);
+        let c = app.page_to_screen(0, pos2(100.0, 300.0));
+        drag(&mut app, a, c, PLAIN);
+        let (other, _) = app.dim_edit.clone().unwrap();
+        app.commit_dim_edit();
+        assert!(app.find(other).is_none());
     }
 }

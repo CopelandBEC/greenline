@@ -247,7 +247,20 @@ pub enum Kind {
     /// Measurement: a length along open `pts`, or the area inside them when
     /// `area`. `value` is the text drawn on the sheet (`name: 12'-6"`), kept up
     /// to date from the page's scale by `measure::relabel`.
-    Measure { pts: Vec<Pos2>, area: bool, #[serde(default)] name: String, #[serde(default)] value: String, size: f32 },
+    ///
+    /// `typed`: a dimension written in rather than measured (drawings not to
+    /// scale): drawn as it is, whatever the page's scale.
+    Measure {
+        pts: Vec<Pos2>,
+        area: bool,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<String>,
+        size: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -634,6 +647,7 @@ impl Annot {
             Kind::Poly { closed: false, .. } => "Polyline",
             Kind::Poly { closed: true, .. } => "Polygon",
             Kind::Image { .. } => "Stamp",
+            Kind::Measure { typed: Some(_), .. } => "Dimension",
             Kind::Measure { area: false, .. } => "Length",
             Kind::Measure { area: true, .. } => "Area",
         }
@@ -744,11 +758,12 @@ impl Annot {
                 image.hash(&mut h);
                 name.hash(&mut h);
             }
-            Kind::Measure { pts: v, area, name, value, size } => {
+            Kind::Measure { pts: v, area, name, value, typed, size } => {
                 pts(&mut h, v);
                 area.hash(&mut h);
                 name.hash(&mut h);
                 value.hash(&mut h);
+                typed.hash(&mut h);
                 f(&mut h, *size);
             }
         }

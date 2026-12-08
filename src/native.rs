@@ -201,7 +201,7 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
             d.set("C", color(a.color));
             d.set("BS", border_style(a, a.width * k, k));
         }
-        Kind::Measure { pts, area, value, size, .. } if pts.len() >= 2 => {
+        Kind::Measure { pts, area, value, typed, size, .. } if pts.len() >= 2 => {
             // A length along two points is a dimension line, its ticks butt
             // ends; along more, a dimensioned polyline; an area, a polygon.
             let (subtype, it) = match (*area, pts.len()) {
@@ -210,7 +210,7 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
                 _ => ("PolyLine", "PolyLineDimension"),
             };
             d.set("Subtype", name(subtype));
-            d.set("Subj", string(if *area { "Area Measurement" } else { "Length Measurement" }));
+            d.set("Subj", string(if typed.is_some() { "Dimension" } else if *area { "Area Measurement" } else { "Length Measurement" }));
             d.set("C", color(a.color));
             d.set("BS", border_style(a, a.width * k, k));
             let user: Vec<Pos2> = pts.iter().map(|p| m.map(*p)).collect();
@@ -236,7 +236,8 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
             let (r, g, b) = unit(a.color);
             d.set("DA", string(&format!("/Helv {} Tf {} {} {} rg", num(size * k), num(r), num(g), num(b))));
             // Its scale, so Revu measures it again as it's edited (none: a plain line or shape).
-            if let Some(s) = crate::measure::scale_for(on.scales, a.page, pts) {
+            // A dimension written in has none: Revu shows its text as written.
+            if let Some(s) = crate::measure::scale_for(on.scales, a.page, pts).filter(|_| typed.is_none()) {
                 d.set("Measure", measure(s, k, crate::measure::Units::of(value).unwrap_or_default()));
             }
         }
@@ -729,7 +730,17 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                 }
             }
         }
-        Kind::Measure { pts, size, .. } => {
+        Kind::Measure { pts, size, typed, value, .. } => {
+            // A dimension written in: its words as rewritten there (`/Contents`).
+            if let Some(t) = typed {
+                let words = |d: &Dictionary| d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.trim().to_string());
+                if let (Some(then), Some(new)) = (words(was), words(now)) {
+                    if then != new && !new.is_empty() {
+                        *t = new.clone();
+                        *value = new;
+                    }
+                }
+            }
             let key = if now.has(b"L") { "L" } else { "Vertices" };
             if changed(key) {
                 if let Some(v) = nums(now, key).map(|v| view(&v)).filter(|v| v.len() >= 2) {

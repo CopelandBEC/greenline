@@ -2119,13 +2119,15 @@ pub(crate) mod tests {
         drop(doc);
         let region = egui::Rect::from_min_max(pos2(200.0, 300.0), pos2(380.0, 580.0));
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(0, Some(region), 12.0, "1\" = 1'-0\"")];
-        let measure = |pts: Vec<egui::Pos2>, area: bool| annot(0, Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 10.0 });
+        let measure = |pts: Vec<egui::Pos2>, area: bool| annot(0, Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 10.0 });
         let mut annots = vec![
             measure(vec![pos2(40.0, 40.0), pos2(184.0, 40.0)], false),
             measure(vec![pos2(40.0, 100.0), pos2(112.0, 100.0), pos2(112.0, 172.0)], false),
             measure(vec![pos2(40.0, 200.0), pos2(112.0, 200.0), pos2(112.0, 272.0), pos2(40.0, 272.0)], true),
             measure(vec![pos2(220.0, 400.0), pos2(292.0, 400.0)], false),
             annot(1, Kind::Rect { rect: egui::Rect::from_min_max(pos2(10.0, 10.0), pos2(50.0, 50.0)) }),
+            // A dimension written in: as written, with no scale of its own.
+            annot(0, Kind::Measure { pts: vec![pos2(40.0, 500.0), pos2(150.0, 500.0)], area: false, name: String::new(), value: String::new(), typed: Some("3'-0\" NTS".into()), size: 10.0 }),
         ];
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
         let values: Vec<String> = annots[..4].iter().map(|a| if let Kind::Measure { value, .. } = &a.kind { value.clone() } else { unreachable!() }).collect();
@@ -2149,6 +2151,10 @@ pub(crate) mod tests {
         let lo = lopdf::Document::load(f("editable.pdf")).unwrap();
         let page = lo.get_dictionary(lo.get_pages()[&1]).unwrap();
         let dicts: Vec<&lopdf::Dictionary> = page.get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
+        assert_eq!(text(dicts[4], "Contents"), "3'-0\" NTS");
+        assert_eq!(text(dicts[4], "Subj"), "Dimension");
+        assert!(dicts[4].get(b"Measure").is_err(), "a dimension written in isn't measured");
+        let dicts = &dicts[..4];
         assert_eq!(dicts.iter().map(|d| (name(d, "Subtype"), name(d, "IT"))).collect::<Vec<_>>(), [("Line".into(), "LineDimension".into()), ("PolyLine".into(), "PolyLineDimension".into()), ("Polygon".into(), "PolygonDimension".into()), ("Line".into(), "LineDimension".into())]);
         assert_eq!(text(dicts[0], "Contents"), "8'-0\"");
         assert_eq!(text(dicts[0], "DA"), "/Helv 10 Tf 1 0 0 rg", "its value's size and color");
@@ -3019,8 +3025,8 @@ pub(crate) mod tests {
         drop(doc);
         let l = vec![pos2(50.0, 50.0), pos2(350.0, 50.0), pos2(350.0, 150.0), pos2(150.0, 150.0), pos2(150.0, 350.0), pos2(50.0, 350.0)];
         let mut annots = vec![
-            annot(0, Kind::Measure { pts: l, area: true, name: "Roof A".into(), value: String::new(), size: 10.0 }),
-            annot(0, Kind::Measure { pts: vec![pos2(50.0, 500.0), pos2(350.0, 500.0)], area: false, name: String::new(), value: String::new(), size: 10.0 }),
+            annot(0, Kind::Measure { pts: l, area: true, name: "Roof A".into(), value: String::new(), typed: None, size: 10.0 }),
+            annot(0, Kind::Measure { pts: vec![pos2(50.0, 500.0), pos2(350.0, 500.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 }),
         ];
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\"")];
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
@@ -3488,7 +3494,7 @@ mod sample {
 
             let y4 = y3 + 110.0;
             label(&mut annots, &mut add, page, pos2(col(0), y4), "11. Measurements at 1/4\" = 1'-0\" (this sheet's scale): a length, a run of three, an area. Drag an end: does Revu measure it again? Measure something new: does Revu use 1/4\" = 1'-0\"?");
-            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 9.0 };
+            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 9.0 };
             add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
             add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
             add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
