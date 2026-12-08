@@ -21,6 +21,8 @@ dunce = "=1.0.5"
 # Already in the tree (through egui-winit): pictures pasted from the clipboard, which egui doesn't hand over.
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
 skrifa = "=0.44.0"
+# Turns an editable export's stamps into native annotations (`native::finish`): PDFium can't write their arrays.
+lopdf = { version = "=0.48.0", default-features = false }
 # Already in the tree (through hashbrown): the markup geometry cache's key.
 foldhash = "=0.2.0"
 

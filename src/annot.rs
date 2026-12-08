@@ -952,12 +952,22 @@ impl Annot {
         out
     }
 
-    /// Whether the outline can be dashed or patterned.
+    /// A callout's first leader before it reaches its anchor: where it leaves
+    /// the box (square to the side facing the anchor), and the bend after a
+    /// short landing, where it turns to the anchor and extra leaders start.
+    pub fn leader_path(&self) -> Option<(Pos2, Pos2)> {
+        let Kind::Callout { anchor, size, .. } = &self.kind else { return None };
+        let (start, normal) = leader_start(self.text_box()?, *anchor);
+        let room = (*anchor - start).dot(normal) - arrow_len(self.width) - 1.0;
+        Some((start, start + normal * landing(*size).min(room.max(0.0))))
+    }
+
     /// Whether its tips take an end style (`Style::end`): callouts and arrows.
     pub fn takes_end(&self) -> bool {
         matches!(self.kind, Kind::Callout { .. } | Kind::Arrow { .. })
     }
 
+    /// Whether the outline can be dashed or patterned.
     pub fn takes_line_type(&self) -> bool {
         matches!(self.kind, Kind::Callout { .. } | Kind::Cloud { .. } | Kind::Rect { .. } | Kind::Ellipse { .. } | Kind::Arrow { .. } | Kind::Line { .. } | Kind::Pen { .. } | Kind::Poly { .. })
     }
@@ -990,12 +1000,7 @@ impl Annot {
         match &self.kind {
             Kind::Callout { anchor, text, size, leaders, .. } => {
                 let r = self.text_box().unwrap();
-                // The first leader leaves the box square to its side for a short
-                // landing, then bends to the target; extra leaders run from that
-                // bend to their own arrowheads.
-                let (start, normal) = leader_start(r, *anchor);
-                let room = (*anchor - start).dot(normal) - arrow_len(w) - 1.0;
-                let knee = start + normal * landing(*size).min(room.max(0.0));
+                let (start, knee) = self.leader_path().unwrap();
                 let end = self.style.end;
                 if !r.contains(*anchor) {
                     arrow_path_prims(&mut out, &[start, knee], *anchor, w, c, end);
