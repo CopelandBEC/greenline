@@ -1879,9 +1879,13 @@ pub(crate) mod tests {
         });
         edit(0, ":5", &|d| { d.remove(b"BE"); });
         edit(0, ":6", &|d| { d.set("Rect", real(&ms[0].rect(r(200.0, 200.0, 150.0, 80.0)))); d.set("RD", real(&[0.0, 0.0, 0.0, 0.0])); });
-        edit(0, ":7", &|d| { let [l, b, rr, t] = ms[0].rect(r(30.0, 300.0, 200.0, 25.0)); d.set("QuadPoints", real(&[l, t, rr, t, l, b, rr, b])); });
+        edit(0, ":7", &|d| {
+            let quad = |q: egui::Rect| { let [l, b, rr, t] = ms[0].rect(q); [l, t, rr, t, l, b, rr, b] };
+            d.set("QuadPoints", real(&[quad(r(30.0, 300.0, 200.0, 25.0)), quad(r(30.0, 340.0, 80.0, 25.0))].concat()));
+        });
         edit(0, ":8", &|d| { d.set("Vertices", real(&user(0, &[pos2(30.0, 400.0), pos2(100.0, 380.0), pos2(80.0, 460.0), pos2(20.0, 450.0)]))); d.set("IC", real(&[1.0, 0.0, 0.0])); });
-        edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); });
+        // Dashed there, its width reset to the default (no `/W`: a point).
+        edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); bs.remove(b"W"); });
         edit(0, ":10", &|d| d.set("InkList", vec![real(&user(0, &[pos2(30.0, 500.0), pos2(70.0, 530.0)])), real(&user(0, &[pos2(100.0, 500.0), pos2(120.0, 520.0), pos2(140.0, 500.0)]))]));
         edit(1, ":11", &|d| {
             d.set("DA", text_str("/Helv 12 Tf 0 1 1 0 k"));
@@ -1914,7 +1918,7 @@ pub(crate) mod tests {
         lo.save(f("revu.pdf")).unwrap();
 
         let back = carried(&f("revu.pdf"));
-        assert_eq!(back.len(), annots.len() + 1, "ink with two strokes is two pen markups");
+        assert_eq!(back.len(), annots.len() + 2, "ink with two strokes is two pen markups, a highlight of two areas two highlights");
         let Kind::Text { pos, box_w, text, size } = &back[0].kind else { panic!() };
         assert_eq!((text.as_str(), *size), ("Seal all joints\n\ntyp. & laps", 16.0));
         assert!((*pos - pos2(40.0, 40.0)).length() < 0.01 && (box_w - 260.0).abs() < 0.01 && back[0].style.box_h.is_some_and(|h| (h - 160.0).abs() < 0.01), "{pos:?} {box_w} {:?}", back[0].style.box_h);
@@ -1935,24 +1939,26 @@ pub(crate) mod tests {
         assert!(matches!(back[5].kind, Kind::Rect { .. }), "made plain");
         assert!(matches!(back[6].kind, Kind::Ellipse { rect } if (rect.min - pos2(201.0, 201.0)).length() < 0.01 && (rect.max - pos2(349.0, 279.0)).length() < 0.01), "{:?}", back[6].kind);
         assert!(matches!(back[7].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 300.0)).length() < 0.01 && (rect.width() - 200.0).abs() < 0.01));
-        assert!(matches!(&back[8].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
-        assert_eq!(back[8].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 255)));
-        assert!(back[9].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[9].style.line);
-        assert!(matches!(&back[10].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 3 && back[11].page == 0), "the stroke added follows");
-        let Kind::Text { pos, box_w, .. } = &back[12].kind else { panic!() };
+        assert!(matches!(back[8].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 340.0)).length() < 0.01 && (rect.width() - 80.0).abs() < 0.01), "its second area");
+        assert!(matches!(&back[9].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
+        assert_eq!(back[9].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 255)));
+        assert!(back[10].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[10].style.line);
+        assert_eq!(back[10].width, 1.0, "the default width");
+        assert!(matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[12].kind, Kind::Pen { pts } if pts.len() == 3 && back[12].page == 0), "the stroke added follows");
+        let Kind::Text { pos, box_w, .. } = &back[13].kind else { panic!() };
         assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
-        assert_eq!(back[12].color, [255, 0, 0], "CMYK red");
-        assert!(same(&back[13], &annots[12]));
+        assert_eq!(back[13].color, [255, 0, 0], "CMYK red");
+        assert!(same(&back[14], &annots[12]));
         let mut whole = annots[13].clone();
         whole.translate_whole(egui::vec2(30.0, 0.0));
-        assert!(same(&back[14], &whole), "{:?}", back[14].kind);
-        assert!(matches!(back[15].kind, Kind::Line { .. }), "an arrow without ends is a line");
-        let Kind::Callout { anchor, pos, box_w, .. } = &back[16].kind else { panic!() };
-        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[16].kind);
-        assert_eq!(back[16].color, [0, 0, 255], "the rich text's color");
-        assert_eq!(back[17].width, 4.0);
+        assert!(same(&back[15], &whole), "{:?}", back[15].kind);
+        assert!(matches!(back[16].kind, Kind::Line { .. }), "an arrow without ends is a line");
+        let Kind::Callout { anchor, pos, box_w, .. } = &back[17].kind else { panic!() };
+        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[17].kind);
+        assert_eq!(back[17].color, [0, 0, 255], "the rich text's color");
+        assert_eq!(back[18].width, 4.0);
         let probe = |a: &Annot| crate::native::tests_dashes(a);
-        assert_eq!(probe(&back[17]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
+        assert_eq!(probe(&back[18]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
     }
 
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and

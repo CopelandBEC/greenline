@@ -363,7 +363,8 @@ fn resolved(d: &Dictionary, doc: &lopdf::Document) -> Dictionary {
 /// callout whose tip was moved keeps its box where it was. Only an annotation
 /// moved by its `/Rect` alone (as PDFium moves one), its points left as they
 /// were, goes by `moved` (how far its rectangle's center went, view points).
-/// Returns any markups it's become more of: pen strokes added to its ink.
+/// Returns any markups it's become more of: pen strokes added to its ink,
+/// areas added to its highlight.
 pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser, moved: egui::Vec2) -> Vec<Annot> {
     let subtype = |d: &Dictionary| d.get(b"Subtype").and_then(Object::as_name).map(<[u8]>::to_vec).ok();
     let (Some(at), Some(at_was)) = (nums(now, "Rect").filter(|r| r.len() == 4), nums(was, "Rect").filter(|r| r.len() == 4)) else {
@@ -415,7 +416,8 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
             a.color = c;
         }
     }
-    let width = |d: &Dictionary| d.get(b"BS").and_then(Object::as_dict).ok().and_then(|bs| bs.get(b"W").ok()?.as_float().ok());
+    // (A border without `/W` is a point wide.)
+    let width = |d: &Dictionary| d.get(b"BS").and_then(Object::as_dict).ok().map(|bs| bs.get(b"W").and_then(Object::as_float).unwrap_or(1.0));
     if !matches!(a.kind, Kind::Text { .. } | Kind::Highlight { .. }) {
         if let Some(w) = width(now).filter(|w| width(was).is_none_or(|x| (x - w).abs() > 0.01)) {
             a.width = (w / k).max(0.1);
@@ -494,9 +496,14 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
             }
         }
         Kind::Highlight { rect } => {
+            // Each quadrilateral its own highlight (lines of text highlighted there, say).
             if changed("QuadPoints") {
                 if let Some(q) = nums(now, "QuadPoints").filter(|q| q.len() >= 8) {
-                    *rect = view(&q).into_iter().fold(egui::Rect::NOTHING, |r, p| r.union(egui::Rect::from_min_max(p, p)));
+                    let mut it = q.chunks_exact(8).map(|quad| view(quad).into_iter().fold(egui::Rect::NOTHING, |r, p| r.union(egui::Rect::from_min_max(p, p))));
+                    if let Some(first) = it.next() {
+                        *rect = first;
+                    }
+                    more = it.map(|r| Annot { kind: Kind::Highlight { rect: r }, ..a.clone() }).collect();
                 }
             }
         }
@@ -804,7 +811,7 @@ fn points_in(v: &str) -> Option<f32> {
 /// A CSS color: `#rrggbb`, `#rgb` or `rgb(r, g, b)`.
 fn css_color(v: &str) -> Option<crate::annot::Rgb> {
     let v = v.trim();
-    if let Some(h) = v.strip_prefix('#') {
+    if let Some(h) = v.strip_prefix('#').filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
         let n = |s: &str| u8::from_str_radix(s, 16).ok();
         return match h.len() {
             6 => Some([n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?]),
@@ -1196,6 +1203,7 @@ mod tests {
         let mixed = rich_text_back("<body style=\"color:#ff0000\"><p>a <span style=\"color:rgb(0, 0, 255);font-size:9pt\">b</span></p></body>").unwrap();
         assert_eq!((mixed.size, mixed.color), (None, None), "not all of it");
         assert_eq!(rich_text_back("<body><p style=\"color:#0a0\">x</p></body>").unwrap().color, Some([0, 170, 0]));
+        assert_eq!(rich_text_back("<body><p style=\"color:#é0\">x</p></body>").unwrap().color, None, "not a color");
         assert_eq!(rich_text_back("plain words"), None);
     }
 
