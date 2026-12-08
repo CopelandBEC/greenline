@@ -664,6 +664,11 @@ pub struct App {
     show_help: bool,
     /// The window for picking "My toolbar" buttons.
     customize_bar: bool,
+    /// Pages' characters and their boxes (document generation, page), for highlighting text.
+    page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
+    chars_asked: HashSet<(u64, usize)>,
+    /// A highlight being dragged along text: the character it started on.
+    text_hl: Option<usize>,
     /// The dimension whose value is being typed, and the text so far.
     dim_edit: Option<(u64, String)>,
     /// Match format: the look picked up, given to each markup clicked (Esc ends).
@@ -860,6 +865,9 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            page_chars: HashMap::new(),
+            chars_asked: HashSet::new(),
+            text_hl: None,
             dim_edit: None,
             matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
@@ -2157,6 +2165,12 @@ impl App {
                 Resp::Found { generation, id, page, hits, more } if generation == self.generation && id == self.find.id => {
                     self.find.more |= more;
                     self.on_found(page, hits);
+                }
+                Resp::Chars { generation, page, chars } => {
+                    if self.page_chars.len() > 64 {
+                        self.page_chars.clear();
+                    }
+                    self.page_chars.insert((generation, page), chars);
                 }
                 Resp::PageText { generation, page, text, runs } if generation == self.generation => {
                     self.scale_win.found.insert(page, measure::find_scales(&text));
@@ -4406,6 +4420,17 @@ impl App {
         });
         self.shift = mods.shift;
         self.hover = hover.filter(|_| resp.hovered());
+        // The highlighter follows text: the page under it has its characters read.
+        if self.tool == Tool::Highlight {
+            if let Some(pg) = self.hover.and_then(|h| self.page_at(h)) {
+                let key = (self.generation, pg);
+                if self.chars_asked.insert(key) {
+                    if let Some(w) = &self.worker {
+                        w.send(Req::Chars { generation: self.generation, page: pg });
+                    }
+                }
+            }
+        }
 
         if resp.hovered() {
             if zoom_delta != 1.0 {
@@ -4484,6 +4509,14 @@ impl App {
                     }
                 }
                 Tool::Text => CursorIcon::Text,
+                // Over text the highlighter follows it.
+                Tool::Highlight
+                    if hover.and_then(|h| self.page_at(h).map(|pg| (pg, self.screen_to_page(pg, h)))).is_some_and(|(pg, p)| {
+                        self.page_chars.get(&(self.generation, pg)).is_some_and(|c| crate::pdf::char_at(c, p, 1.0 / self.zoom).is_some())
+                    }) && !mods.single =>
+                {
+                    CursorIcon::Text
+                }
                 _ => CursorIcon::Crosshair,
             };
             ctx.set_cursor_icon(icon);
@@ -4538,8 +4571,43 @@ impl App {
                 }
             }
             Tool::Pen => Drag::Pen { page, pts: vec![p] },
-            _ => Drag::Create { page, start: p, cur: p },
+            _ => {
+                // A highlight started on text follows the text (Alt: a plain box).
+                self.text_hl = None;
+                if self.tool == Tool::Highlight && !mods.single {
+                    if let Some(chars) = self.page_chars.get(&(self.generation, page)) {
+                        self.text_hl = crate::pdf::char_at(chars, p, 1.0 / self.zoom);
+                    }
+                }
+                Drag::Create { page, start: p, cur: p }
+            }
         };
+    }
+
+    /// The lines of text a highlight dragged from its start character to `cur` covers.
+    fn text_hl_lines(&self, page: usize, cur: Pos2) -> Option<Vec<Rect>> {
+        let start = self.text_hl?;
+        let chars = self.page_chars.get(&(self.generation, page))?;
+        let end = crate::pdf::char_at(chars, cur, f32::INFINITY)?;
+        Some(crate::pdf::text_lines(chars, start, end))
+    }
+
+    /// A highlight along text: one per line, grouped, as one undo step.
+    fn add_text_highlight(&mut self, page: usize, lines: Vec<Rect>) {
+        if lines.is_empty() {
+            return;
+        }
+        self.snapshot();
+        let group = (lines.len() > 1).then(|| self.next_group());
+        let mut ids = Vec::new();
+        for r in lines {
+            let id = self.add(page, Kind::Highlight { rect: r });
+            if let Some(a) = self.find_mut(id) {
+                a.group = group;
+            }
+            ids.push(id);
+        }
+        self.changed();
     }
 
     fn update_drag(&mut self, screen: Pos2, delta: Vec2) {
@@ -4800,6 +4868,14 @@ impl App {
     }
 
     fn create(&mut self, page: usize, start: Pos2, end: Pos2, dragged: bool) {
+        if self.tool == Tool::Highlight && self.text_hl.is_some() {
+            let lines = self.text_hl_lines(page, end);
+            self.text_hl = None;
+            if let Some(lines) = lines {
+                self.add_text_highlight(page, lines);
+                return;
+            }
+        }
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
         // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
         let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
@@ -6188,7 +6264,12 @@ impl App {
                     } else {
                         *cur
                     };
-                    let preview = self.preview_kind(*start, cur);
+                    let along_text = if self.tool == Tool::Highlight { self.text_hl_lines(i, cur) } else { None };
+                    let preview = if along_text.is_some() { None } else { self.preview_kind(*start, cur) };
+                    for r in along_text.unwrap_or_default() {
+                        let a = self.sketch(i, self.color(), Kind::Highlight { rect: r });
+                        paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
+                    }
                     if let Some(kind) = preview {
                         let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                         let mut a = self.sketch(i, color, kind);
@@ -8242,6 +8323,7 @@ impl App {
                     ("C", "Callout: press on the target, drag to where the note goes (click = quick note)"),
                     ("T", "Text box (click, or drag for width)"),
                     ("K / R / B / H", "Revision cloud / rectangle / ellipse / highlight (drag; Shift: square or circle)"),
+                    ("H on text", "The highlighter follows the text: drag from a word to another and each line between is highlighted (Alt+drag: a plain box)"),
                     ("A / L / P", "Arrow / line / pen"),
                     ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
                     ("Shift+D", "Dimension (not to scale): drag or click its two ends, then type its value (double-click or Enter on it to change the value)"),
@@ -12092,5 +12174,33 @@ mod tests {
         let (other, _) = app.dim_edit.clone().unwrap();
         app.commit_dim_edit();
         assert!(app.find(other).is_none());
+    }
+
+    #[test]
+    fn a_highlight_started_on_text_follows_its_lines() {
+        let mut app = app();
+        // Two lines of five characters, 10 pt apart.
+        let mut chars = Vec::new();
+        for (line, y) in [(0, 100.0), (1, 112.0)] {
+            for i in 0..5 {
+                let x = 100.0 + i as f32 * 6.0;
+                chars.push((char::from(b'a' + line * 5 + i as u8), Rect::from_min_size(pos2(x, y), vec2(6.0, 10.0))));
+            }
+        }
+        app.page_chars.insert((app.generation, 0), Arc::new(chars));
+        app.set_tool(Tool::Highlight);
+        // From the third character of the first line to the second of the next.
+        let (a, b) = (app.page_to_screen(0, pos2(115.0, 105.0)), app.page_to_screen(0, pos2(108.0, 117.0)));
+        drag(&mut app, a, b, PLAIN);
+        let mut hl: Vec<(Rect, Option<u64>)> = app.annots.iter().map(|a| match a.kind { Kind::Highlight { rect } => (rect, a.group), _ => panic!() }).collect();
+        hl.sort_by(|x, y| x.0.min.y.total_cmp(&y.0.min.y));
+        assert_eq!(hl.len(), 2);
+        assert_eq!(hl[0].0, Rect::from_min_max(pos2(112.0, 100.0), pos2(130.0, 110.0)));
+        assert_eq!(hl[1].0, Rect::from_min_max(pos2(100.0, 112.0), pos2(112.0, 122.0)));
+        assert!(hl[0].1.is_some() && hl[0].1 == hl[1].1, "one group");
+        // Off the text it's a box as before.
+        let (c, d) = (app.page_to_screen(0, pos2(300.0, 300.0)), app.page_to_screen(0, pos2(350.0, 320.0)));
+        drag(&mut app, c, d, PLAIN);
+        assert!(app.annots.iter().any(|a| matches!(a.kind, Kind::Highlight { rect } if rect == Rect::from_min_max(pos2(300.0, 300.0), pos2(350.0, 320.0)))));
     }
 }

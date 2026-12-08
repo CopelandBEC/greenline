@@ -54,6 +54,8 @@ pub enum Req {
     Export { src: PathBuf, layout: Option<Layout>, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String, scales: Vec<crate::measure::Scale> },
     /// A page's text, for the scales written on it.
     PageText { generation: u64, page: usize },
+    /// A page's characters and their boxes, for highlighting text.
+    Chars { generation: u64, page: usize },
     /// Write a new PDF of `pages` blank pages, `size` points each.
     Create { path: PathBuf, size: Vec2, pages: usize },
     /// A picture of the region inside `outline` (view points) of page `page`, at
@@ -84,6 +86,8 @@ pub enum Resp {
     Exported(Result<(PathBuf, usize), String>),
     /// The page's text, and its runs (one line in one font) with their boxes in view points.
     PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
+    /// A page's characters with their boxes in view points (`pdf::chars`).
+    Chars { generation: u64, page: usize, chars: Arc<Vec<(char, egui::Rect)>> },
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
     /// A snapshot (`Req::Snapshot`): the picture and its size in points, or why not.
@@ -312,6 +316,11 @@ fn run(
                     .map(|r| (egui::Rect::from_min_max(pos2(r.rect[0] as f32, r.rect[1] as f32), pos2(r.rect[2] as f32, r.rect[3] as f32)), r.text))
                     .collect();
                 Resp::PageText { generation, page, text, runs }
+            }
+            Req::Chars { generation, page } => {
+                let Some(d) = docs.get(&generation) else { continue };
+                let chars = loaded.get(d, generation, page).ok().and_then(|p| crate::pdf::chars(p).ok()).unwrap_or_default();
+                Resp::Chars { generation, page, chars: Arc::new(chars) }
             }
             Req::Search { generation, id, mut pages, query } => {
                 let Some(d) = docs.get(&generation) else { continue };
@@ -3252,6 +3261,13 @@ pub(crate) mod tests {
         let r = hits[0][0];
         assert!(r.min.y > 485.0 && r.max.y < 502.0 && r.min.x > 50.0, "{r:?}");
         assert!(crate::pdf::search_page(&page, "  ").unwrap().0.is_empty());
+        // Its characters, for highlighting text: in order, on that line.
+        let chars = crate::pdf::chars(&page).unwrap();
+        let text: String = chars.iter().map(|c| c.0).collect();
+        assert_eq!(text, "Check the SILL flashing; sill pan");
+        assert!(chars.iter().all(|(_, r)| r.min.y > 480.0 && r.max.y < 505.0), "{chars:?}");
+        assert!(chars.windows(2).all(|w| w[1].1.min.x >= w[0].1.min.x));
+        assert_eq!(crate::pdf::text_lines(&chars, 0, chars.len() - 1).len(), 1);
     }
 
     /// Page with an inherited MediaBox and a visible, non-printing annotation:

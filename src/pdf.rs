@@ -58,6 +58,54 @@ pub fn text_runs(page: &PdfPage) -> anyhow::Result<Vec<TextRun>> {
     Ok(out)
 }
 
+/// The page's characters in content order, each with its box in view points
+/// (loose: the line's full height), for highlighting text. Spaces PDFium
+/// generated between words come too (with a box between theirs), so a
+/// highlight runs across them; characters with no box don't.
+pub fn chars(page: &PdfPage) -> anyhow::Result<Vec<(char, Rect)>> {
+    let m = ViewToUser::for_page(page)?;
+    let text = page.text()?;
+    let mut out: Vec<(char, Rect)> = Vec::new();
+    for c in text.chars().iter() {
+        let Some(ch) = c.unicode_char() else { continue };
+        if ch == '\r' || ch == '\n' {
+            continue;
+        }
+        let r = c.loose_bounds().map(|b| view_rect(&m, &b)).unwrap_or(Rect::NOTHING);
+        if r.is_positive() {
+            out.push((ch, r));
+        }
+    }
+    Ok(out)
+}
+
+/// The lines of text from character `a` to character `b` (either way round)
+/// of `chars` (`chars`), one box each: a new line where the next character
+/// isn't level with the last or starts back to its left.
+pub fn text_lines(chars: &[(char, Rect)], a: usize, b: usize) -> Vec<Rect> {
+    let (lo, hi) = (a.min(b), a.max(b).min(chars.len().saturating_sub(1)));
+    let mut out: Vec<Rect> = Vec::new();
+    let mut last: Option<Rect> = None;
+    for (_, r) in chars.iter().take(hi + 1).skip(lo) {
+        let same_line = last.is_some_and(|l| {
+            let overlap = l.max.y.min(r.max.y) - l.min.y.max(r.min.y);
+            overlap > 0.5 * l.height().min(r.height()) && r.center().x > l.min.x - 0.5 * l.height()
+        });
+        match out.last_mut() {
+            Some(cur) if same_line => *cur = cur.union(*r),
+            _ => out.push(*r),
+        }
+        last = Some(*r);
+    }
+    out
+}
+
+/// The character at `p` or, failing that, the nearest within `tol` view points.
+pub fn char_at(chars: &[(char, Rect)], p: Pos2, tol: f32) -> Option<usize> {
+    let d = |r: &Rect| r.distance_to_pos(p);
+    chars.iter().enumerate().filter(|(_, (_, r))| d(r) <= tol).min_by(|x, y| d(&x.1 .1).total_cmp(&d(&y.1 .1))).map(|(i, _)| i)
+}
+
 /// Where `query` appears on the page (case-insensitive): one entry per match,
 /// with a box per line it spans, in view points; and whether there were more
 /// than the 5000 reported.
