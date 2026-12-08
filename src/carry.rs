@@ -65,8 +65,9 @@ pub struct PageAt {
     /// how its scales find it again (pages can be moved elsewhere).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<u64>,
-    /// View to PDF space (`ViewToUser::parts`), for a page with scales: their
-    /// regions follow the page turned or cropped elsewhere since.
+    /// View to PDF space (`ViewToUser::parts`), for a page with scales or
+    /// markups: scales' regions follow the page turned or cropped elsewhere
+    /// since, and its annotations are read against what was written for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_user: Option<[f32; 6]>,
 }
@@ -368,7 +369,9 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let mut more = Vec::new();
             // Placed by what its annotation says now (`native::revise`), or else moved along with it.
             let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
-            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &m, rotate)?)));
+            // What was written for it, on its page as exported (cropped as it was then, say).
+            let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
+            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &then, rotate)?)));
             match native {
                 Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &m, d),
                 None => b.translate_whole(d),

@@ -1163,12 +1163,14 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         let sizes = page_sizes(&doc)?;
         // Pages with scales are told again by what they're drawn with (as written: flattened markups included).
         let scaled: std::collections::HashSet<usize> = scales.iter().map(|s| s.page).collect();
+        // Pages with markups keep their view-to-PDF transform too: what their annotations' keys were written in.
+        let marked: std::collections::HashSet<usize> = carried.iter().map(|&i| annots[i].page).collect();
         let pages = (0..n)
             .map(|pi| {
                 let page = doc.pages().get(pi)?;
                 let scaled = scaled.contains(&(pi as usize));
                 let look = scaled.then(|| crate::carry::look(&page));
-                let to_user = if scaled { Some(ViewToUser::for_page(&page)?.parts()) } else { None };
+                let to_user = if scaled || marked.contains(&(pi as usize)) { Some(ViewToUser::for_page(&page)?.parts()) } else { None };
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1912,6 +1914,8 @@ pub(crate) mod tests {
         });
         // Its border taken away: a point wide and solid.
         edit(1, ":12", &|d| { d.remove(b"BS"); });
+        // Its border given the old way, dashed.
+        edit(0, ":5", &|d| { d.remove(b"BS"); d.set("Border", vec![0.0.into(), 0.0.into(), 4.0.into(), real(&[3.0, 3.0])]); });
         // Twice as wide, its dashes as the file had them.
         edit(1, ":16", &|d| d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0));
         // A leader taken away.
@@ -1939,6 +1943,7 @@ pub(crate) mod tests {
         assert!(back[4].style.hatch.is_some(), "what has no key stays");
         assert!(matches!(back[4].kind, Kind::Rect { rect } if (rect.min - pos2(251.0, 31.0)).length() < 0.01 && (rect.width() - 98.0).abs() < 0.01), "inside its border, now thicker: {:?}", back[4].kind);
         assert!(matches!(back[5].kind, Kind::Rect { .. }), "made plain");
+        assert!(back[5].width == 4.0 && back[5].style.line.is_some(), "a dashed /Border: {:?}", back[5]);
         assert!(matches!(back[6].kind, Kind::Ellipse { rect } if (rect.min - pos2(201.0, 201.0)).length() < 0.01 && (rect.max - pos2(349.0, 279.0)).length() < 0.01), "{:?}", back[6].kind);
         assert!(matches!(back[7].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 300.0)).length() < 0.01 && (rect.width() - 200.0).abs() < 0.01));
         assert!(matches!(back[8].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 340.0)).length() < 0.01 && (rect.width() - 80.0).abs() < 0.01), "its second area");

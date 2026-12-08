@@ -417,16 +417,27 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         }
     }
     // (A border without `/W`, or without `/BS` and `/Border`, is a point wide and solid.)
-    let width = |d: &Dictionary| match (d.get(b"BS").and_then(Object::as_dict), d.get(b"Border").ok().and_then(floats)) {
+    // The legacy `/Border` ([h v width [dashes]]) where there's no `/BS`.
+    let legacy = |d: &Dictionary| -> Option<(f32, Option<Vec<f32>>)> {
+        let b = d.get(b"Border").ok()?.as_array().ok()?;
+        Some((b.get(2)?.as_float().ok()?, b.get(3).and_then(floats)))
+    };
+    let width = |d: &Dictionary| match (d.get(b"BS").and_then(Object::as_dict), legacy(d)) {
         (Ok(bs), _) => Some(bs.get(b"W").and_then(Object::as_float).unwrap_or(1.0)),
-        (_, Some(b)) if b.len() >= 3 => Some(b[2]),
+        (_, Some((w, _))) => Some(w),
         _ => Some(1.0),
     };
     if !matches!(a.kind, Kind::Text { .. } | Kind::Highlight { .. }) {
         if let Some(w) = width(now).filter(|w| width(was).is_none_or(|x| (x - w).abs() > 0.01)) {
             a.width = (w / k).max(0.1);
         }
-        let style = |d: &Dictionary| Some(d.get(b"BS").and_then(Object::as_dict).ok().map_or((b"S".to_vec(), None), |bs| (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(|o| floats(o)))));
+        let style = |d: &Dictionary| {
+            Some(match (d.get(b"BS").and_then(Object::as_dict), legacy(d)) {
+                (Ok(bs), _) => (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(floats)),
+                (_, Some((_, Some(dashes)))) => (b"D".to_vec(), Some(dashes)),
+                _ => (b"S".to_vec(), None),
+            })
+        };
         if let (Some(then), Some(now_)) = (style(was), style(now)) {
             // (A width changed alone keeps the dashes as long as the file says: a line type
             // of dashes that grows with the width is matched again. One with symbols, which
