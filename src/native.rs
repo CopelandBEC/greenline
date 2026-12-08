@@ -277,11 +277,29 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
 /// here, so the drawings' streams (most of a set) are left unread, but for the
 /// streams other objects are kept in. (Emptied, lopdf would read them in after.)
 fn load_light(bytes: &[u8]) -> lopdf::Result<lopdf::Document> {
+    load_keeping(bytes, &[])
+}
+
+/// Streams a light load keeps too, while one that asks for them runs.
+/// (lopdf's filter is a plain function, run on rayon's threads.)
+static KEPT: std::sync::RwLock<Vec<lopdf::ObjectId>> = std::sync::RwLock::new(Vec::new());
+
+/// `load_light`, keeping the streams `keep` too.
+fn load_keeping(bytes: &[u8], keep: &[lopdf::ObjectId]) -> lopdf::Result<lopdf::Document> {
     let lighter: lopdf::FilterFunc = |id, o| match o {
-        Object::Stream(s) if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") => None,
+        Object::Stream(s) if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") && !KEPT.read().unwrap_or_else(|e| e.into_inner()).contains(&id) => None,
         _ => Some((id, o.clone())),
     };
-    lopdf::Document::load_mem_with_options(bytes, lopdf::LoadOptions { filter: Some(lighter), ..Default::default() })
+    let load = || lopdf::Document::load_mem_with_options(bytes, lopdf::LoadOptions { filter: Some(lighter), ..Default::default() });
+    if keep.is_empty() {
+        return load();
+    }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    *KEPT.write().unwrap_or_else(|e| e.into_inner()) = keep.to_vec();
+    let doc = load();
+    KEPT.write().unwrap_or_else(|e| e.into_inner()).clear();
+    doc
 }
 
 /// What the annotations named `<prefix>…` in a PDF say now, as saved by
@@ -292,21 +310,35 @@ pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictio
 
 impl Written {
     pub fn read(bytes: &[u8], prefix: &str) -> anyhow::Result<Written> {
-        let doc = load_light(bytes)?;
-        let mut out = Written::default();
-        for (i, (_, page_id)) in doc.get_pages().into_iter().enumerate() {
-            let Ok(annots) = doc.get_dictionary(page_id).and_then(|p| p.get_deref(b"Annots", &doc)).and_then(Object::as_array) else { continue };
-            for a in annots {
-                let id = a.as_reference().ok();
-                let Ok(d) = (match a {
-                    Object::Reference(id) => doc.get_dictionary(*id),
-                    o => o.as_dict(),
-                }) else {
-                    continue;
-                };
-                let Some(nm) = d.get_deref(b"NM", &doc).ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
-                out.0.entry((i, nm)).or_default().push((id, resolved(d, &doc)));
+        // Each annotation named so, with its page and object.
+        let named = |doc: &lopdf::Document| -> Vec<(usize, Option<lopdf::ObjectId>, String, Dictionary)> {
+            let mut out = Vec::new();
+            for (i, (_, page_id)) in doc.get_pages().into_iter().enumerate() {
+                let Ok(annots) = doc.get_dictionary(page_id).and_then(|p| p.get_deref(b"Annots", doc)).and_then(Object::as_array) else { continue };
+                for a in annots {
+                    let Ok(d) = (match a {
+                        Object::Reference(id) => doc.get_dictionary(*id),
+                        o => o.as_dict(),
+                    }) else {
+                        continue;
+                    };
+                    let Some(nm) = d.get_deref(b"NM", doc).ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
+                    out.push((i, a.as_reference().ok(), nm, d.clone()));
+                }
             }
+            out
+        };
+        let mut doc = load_light(bytes)?;
+        let mut found = named(&doc);
+        // Rich text kept as a stream (a text stream, as the standard allows): read again with it.
+        let streams: Vec<_> = found.iter().filter_map(|(.., d)| d.get(b"RC").ok()?.as_reference().ok()).filter(|id| doc.get_object(*id).is_err()).collect();
+        if !streams.is_empty() {
+            doc = load_keeping(bytes, &streams)?;
+            found = named(&doc);
+        }
+        let mut out = Written::default();
+        for (i, id, nm, d) in found {
+            out.0.entry((i, nm)).or_default().push((id, resolved(&d, &doc)));
         }
         Ok(out)
     }
@@ -579,13 +611,16 @@ pub fn tip(d: &Dictionary, m: &ViewToUser) -> Option<Pos2> {
 /// `revise` for a note: its words and their formatting, size, color,
 /// alignment, box, and a callout's tip.
 fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_rect: impl Fn([f32; 4]) -> egui::Rect) {
-    let rich = |d: &Dictionary| d.get(b"RC").ok().and_then(|o| lopdf::decode_text_string(o).ok()).and_then(|rc| rich_text_back(&rc));
+    let rich = |d: &Dictionary| d.get(b"RC").ok().and_then(text_of).and_then(|rc| rich_text_back(&rc));
     let (rich_was, rich_now) = (rich(was), rich(now));
     let plain = |d: &Dictionary| d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
     let words = |r: &Option<Rich>, d: &Dictionary| r.as_ref().map(|r| (r.text.clone(), Some(r.fmts.clone()))).or_else(|| Some((plain(d)?, None)));
+    // Whether its text flows otherwise now (other words, formatting or size).
+    let mut reflowed = false;
     if let (Some((then, then_f)), Some((text, fmts))) = (words(&rich_was, was), words(&rich_now, now)) {
         let same = then.trim_end() == text.trim_end() && (fmts.is_none() || then_f.is_none() || fmts == then_f);
         if !same {
+            reflowed = true;
             let n = text.chars().count();
             let fmts = fmts.unwrap_or_else(|| vec![a.style.whole(); n]);
             if let Kind::Text { text: t, .. } | Kind::Callout { text: t, .. } = &mut a.kind {
@@ -607,6 +642,7 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
     if let Some(s) = edited(rc_size, (da_was.map(|d| d.0), da_now.map(|d| d.0)), 0.01) {
         if let Kind::Text { size, .. } | Kind::Callout { size, .. } = &mut a.kind {
             *size = (s / k).clamp(crate::annot::TEXT_SIZE_MIN, crate::annot::TEXT_SIZE_MAX);
+            reflowed = true;
         }
     }
     let key = |c: crate::annot::Rgb| u32::from_be_bytes([0, c[0], c[1], c[2]]) as f32;
@@ -625,9 +661,11 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
             _ => HAlign::Left,
         };
     }
-    // Its box, inside the annotation's rectangle by `/RD`.
+    // Its box, inside the annotation's rectangle by `/RD`: as the file has it,
+    // if that changed or the text flows otherwise in it now (a box left as it
+    // was keeps its size, however the words fill it).
     let inner = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|at| inner_rect(d, &at));
-    let moved = |(then, r): &([f32; 4], [f32; 4])| differs(Some(then.to_vec()), Some(r.to_vec()), 0.05);
+    let moved = |(then, r): &([f32; 4], [f32; 4])| reflowed || differs(Some(then.to_vec()), Some(r.to_vec()), 0.05);
     if let (Some((_, r)), Some(boxed)) = (inner(was).zip(inner(now)).filter(moved), a.text_box()) {
         let r = view_rect(r);
         let tol = 0.05 / k;
@@ -667,6 +705,18 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
             }
         }
     }
+}
+
+/// A text string, or a text stream's text (UTF-16 or UTF-8 with its byte
+/// order mark, else taken as UTF-8, as rich text is written).
+fn text_of(o: &Object) -> Option<String> {
+    let Object::Stream(s) = o else { return lopdf::decode_text_string(o).ok() };
+    let bytes = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+    Some(match bytes.as_slice() {
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        b => String::from_utf8_lossy(b).into_owned(),
+    })
 }
 
 /// A FreeText's text size and color, from its `/DA` (`/Helv 12 Tf 1 0 0 rg`).

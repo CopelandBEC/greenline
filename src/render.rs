@@ -1758,6 +1758,44 @@ pub(crate) mod tests {
         assert!(c.annots.len() == annots.len() && c.annots.iter().zip(&annots).all(|(a, b)| a.kind_name() == b.kind_name() && (a.bounds().center() - b.bounds().center()).length() < 0.01));
     }
 
+    /// A callout's words cut short there, its box left as it was, its rich
+    /// text saved as a stream (as the standard allows): the words and their
+    /// formatting come back, the box keeps its height.
+    #[test]
+    fn shortened_rich_text_stream_comes_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-rcstream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let long = "Remove and replace the damaged panel, then seal every joint along the head of the opening";
+        let annots = vec![annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 120.0, text: long.into(), size: 12.0, leaders: vec![] })];
+        let height = annots[0].text_box().unwrap().height();
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let id = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+        let rc = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p><b>Replace</b> panel</p></body>";
+        let mut stream = lopdf::Stream::new(lopdf::dictionary! {}, rc.as_bytes().to_vec());
+        stream.compress().unwrap();
+        let rc = lo.add_object(stream);
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        d.set("RC", lopdf::Object::Reference(rc));
+        d.set("Contents", lopdf::Object::string_literal("Replace panel"));
+        lo.save(f("shortened.pdf")).unwrap();
+
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("shortened.pdf")).unwrap()).expect("carried markups").annots;
+        let Kind::Callout { text, .. } = &back[0].kind else { panic!() };
+        assert_eq!(text, "Replace panel");
+        assert!(back[0].style.fmts(text.chars().count())[0].bold && !back[0].style.fmts(text.chars().count())[8].bold);
+        assert!((back[0].text_box().unwrap().height() - height).abs() < 0.05, "{:?} vs {height}", back[0].text_box());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Edits read back on a page cropped elsewhere since (the same size,
     /// the drawing 50 points further right and up): read where they were
     /// made, then shown where the drawing is now.
