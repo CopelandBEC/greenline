@@ -20,8 +20,10 @@
 //! left as the PDF annotations they are, as is one whose markup can't come
 //! back (its image missing), so nothing carried is ever lost from view.
 //! Flattened markups are burned into the sheet, so they aren't carried. An
-//! annotation resized or edited in another app comes back as it was exported,
-//! where it is now.
+//! annotation edited in another app (2.3's, which are native: its text,
+//! size, points, color, width, fill, ends) comes back edited
+//! (`native::revise`, from the file as saved there); a 2.2 stamp resized there
+//! comes back as it was exported, where it is now.
 
 use crate::annot::{Annot, Kind};
 use crate::measure::Scale;
@@ -63,8 +65,9 @@ pub struct PageAt {
     /// how its scales find it again (pages can be moved elsewhere).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<u64>,
-    /// View to PDF space (`ViewToUser::parts`), for a page with scales: their
-    /// regions follow the page turned or cropped elsewhere since.
+    /// View to PDF space (`ViewToUser::parts`), for a page with scales or
+    /// markups: scales' regions follow the page turned or cropped elsewhere
+    /// since, and its annotations are read against what was written for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_user: Option<[f32; 6]>,
 }
@@ -328,8 +331,10 @@ pub fn attach(doc: &mut PdfDocument, c: &Carried) -> anyhow::Result<()> {
 /// of their annotations as they are now (see the module's note), numbered afresh
 /// from 1. Images they use that aren't in the library yet are taken in first.
 /// `None` if it carries nothing readable.
-pub fn read(doc: &PdfDocument) -> Option<Carried> {
+pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
     let mut c = parse(doc)?;
+    // What its annotations say now, for edits made to them elsewhere (from 2.3, whose annotations are native).
+    let written = file.filter(|_| c.parts).and_then(|bytes| crate::native::Written::read(bytes, &format!("{NAME}{}:", c.token)).ok());
     let images: BTreeSet<String> = c.annots.iter().filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.clone()) } else { None }).collect();
     for image in images {
         if crate::stamps::path(&image).is_some_and(|p| !p.exists()) {
@@ -342,23 +347,61 @@ pub fn read(doc: &PdfDocument) -> Option<Carried> {
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     let mut out = Vec::new();
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
-        for (pi, now) in sv.at.get(&k).into_iter().flatten() {
+        let at = sv.at.get(&k).map(Vec::as_slice).unwrap_or_default();
+        for (j, (pi, now)) in at.iter().enumerate() {
             let Some(m) = sv.maps.get(pi) else { continue };
+            // Which of its annotations on this page it is (a page copied there has more).
+            let nth = at[..j].iter().filter(|(q, _)| q == pi).count();
             let mut b = a.clone();
-            // Where its annotation's center was shown (the center of what it was made
-            // from), on its page turned as this one is now.
-            let mut was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
-            if let Some((d, size)) = sv.turned(&c, a.page, *pi) {
-                b.turn(d, size);
-                was = crate::annot::turn_point(was, d, size);
+            // This page as it was when exported (turned as the markup's page
+            // was then): edits are read there, where the annotation's keys
+            // still describe the markup, and the turn comes after.
+            let turned = sv.turned(&c, a.page, *pi);
+            let m = match turned {
+                Some((d, size)) => m.before(|p| crate::annot::turn_point(p, d, size)),
+                None => *m,
+            };
+            // Its page as it was when exported (cropped as it was then, say):
+            // its annotation is read in that frame, where what was written for
+            // it describes it, and brought into the page's frame now after.
+            let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
+            // Shown elsewhere now (moved, perhaps to another page): how far
+            // its annotation's center is from the center of what it was made from.
+            let was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
+            let small = |d: egui::Vec2| if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
+            let d = small(then.unmap(center(now)) - was);
+            let reframed = small(m.unmap(then.map(was)) - was);
+            let mut more = Vec::new();
+            // Placed by what its annotation says now (`native::revise`), or else moved along with it.
+            let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
+            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &then, rotate)?)));
+            match native {
+                Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &then, d),
+                None => b.translate_whole(d),
             }
-            // Shown elsewhere now (moved, perhaps to another page): it goes along.
-            let d = m.unmap(center(now)) - was;
-            if d.length() > 0.01 {
-                b.translate_whole(d);
+            if let Some(w) = &written {
+                // A callout's other leaders, each an arrow of its own there: where their tips are now, if they're still there.
+                // (A tip still where it was exported wasn't moved there on its own: it went along.)
+                if let (Kind::Callout { leaders: was, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
+                    let mut kept = Vec::new();
+                    for (p, (tip, was)) in leaders.iter().zip(was).enumerate() {
+                        let Some(d) = w.part(*pi, &name(&c.token, k), nth, &part_name(&c.token, k, p + 1)) else { continue };
+                        kept.push(crate::native::tip(d, &then).filter(|t| (*t - *was).length() * then.scale() > 0.05).unwrap_or(*tip));
+                    }
+                    *leaders = kept;
+                }
             }
-            b.page = *pi;
+            for x in std::iter::once(&mut b).chain(&mut more) {
+                x.translate_whole(reframed);
+            }
+            for x in std::iter::once(&mut b).chain(&mut more) {
+                if let Some((d, size)) = turned {
+                    x.turn(d, size);
+                }
+                x.page = *pi;
+            }
             out.push(b);
+            out.extend(more);
         }
     }
     let homes = homes(doc, &c, &sv);

@@ -720,6 +720,7 @@ fn shrink_image(image: &egui::ColorImage, size: [usize; 2]) -> egui::ColorImage 
 
 /// Maps page-local view points (displayed page, y down) to PDF user space,
 /// using PDFium's own device<->page transform so /Rotate and CropBox are honoured.
+#[derive(Clone, Copy, Debug)]
 pub struct ViewToUser {
     o: Pos2,
     u: Vec2,
@@ -758,6 +759,13 @@ impl ViewToUser {
             hi = hi.max(*c);
         }
         [lo.x, lo.y, hi.x, hi.y]
+    }
+
+    /// This map for view points that `f` (a turn, a shift: affine) takes to
+    /// this one's: `map(f(p))`.
+    pub fn before(&self, f: impl Fn(Pos2) -> Pos2) -> Self {
+        let o = self.map(f(Pos2::ZERO));
+        Self { o, u: self.map(f(pos2(1.0, 0.0))) - o, v: self.map(f(pos2(0.0, 1.0))) - o }
     }
 
     /// Its numbers, to keep (`from_parts` makes it again).
@@ -1155,12 +1163,14 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         let sizes = page_sizes(&doc)?;
         // Pages with scales are told again by what they're drawn with (as written: flattened markups included).
         let scaled: std::collections::HashSet<usize> = scales.iter().map(|s| s.page).collect();
+        // Pages with markups keep their view-to-PDF transform too: what their annotations' keys were written in.
+        let marked: std::collections::HashSet<usize> = carried.iter().map(|&i| annots[i].page).collect();
         let pages = (0..n)
             .map(|pi| {
                 let page = doc.pages().get(pi)?;
                 let scaled = scaled.contains(&(pi as usize));
                 let look = scaled.then(|| crate::carry::look(&page));
-                let to_user = if scaled { Some(ViewToUser::for_page(&page)?.parts()) } else { None };
+                let to_user = if scaled || marked.contains(&(pi as usize)) { Some(ViewToUser::for_page(&page)?.parts()) } else { None };
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1184,7 +1194,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
 
 /// The rectangle (PDF user space) an editable export's stamp for `a` takes.
 pub fn stamp_bounds(a: &Annot, m: &ViewToUser) -> PdfRect {
-    let [l, b, r, t] = m.rect(a.bounds().expand(a.width + 2.0));
+    let [l, b, r, t] = crate::native::stamp_rect(a, m);
     PdfRect::new(PdfPoints::new(b), PdfPoints::new(l), PdfPoints::new(t), PdfPoints::new(r))
 }
 
@@ -1748,6 +1758,326 @@ pub(crate) mod tests {
         assert!(c.annots.len() == annots.len() && c.annots.iter().zip(&annots).all(|(a, b)| a.kind_name() == b.kind_name() && (a.bounds().center() - b.bounds().center()).length() < 0.01));
     }
 
+    /// A callout's words cut short there, its box left as it was, its rich
+    /// text saved as a stream (as the standard allows): the words and their
+    /// formatting come back, the box keeps its height.
+    #[test]
+    fn shortened_rich_text_stream_comes_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-rcstream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let long = "Remove and replace the damaged panel, then seal every joint along the head of the opening";
+        let annots = vec![annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 120.0, text: long.into(), size: 12.0, leaders: vec![] })];
+        let height = annots[0].text_box().unwrap().height();
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let id = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+        let rc = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p><b>Replace</b> panel</p></body>";
+        let mut stream = lopdf::Stream::new(lopdf::dictionary! {}, rc.as_bytes().to_vec());
+        stream.compress().unwrap();
+        let rc = lo.add_object(stream);
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        d.set("RC", lopdf::Object::Reference(rc));
+        d.set("Contents", lopdf::Object::string_literal("Replace panel"));
+        lo.save(f("shortened.pdf")).unwrap();
+
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("shortened.pdf")).unwrap()).expect("carried markups").annots;
+        let Kind::Callout { text, .. } = &back[0].kind else { panic!() };
+        assert_eq!(text, "Replace panel");
+        assert!(back[0].style.fmts(text.chars().count())[0].bold && !back[0].style.fmts(text.chars().count())[8].bold);
+        assert!((back[0].text_box().unwrap().height() - height).abs() < 0.05, "{:?} vs {height}", back[0].text_box());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Edits read back on a page cropped elsewhere since (the same size,
+    /// the drawing 50 points further right and up): read where they were
+    /// made, then shown where the drawing is now.
+    #[test]
+    fn edits_on_a_recropped_page_come_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-recrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let annots = vec![
+            annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Tip moved".into(), size: 14.0, leaders: vec![] }),
+            annot(0, Kind::Callout { anchor: pos2(330.0, 120.0), pos: pos2(60.0, 50.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 180.0)] }),
+            annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(250.0, 450.0), egui::vec2(100.0, 60.0)) }),
+        ];
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let m = {
+            let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
+            ViewToUser::for_page(&pdf.pages().get(0).unwrap()).unwrap()
+        };
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let real = |v: &[f32]| -> lopdf::Object { v.iter().map(|&x| lopdf::Object::Real(x as f64)).collect::<Vec<_>>().into() };
+        let nums = |d: &lopdf::Dictionary, k: &[u8]| -> Vec<f32> { d.get(k).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
+        let annot_ids: Vec<(String, lopdf::ObjectId)> = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| {
+            let id = o.as_reference().unwrap();
+            (lopdf::decode_text_string(lo.get_dictionary(id).unwrap().get(b"NM").unwrap()).unwrap(), id)
+        }).collect();
+        let mut edit = |suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
+            let id = annot_ids.iter().find(|(n, _)| n.ends_with(suffix)).unwrap().1;
+            e(lo.get_object_mut(id).unwrap().as_dict_mut().unwrap());
+        };
+        // The first callout's tip moved, its box left where it was.
+        edit(":0", &|d| {
+            let mut cl = nums(d, b"CL");
+            let tip = m.map(pos2(350.0, 500.0));
+            cl[..2].copy_from_slice(&[tip.x, tip.y]);
+            d.set("CL", real(&cl));
+        });
+        // The second moved 20 points right by its rectangles alone (its leader's too).
+        for suffix in [":1", ":1.1"] {
+            edit(suffix, &|d| {
+                let r = nums(d, b"Rect");
+                d.set("Rect", real(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
+            });
+        }
+        // Dashed, with the standard's dashes.
+        edit(":2", &|d| d.set("BS", lopdf::dictionary! { "S" => "D", "W" => 2 }));
+        let page = lo.get_object_mut(page).unwrap().as_dict_mut().unwrap();
+        page.set("MediaBox", real(&[0.0, 0.0, 500.0, 700.0]));
+        page.set("CropBox", real(&[50.0, 50.0, 450.0, 650.0]));
+        lo.save(f("recropped.pdf")).unwrap();
+
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("recropped.pdf")).unwrap()).expect("carried markups").annots;
+        let shift = egui::vec2(-50.0, 50.0);
+        let near = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 0.05;
+        let Kind::Callout { anchor, pos, .. } = &back[0].kind else { panic!() };
+        assert!(near(*anchor, pos2(350.0, 500.0) + shift) && near(*pos, pos2(60.0, 250.0) + shift), "{:?}", back[0].kind);
+        let Kind::Callout { anchor, pos, leaders, .. } = &back[1].kind else { panic!() };
+        let moved = shift + egui::vec2(20.0, 0.0);
+        assert!(near(*anchor, pos2(330.0, 120.0) + moved) && near(*pos, pos2(60.0, 50.0) + moved) && near(leaders[0], pos2(300.0, 180.0) + moved), "{:?}", back[1].kind);
+        let Kind::Rect { rect } = &back[2].kind else { panic!() };
+        assert!(near(rect.min, pos2(250.0, 450.0) + shift), "{rect:?}");
+        assert!(back[2].style.line.is_some(), "dashed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Markups whose annotations were edited in Revu come back edited: words,
+    /// formatting, size, color, box, a callout's tip and leaders, a line's
+    /// points and ends, a shape's rectangle, fill, width, dashes and clouding,
+    /// a polygon's points, ink's strokes. Those left alone come back exactly.
+    #[test]
+    fn edits_made_in_revu_come_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-edits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for r in [PdfPageRenderRotation::None, PdfPageRenderRotation::Degrees90] {
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+            page.set_rotation(r);
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let r = |x: f32, y: f32, w: f32, h: f32| egui::Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
+        let mut annots = Vec::new();
+        let mut text = annot(0, Kind::Text { pos: pos2(40.0, 60.0), box_w: 220.0, text: "Seal joints".into(), size: 12.0 });
+        text.style.runs = vec![crate::annot::Run { len: 4, fmt: crate::annot::Fmt { bold: true, ..Default::default() } }];
+        annots.push(text);
+        annots.push(annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Flashing".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0), pos2(200.0, 540.0)] }));
+        annots.push(annot(0, Kind::Arrow { a: pos2(20.0, 20.0), b: pos2(120.0, 40.0) }));
+        annots.push(annot(0, Kind::Line { a: pos2(20.0, 120.0), b: pos2(120.0, 140.0) }));
+        let mut rect = annot(0, Kind::Rect { rect: r(250.0, 30.0, 100.0, 60.0) });
+        rect.style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
+        annots.push(rect);
+        annots.push(annot(0, Kind::Cloud { rect: r(250.0, 120.0, 100.0, 60.0) }));
+        annots.push(annot(0, Kind::Ellipse { rect: r(250.0, 200.0, 100.0, 60.0) }));
+        annots.push(annot(0, Kind::Highlight { rect: r(30.0, 330.0, 100.0, 20.0) }));
+        let mut polygon = annot(0, Kind::Poly { pts: vec![pos2(30.0, 400.0), pos2(90.0, 380.0), pos2(80.0, 450.0)], closed: true });
+        polygon.style.fill = Some(crate::annot::Fill { color: [0, 0, 255], alpha: 90 });
+        annots.push(polygon);
+        annots.push(annot(0, Kind::Poly { pts: vec![pos2(120.0, 400.0), pos2(180.0, 380.0), pos2(170.0, 450.0)], closed: false }));
+        annots.push(annot(0, Kind::Pen { pts: vec![pos2(30.0, 500.0), pos2(60.0, 520.0), pos2(90.0, 505.0)] }));
+        annots.push(annot(1, Kind::Text { pos: pos2(40.0, 60.0), box_w: 220.0, text: "Turned".into(), size: 12.0 }));
+        annots.push(annot(1, Kind::Rect { rect: r(300.0, 200.0, 80.0, 50.0) }));
+        annots.push(annot(1, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0)] }));
+        annots.push(annot(1, Kind::Arrow { a: pos2(20.0, 20.0), b: pos2(120.0, 40.0) }));
+        annots.push(annot(1, Kind::Callout { anchor: pos2(330.0, 120.0), pos: pos2(60.0, 450.0), box_w: 160.0, text: "Widened".into(), size: 14.0, leaders: vec![] }));
+        let mut dashed = annot(1, Kind::Line { a: pos2(20.0, 560.0), b: pos2(200.0, 560.0) });
+        dashed.style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
+        annots.push(dashed);
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried markups").annots;
+
+        // Left alone: exactly as they were.
+        let same = |a: &Annot, b: &Annot| {
+            fn close(x: &serde_json::Value, y: &serde_json::Value) -> bool {
+                use serde_json::Value::*;
+                match (x, y) {
+                    (Number(p), Number(q)) => (p.as_f64().unwrap() - q.as_f64().unwrap()).abs() < 0.01,
+                    (Array(p), Array(q)) => p.len() == q.len() && p.iter().zip(q).all(|(p, q)| close(p, q)),
+                    (Object(p), Object(q)) => p.len() == q.len() && p.iter().all(|(k, v)| q.get(k).is_some_and(|w| close(v, w))),
+                    _ => x == y,
+                }
+            }
+            let v = |a: &Annot| serde_json::to_value(Annot { id: 0, group: None, ..a.clone() }).unwrap();
+            close(&v(a), &v(b))
+        };
+        let back = carried(&f("editable.pdf"));
+        assert_eq!(back.len(), annots.len());
+        for (a, b) in back.iter().zip(&annots) {
+            assert!(same(a, b), "{a:?}\nvs\n{b:?}");
+        }
+
+        // Edited in "Revu": saved whole, as it saves a file.
+        let ms: Vec<ViewToUser> = {
+            let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
+            (0..2).map(|i| ViewToUser::for_page(&pdf.pages().get(i).unwrap()).unwrap()).collect()
+        };
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let pages = lo.get_pages();
+        let ids = |lo: &lopdf::Document, page: usize| -> Vec<(String, lopdf::ObjectId)> {
+            lo.get_dictionary(pages[&(page as u32 + 1)]).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| {
+                let id = o.as_reference().unwrap();
+                (lopdf::decode_text_string(lo.get_dictionary(id).unwrap().get(b"NM").unwrap()).unwrap(), id)
+            }).collect()
+        };
+        let find = |lo: &lopdf::Document, page: usize, suffix: &str| ids(lo, page).into_iter().find(|(n, _)| n.ends_with(suffix)).unwrap().1;
+        let real = |v: &[f32]| -> lopdf::Object { v.iter().map(|&x| lopdf::Object::Real(x as f64)).collect::<Vec<_>>().into() };
+        let text_str = |s: &str| lopdf::Object::string_literal(s);
+        let user = |page: usize, pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = ms[page].map(*p); [q.x, q.y] }).collect() };
+        let first_leader = find(&lo, 0, ":1.1");
+        let green = lo.add_object(real(&[0.0, 1.0, 0.0]));
+        let mut edit = |page: usize, suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
+            let id = find(&lo, page, suffix);
+            e(lo.get_object_mut(id).unwrap().as_dict_mut().unwrap());
+        };
+        edit(0, ":0", &|d| {
+            d.set("RC", text_str("<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font-size:16pt\"><p>Seal <span style=\"font-style:italic\">all</span> joints</p><p><br/></p><p>typ. &amp; <b>laps</b></p></body>"));
+            d.set("Contents", text_str("Seal all joints\r\rtyp. & laps"));
+            d.set("DA", text_str("/Helv 16 Tf 0 0 1 rg"));
+            d.set("Rect", real(&[40.0, 400.0, 300.0, 560.0]));
+            d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
+            d.set("Q", 1);
+        });
+        // The callout's tip moved alone (its rectangle grown to hold it, its box where it was), its head now a hollow dot.
+        edit(0, ":1", &|d| {
+            d.set("CL", real(&user(0, &[pos2(350.0, 500.0), pos2(300.0, 400.0), pos2(220.0, 300.0)])));
+            let get = |k: &[u8]| -> Vec<f32> { d.get(k).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
+            let (r, rd) = (get(b"Rect"), get(b"RD"));
+            d.set("Rect", real(&[r[0], r[1] - 80.0, r[2] + 20.0, r[3]]));
+            d.set("RD", real(&[rd[0], rd[1], rd[2] + 20.0, rd[3] + 80.0]));
+            d.set("LE", lopdf::Object::Name(b"Circle".to_vec()));
+            d.remove(b"IC");
+        });
+        edit(0, ":1.2", &|d| { let mut l = user(0, &[pos2(0.0, 0.0), pos2(10.0, 590.0)]); l[..2].copy_from_slice(&d.get(b"L").unwrap().as_array().unwrap().iter().take(2).map(|o| o.as_float().unwrap()).collect::<Vec<_>>()); d.set("L", real(&l)); });
+        edit(0, ":2", &|d| {
+            d.set("L", real(&user(0, &[pos2(100.0, 500.0), pos2(10.0, 590.0)])));
+            d.set("LE", vec![lopdf::Object::Name(b"ClosedArrow".to_vec()), lopdf::Object::Name(b"None".to_vec())]);
+        });
+        edit(0, ":3", &|d| d.set("LE", vec![lopdf::Object::Name(b"None".to_vec()), lopdf::Object::Name(b"OpenArrow".to_vec())]));
+        edit(0, ":4", &|d| {
+            // Kept as an object of its own, as some writers do.
+            d.set("IC", lopdf::Object::Reference(green));
+            d.set("C", real(&[0.0, 0.0, 0.0]));
+            d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0);
+        });
+        edit(0, ":5", &|d| { d.remove(b"BE"); });
+        edit(0, ":6", &|d| { d.set("Rect", real(&ms[0].rect(r(200.0, 200.0, 150.0, 80.0)))); d.set("RD", real(&[0.0, 0.0, 0.0, 0.0])); });
+        edit(0, ":7", &|d| {
+            let quad = |q: egui::Rect| { let [l, b, rr, t] = ms[0].rect(q); [l, t, rr, t, l, b, rr, b] };
+            d.set("QuadPoints", real(&[quad(r(30.0, 300.0, 200.0, 25.0)), quad(r(30.0, 340.0, 80.0, 25.0))].concat()));
+        });
+        edit(0, ":8", &|d| { d.set("Vertices", real(&user(0, &[pos2(30.0, 400.0), pos2(100.0, 380.0), pos2(80.0, 460.0), pos2(20.0, 450.0)]))); d.set("IC", real(&[1.0, 0.0, 0.0])); });
+        // Dashed there, its width reset to the default (no `/W`: a point).
+        edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); bs.remove(b"W"); });
+        edit(0, ":10", &|d| d.set("InkList", vec![real(&user(0, &[pos2(30.0, 500.0), pos2(70.0, 530.0)])), real(&user(0, &[pos2(100.0, 500.0), pos2(120.0, 520.0), pos2(140.0, 500.0)]))]));
+        edit(1, ":11", &|d| {
+            d.set("DA", text_str("/Helv 12 Tf 0 1 1 0 k"));
+            d.set("Rect", real(&ms[1].rect(r(50.0, 60.0, 200.0, 80.0))));
+            d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
+        });
+        // Moved by its rectangle alone, as PDFium moves an annotation: all of it goes along.
+        edit(1, ":13", &|d| {
+            let r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+            let q = ms[1].map(pos2(30.0, 0.0)) - ms[1].map(pos2(0.0, 0.0));
+            d.set("Rect", real(&[r[0] + q.x, r[1] + q.y, r[2] + q.x, r[3] + q.y]));
+        });
+        // Its ends taken away (no `/LE`: none).
+        edit(1, ":14", &|d| { d.remove(b"LE"); });
+        // Its box widened away from its leader (its rectangle with it), its color set in the rich text alone.
+        edit(1, ":15", &|d| {
+            // Its rectangle grown 80 to the right as shown (along y in user space, on this turned page); `/RD` as it was.
+            let mut r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+            let q = ms[1].map(pos2(80.0, 0.0)) - ms[1].map(pos2(0.0, 0.0));
+            if q.y < 0.0 { r[1] += q.y } else { r[3] += q.y }
+            d.set("Rect", real(&r));
+            let rc = lopdf::decode_text_string(d.get(b"RC").unwrap()).unwrap().replace("color:#FF0000", "color:#0000FF");
+            d.set("RC", text_str(&rc));
+        });
+        // Its border taken away: a point wide and solid.
+        edit(1, ":12", &|d| { d.remove(b"BS"); });
+        // Its border given the old way, dashed.
+        edit(0, ":5", &|d| { d.remove(b"BS"); d.set("Border", vec![0.0.into(), 0.0.into(), 4.0.into(), real(&[3.0, 3.0])]); });
+        // Twice as wide, its dashes as the file had them.
+        edit(1, ":16", &|d| d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0));
+        // A leader taken away.
+        let page0 = pages[&1];
+        lo.get_object_mut(page0).unwrap().as_dict_mut().unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().retain(|o| o.as_reference().ok() != Some(first_leader));
+        lo.save(f("revu.pdf")).unwrap();
+
+        let back = carried(&f("revu.pdf"));
+        assert_eq!(back.len(), annots.len() + 2, "ink with two strokes is two pen markups, a highlight of two areas two highlights");
+        let Kind::Text { pos, box_w, text, size } = &back[0].kind else { panic!() };
+        assert_eq!((text.as_str(), *size), ("Seal all joints\n\ntyp. & laps", 16.0));
+        assert!((*pos - pos2(40.0, 40.0)).length() < 0.01 && (box_w - 260.0).abs() < 0.01 && back[0].style.box_h.is_some_and(|h| (h - 160.0).abs() < 0.01), "{pos:?} {box_w} {:?}", back[0].style.box_h);
+        let fmts = back[0].style.fmts(text.chars().count());
+        assert!(fmts[5].italic && !fmts[0].italic && !fmts[0].bold && fmts[text.len() - 1].bold, "{:?}", back[0].style);
+        assert_eq!((back[0].color, back[0].style.align), ([0, 0, 255], crate::annot::HAlign::Center));
+        let Kind::Callout { anchor, leaders, pos, .. } = &back[1].kind else { panic!() };
+        assert!((*anchor - pos2(350.0, 500.0)).length() < 0.01, "{anchor:?}");
+        assert!((*pos - pos2(60.0, 250.0)).length() < 0.01, "its box stays put: {pos:?}");
+        assert_eq!(back[1].style.end, crate::annot::End::OpenDot);
+        assert!(leaders.len() == 1 && (leaders[0] - pos2(10.0, 590.0)).length() < 0.01, "{leaders:?}");
+        assert!(matches!(back[2].kind, Kind::Arrow { a, b } if (a - pos2(10.0, 590.0)).length() < 0.01 && (b - pos2(100.0, 500.0)).length() < 0.01), "turned round: {:?}", back[2].kind);
+        assert_eq!(back[2].style.end, crate::annot::End::Arrow);
+        assert!(matches!(back[3].kind, Kind::Arrow { .. }) && back[3].style.end == crate::annot::End::OpenArrow);
+        assert_eq!((back[4].color, back[4].width, back[4].style.fill.map(|f| (f.color, f.alpha))), ([0, 0, 0], 4.0, Some(([0, 255, 0], 255))));
+        assert!(back[4].style.hatch.is_some(), "what has no key stays");
+        assert!(matches!(back[4].kind, Kind::Rect { rect } if (rect.min - pos2(251.0, 31.0)).length() < 0.01 && (rect.width() - 98.0).abs() < 0.01), "inside its border, now thicker: {:?}", back[4].kind);
+        assert!(matches!(back[5].kind, Kind::Rect { .. }), "made plain");
+        assert!(back[5].width == 4.0 && back[5].style.line.is_some(), "a dashed /Border: {:?}", back[5]);
+        assert!(matches!(back[6].kind, Kind::Ellipse { rect } if (rect.min - pos2(201.0, 201.0)).length() < 0.01 && (rect.max - pos2(349.0, 279.0)).length() < 0.01), "{:?}", back[6].kind);
+        assert!(matches!(back[7].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 300.0)).length() < 0.01 && (rect.width() - 200.0).abs() < 0.01));
+        assert!(matches!(back[8].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 340.0)).length() < 0.01 && (rect.width() - 80.0).abs() < 0.01), "its second area");
+        assert!(matches!(&back[9].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
+        assert_eq!(back[9].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 255)));
+        assert!(back[10].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[10].style.line);
+        assert_eq!(back[10].width, 1.0, "the default width");
+        assert!(matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[12].kind, Kind::Pen { pts } if pts.len() == 3 && back[12].page == 0), "the stroke added follows");
+        let Kind::Text { pos, box_w, .. } = &back[13].kind else { panic!() };
+        assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
+        assert_eq!(back[13].color, [255, 0, 0], "CMYK red");
+        assert_eq!(back[13].wrap_w, Some(200.0), "the width chosen there, kept while editing");
+        assert!(back[14].width == 1.0 && back[14].style.line.is_none(), "{:?}", back[14]);
+        let mut whole = annots[13].clone();
+        whole.translate_whole(egui::vec2(30.0, 0.0));
+        assert!(same(&back[15], &whole), "{:?}", back[15].kind);
+        assert!(matches!(back[16].kind, Kind::Line { .. }), "an arrow without ends is a line");
+        let Kind::Callout { anchor, pos, box_w, .. } = &back[17].kind else { panic!() };
+        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[17].kind);
+        assert_eq!(back[17].color, [0, 0, 255], "the rich text's color");
+        assert_eq!(back[18].width, 4.0);
+        let probe = |a: &Annot| crate::native::tests_dashes(a);
+        assert_eq!(probe(&back[18]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
+    }
+
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and
     /// all) still gives its markups back where their stamps were moved to.
     #[test]
@@ -1832,6 +2162,9 @@ pub(crate) mod tests {
         drop(doc);
         let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
         assert_eq!(c.annots.len(), 1);
+        // Its annotations read back through the lock, for edits made elsewhere.
+        let w = crate::native::Written::read(&std::fs::read(f("out.pdf")).unwrap(), &format!("greenline:{}:", c.token)).unwrap();
+        assert!(w.get(0, &crate::carry::name(&c.token, 0), 0).is_some_and(|d| lopdf::decode_text_string(d.get(b"Contents").unwrap()).unwrap() == "Résumé of laps"));
     }
 
     /// An editable export opened again gives its markups back: from the file

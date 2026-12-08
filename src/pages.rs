@@ -299,7 +299,15 @@ impl std::io::Seek for At {
 
 /// The markups the held file carries (`carry::read`), if any.
 pub fn carried(pdfium: &Pdfium, src: &Held) -> Option<crate::carry::Carried> {
-    crate::carry::read(&src.load_whole(pdfium).ok()?)
+    let doc = src.load_whole(pdfium).ok()?;
+    if !crate::carry::carries(&doc) {
+        return None;
+    }
+    // The file itself too, for what its annotations say now (edited elsewhere).
+    let mut bytes = Vec::new();
+    let len = src.file.metadata().ok()?.len();
+    let file = std::io::Read::read_to_end(&mut At { file: src.file.clone(), pos: 0, len }, &mut bytes).ok().map(|_| bytes);
+    crate::carry::read(&doc, file.as_deref())
 }
 
 /// `open`, with inserted PDFs kept in `files`.

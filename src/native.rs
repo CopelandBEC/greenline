@@ -29,6 +29,7 @@ use crate::patterns::Comp;
 use crate::render::ViewToUser;
 use egui::Pos2;
 use lopdf::{Dictionary, Object, ObjectId, StringFormat};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// What one of an editable export's stamps becomes once the file is saved.
@@ -215,15 +216,7 @@ fn cloudy(rect: egui::Rect) -> Dictionary {
 /// `/P`. The changes are appended to the file as it is (an incremental update).
 pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
-    // Only dictionaries are changed, and only they are written again: the
-    // drawings' streams (most of a set) are left unread, but for the streams
-    // other objects are kept in. (Emptied, lopdf would read them in after.)
-    let lighter: lopdf::FilterFunc = |id, o| match o {
-        Object::Stream(s) if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") => None,
-        _ => Some((id, o.clone())),
-    };
-    let options = lopdf::LoadOptions { filter: Some(lighter), ..Default::default() };
-    let prev = lopdf::Document::load_mem_with_options(&bytes, options).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
+    let prev = load_light(&bytes).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
     let page_ids = prev.get_pages();
     let mut doc = lopdf::IncrementalDocument::create_from(bytes, prev);
     for (pi, finishes) in pages {
@@ -280,6 +273,680 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
     Ok(())
 }
 
+/// The PDF in `bytes`, its dictionaries only: only they are read or changed
+/// here, so the drawings' streams (most of a set) are left unread, but for the
+/// streams other objects are kept in. (Emptied, lopdf would read them in after.)
+fn load_light(bytes: &[u8]) -> lopdf::Result<lopdf::Document> {
+    load_keeping(bytes, &[])
+}
+
+/// Streams a light load keeps too, while one that asks for them runs.
+/// (lopdf's filter is a plain function, run on rayon's threads.)
+static KEPT: std::sync::RwLock<Vec<lopdf::ObjectId>> = std::sync::RwLock::new(Vec::new());
+
+/// `load_light`, keeping the streams `keep` too.
+fn load_keeping(bytes: &[u8], keep: &[lopdf::ObjectId]) -> lopdf::Result<lopdf::Document> {
+    let lighter: lopdf::FilterFunc = |id, o| match o {
+        Object::Stream(s) if !s.dict.has_type(b"ObjStm") && !s.dict.has_type(b"XRef") && !KEPT.read().unwrap_or_else(|e| e.into_inner()).contains(&id) => None,
+        _ => Some((id, o.clone())),
+    };
+    let load = || lopdf::Document::load_mem_with_options(bytes, lopdf::LoadOptions { filter: Some(lighter), ..Default::default() });
+    if keep.is_empty() {
+        return load();
+    }
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    *KEPT.write().unwrap_or_else(|e| e.into_inner()) = keep.to_vec();
+    let doc = load();
+    KEPT.write().unwrap_or_else(|e| e.into_inner()).clear();
+    doc
+}
+
+/// What the annotations named `<prefix>…` in a PDF say now, as saved by
+/// whatever app last had it: each one's dictionary by its page (from 0) and
+/// name, in the order they're on the page (a page copied there has its own).
+#[derive(Default)]
+pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>);
+
+impl Written {
+    pub fn read(bytes: &[u8], prefix: &str) -> anyhow::Result<Written> {
+        // Each annotation named so, with its page and object.
+        let named = |doc: &lopdf::Document| -> Vec<(usize, Option<lopdf::ObjectId>, String, Dictionary)> {
+            let mut out = Vec::new();
+            for (i, (_, page_id)) in doc.get_pages().into_iter().enumerate() {
+                let Ok(annots) = doc.get_dictionary(page_id).and_then(|p| p.get_deref(b"Annots", doc)).and_then(Object::as_array) else { continue };
+                for a in annots {
+                    let Ok(d) = (match a {
+                        Object::Reference(id) => doc.get_dictionary(*id),
+                        o => o.as_dict(),
+                    }) else {
+                        continue;
+                    };
+                    let Some(nm) = d.get_deref(b"NM", doc).ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
+                    out.push((i, a.as_reference().ok(), nm, d.clone()));
+                }
+            }
+            out
+        };
+        let mut doc = load_light(bytes)?;
+        let mut found = named(&doc);
+        // Rich text kept as a stream (a text stream, as the standard allows): read again with it.
+        let streams: Vec<_> = found.iter().filter_map(|(.., d)| d.get(b"RC").ok()?.as_reference().ok()).filter(|id| doc.get_object(*id).is_err()).collect();
+        if !streams.is_empty() {
+            doc = load_keeping(bytes, &streams)?;
+            found = named(&doc);
+        }
+        let mut out = Written::default();
+        for (i, id, nm, d) in found {
+            out.0.entry((i, nm)).or_default().push((id, resolved(&d, &doc)));
+        }
+        Ok(out)
+    }
+
+    /// The `nth` annotation named `name` on page `page` (its values all in it, none by reference).
+    pub fn get(&self, page: usize, name: &str, nth: usize) -> Option<&Dictionary> {
+        self.0.get(&(page, name.to_string()))?.get(nth).map(|(_, d)| d)
+    }
+
+    /// The annotation named `name` on page `page` that is part of the `nth`
+    /// named `first` there (`parts`): the one whose `/IRT` is it, as a copy's
+    /// parts stay together however a page's annotations were ordered since,
+    /// else the `nth` of them.
+    pub fn part(&self, page: usize, first: &str, nth: usize, name: &str) -> Option<&Dictionary> {
+        let parts = self.0.get(&(page, name.to_string()))?;
+        let to = self.0.get(&(page, first.to_string())).and_then(|v| v.get(nth)).and_then(|(id, _)| *id);
+        let replying = |d: &Dictionary| d.get(b"IRT").ok().and_then(|o| o.as_reference().ok());
+        match to {
+            Some(to) if parts.iter().any(|(_, d)| replying(d).is_some()) => parts.iter().find(|(_, d)| replying(d) == Some(to)).map(|(_, d)| d),
+            _ => parts.get(nth).map(|(_, d)| d),
+        }
+    }
+}
+
+/// What `finish` wrote for markup `a` (its first part, of `parts`), with its
+/// `/Rect`: what its annotation said before any other app had it.
+pub fn exported(a: &Annot, m: &ViewToUser, rotate: u16) -> Option<Dictionary> {
+    let first = parts(a).swap_remove(0);
+    let at = stamp_rect(&first, m);
+    let mut d = describe(&first, m, rotate, at)?;
+    d.set("Rect", at.into_iter().map(real).collect::<Vec<_>>());
+    Some(d)
+}
+
+/// The rectangle (PDF user space: [left, bottom, right, top]) of `a`'s
+/// stamp: all it draws, with room for its line's ends.
+pub fn stamp_rect(a: &Annot, m: &ViewToUser) -> [f32; 4] {
+    m.rect(a.bounds().expand(a.width + 2.0))
+}
+
+/// An annotation's dictionary with the values it keeps elsewhere (a writer
+/// may keep any as objects of their own) put in, all the way down, but for
+/// its links to other objects (its page, appearance, popup, the annotation
+/// it replies to).
+fn resolved(d: &Dictionary, doc: &lopdf::Document) -> Dictionary {
+    fn put(o: &Object, doc: &lopdf::Document, depth: usize) -> Object {
+        match o {
+            Object::Reference(id) if depth < 8 => doc.get_object(*id).map_or(Object::Null, |o| put(o, doc, depth + 1)),
+            Object::Array(v) => Object::Array(v.iter().map(|o| put(o, doc, depth + 1)).collect()),
+            Object::Dictionary(d) => Object::Dictionary(d.iter().map(|(k, v)| (k.clone(), put(v, doc, depth + 1))).collect()),
+            o => o.clone(),
+        }
+    }
+    d.iter()
+        .map(|(k, v)| match k.as_slice() {
+            b"P" | b"AP" | b"Popup" | b"IRT" | b"Parent" => (k.clone(), v.clone()),
+            _ => (k.clone(), put(v, doc, 0)),
+        })
+        .collect()
+}
+
+/// Edits made to a markup's annotation in another app (Revu, Acrobat), taken
+/// into `a` (the markup as exported): whatever `now` (its dictionary as saved
+/// there) says that differs from `was` (`exported`), in the PDF user space `m`
+/// maps to. A key still as Greenline wrote it wasn't edited, so it leaves `a`
+/// as it is; one that was is taken as it is now. So what has no key (a hatch,
+/// a line type's symbols, a translucent fill, formatting runs Revu kept)
+/// stays as Greenline had it, and where a markup is comes from its keys: a
+/// callout whose tip was moved keeps its box where it was. Only an annotation
+/// moved by its `/Rect` alone (as PDFium moves one), its points left as they
+/// were, goes by `moved` (how far its rectangle's center went, view points).
+/// Returns any markups it's become more of: pen strokes added to its ink,
+/// areas added to its highlight.
+pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser, moved: egui::Vec2) -> Vec<Annot> {
+    let subtype = |d: &Dictionary| d.get(b"Subtype").and_then(Object::as_name).map(<[u8]>::to_vec).ok();
+    let (Some(at), Some(at_was)) = (nums(now, "Rect").filter(|r| r.len() == 4), nums(was, "Rect").filter(|r| r.len() == 4)) else {
+        a.translate_whole(moved);
+        return Vec::new();
+    };
+    if subtype(was) != subtype(now) {
+        a.translate_whole(moved);
+        return Vec::new();
+    }
+    let k = m.scale();
+    let view = |v: &[f32]| v.chunks_exact(2).map(|q| m.unmap(egui::pos2(q[0], q[1]))).collect::<Vec<_>>();
+    // A rectangle in user space ([left, bottom, right, top]) on the page as shown.
+    let view_rect = |r: [f32; 4]| egui::Rect::from_two_pos(m.unmap(egui::pos2(r[0], r[1])), m.unmap(egui::pos2(r[2], r[3])));
+    let changed = |key: &str| differs(nums(was, key), nums(now, key), 0.05);
+    let strokes = |d: &Dictionary| d.get(b"InkList").and_then(Object::as_array).ok().map(|l| l.iter().filter_map(floats).collect::<Vec<_>>());
+    let ink_changed = || {
+        let (then, now_) = (strokes(was).unwrap_or_default(), strokes(now).unwrap_or_default());
+        then.len() != now_.len() || then.iter().zip(&now_).any(|(x, y)| differs(Some(x.clone()), Some(y.clone()), 0.05))
+    };
+    // Whether it was placed there by its keys (else it goes along with its annotation's `/Rect`).
+    let by_points = match a.kind {
+        Kind::Arrow { .. } | Kind::Line { .. } => changed("L"),
+        Kind::Highlight { .. } => changed("QuadPoints"),
+        Kind::Poly { .. } => changed("Vertices"),
+        Kind::Pen { .. } => ink_changed(),
+        Kind::Measure { .. } => changed(if now.has(b"L") { "L" } else { "Vertices" }),
+        // A callout's leader (`/CL`) runs from its tip to its box: unchanged
+        // while its box went elsewhere the same size, it was moved by
+        // `/Rect` alone. (A box resized there leaves its tip where it was.)
+        Kind::Callout { .. } => {
+            let size = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| {
+                let i = inner_rect(d, &r);
+                vec![i[2] - i[0], i[3] - i[1]]
+            });
+            changed("CL") || differs(size(was), size(now), 0.05)
+        }
+        // Placed by its rectangle less `/RD`: as written, it goes along with
+        // its annotation (on a page cropped there since, say).
+        _ => {
+            let inner = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| inner_rect(d, &r).to_vec());
+            differs(inner(was), inner(now), 0.05)
+        }
+    };
+    if !by_points {
+        a.translate_whole(moved);
+    }
+    let mut more = Vec::new();
+    let width_was = a.width;
+
+    // Outline: color, width, dashes.
+    if !matches!(a.kind, Kind::Text { .. } | Kind::Callout { .. }) && differs(nums(was, "C"), nums(now, "C"), 0.003) {
+        if let Some(c) = rgb(now, "C") {
+            a.color = c;
+        }
+    }
+    // (A border without `/W`, or without `/BS` and `/Border`, is a point wide and solid.)
+    // The legacy `/Border` ([h v width [dashes]]) where there's no `/BS`.
+    let legacy = |d: &Dictionary| -> Option<(f32, Option<Vec<f32>>)> {
+        let b = d.get(b"Border").ok()?.as_array().ok()?;
+        Some((b.get(2)?.as_float().ok()?, b.get(3).and_then(floats)))
+    };
+    let width = |d: &Dictionary| match (d.get(b"BS").and_then(Object::as_dict), legacy(d)) {
+        (Ok(bs), _) => Some(bs.get(b"W").and_then(Object::as_float).unwrap_or(1.0)),
+        (_, Some((w, _))) => Some(w),
+        _ => Some(1.0),
+    };
+    if !matches!(a.kind, Kind::Text { .. } | Kind::Highlight { .. }) {
+        if let Some(w) = width(now).filter(|w| width(was).is_none_or(|x| (x - w).abs() > 0.01)) {
+            a.width = (w / k).max(0.1);
+        }
+        let style = |d: &Dictionary| {
+            Some(match (d.get(b"BS").and_then(Object::as_dict), legacy(d)) {
+                (Ok(bs), _) => {
+                    let s = bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec());
+                    // Dashed with no dashes given: the standard's 3 on, 3 off.
+                    let dashes = bs.get(b"D").ok().and_then(floats).or_else(|| (s == b"D").then(|| vec![3.0]));
+                    (s, dashes)
+                }
+                (_, Some((_, Some(dashes)))) => (b"D".to_vec(), Some(dashes)),
+                _ => (b"S".to_vec(), None),
+            })
+        };
+        if let (Some(then), Some(now_)) = (style(was), style(now)) {
+            // (A width changed alone keeps the dashes as long as the file says: a line type
+            // of dashes that grows with the width is matched again. One with symbols, which
+            // the file can't say, is kept.)
+            let plain = |l: &crate::patterns::LineType| l.lines.iter().all(|p| p.comps.iter().all(|c| !matches!(c, Comp::Symbol { .. })));
+            let regrown = a.width != width_was && a.style.line.as_deref().is_some_and(|l| l.scale_with_width && plain(l));
+            if then.0 != now_.0 || differs(then.1, now_.1.clone(), 0.05) || regrown {
+                a.style.line = match (now_.0.as_slice(), now_.1) {
+                    (b"D", Some(d)) => Some(std::sync::Arc::new(line_type_like(a, &d.iter().map(|x| x / k).collect::<Vec<_>>()))),
+                    _ => None,
+                };
+            }
+        }
+    }
+    // Inside: a fill that's opaque in both is the only one a key carries.
+    let fill_key = if matches!(a.kind, Kind::Text { .. } | Kind::Callout { .. }) { "C" } else { "IC" };
+    if a.fillable() && differs(nums(was, fill_key), nums(now, fill_key), 0.003) {
+        a.set_fill(rgb(now, fill_key).map(|color| crate::annot::Fill { color, alpha: 255 }));
+    }
+
+    if matches!(a.kind, Kind::Text { .. } | Kind::Callout { .. }) {
+        revise_note(a, was, now, k, view_rect);
+        return more;
+    }
+    match &mut a.kind {
+        Kind::Arrow { a: from, b: to } | Kind::Line { a: from, b: to } => {
+            if changed("L") {
+                if let Some([p, q]) = nums(now, "L").map(|l| view(&l)).and_then(|v| <[Pos2; 2]>::try_from(v).ok()) {
+                    (*from, *to) = (p, q);
+                }
+            }
+            // Its ends: a head at either end makes it an arrow (pointing there), none a line.
+            // (None: no ends, as the PDF has it without `/LE`.)
+            let ends = |d: &Dictionary| Some(d.get(b"LE").and_then(Object::as_array).ok().map_or(vec![b"None".to_vec(); 2], |v| v.iter().map(|o| o.as_name().map(<[u8]>::to_vec).unwrap_or_default()).collect::<Vec<_>>()));
+            // (A filled end made hollow there keeps its name and loses its `/IC`.)
+            let edited = ends(now) != ends(was) || now.has(b"IC") != was.has(b"IC");
+            if let Some(le) = ends(now).filter(|le| le.len() == 2 && edited) {
+                let filled = now.get(b"IC").is_ok();
+                let (head, flip) = match (le[0].as_slice(), le[1].as_slice()) {
+                    (b"None", b"None") => (None, false),
+                    (_, b"None") => (Some(end_from(&le[0], filled)), true),
+                    (_, e) => (Some(end_from(e, filled)), false),
+                };
+                if flip {
+                    std::mem::swap(from, to);
+                }
+                let (p, q) = (*from, *to);
+                match head {
+                    Some(e) => {
+                        a.kind = Kind::Arrow { a: p, b: q };
+                        a.style.end = e;
+                    }
+                    None => a.kind = Kind::Line { a: p, b: q },
+                }
+            }
+        }
+        Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Cloud { rect } => {
+            let cloudy = |d: &Dictionary| d.get(b"BE").and_then(Object::as_dict).ok().is_some_and(|be| be.get(b"S").and_then(Object::as_name).ok() == Some(b"C"));
+            let cloud = cloudy(now);
+            let inner = inner_rect(now, &at);
+            if differs(Some(inner.to_vec()), Some(inner_rect(was, &at_was).to_vec()), 0.05) || cloud != cloudy(was) || a.width != width_was {
+                let r = view_rect(inner);
+                *rect = if cloud { r } else { r.shrink(a.width / 2.0) };
+            }
+            let r = *rect;
+            // A rectangle made cloudy there is a cloud, and a cloud made plain a rectangle.
+            match (&a.kind, cloud) {
+                (Kind::Rect { .. }, true) => a.kind = Kind::Cloud { rect: r },
+                (Kind::Cloud { .. }, false) => a.kind = Kind::Rect { rect: r },
+                _ => {}
+            }
+        }
+        Kind::Highlight { rect } => {
+            // Each quadrilateral its own highlight (lines of text highlighted there, say).
+            if changed("QuadPoints") {
+                if let Some(q) = nums(now, "QuadPoints").filter(|q| q.len() >= 8) {
+                    let mut it = q.chunks_exact(8).map(|quad| view(quad).into_iter().fold(egui::Rect::NOTHING, |r, p| r.union(egui::Rect::from_min_max(p, p))));
+                    if let Some(first) = it.next() {
+                        *rect = first;
+                    }
+                    more = it.map(|r| Annot { kind: Kind::Highlight { rect: r }, ..a.clone() }).collect();
+                }
+            }
+        }
+        Kind::Poly { pts, .. } => {
+            if changed("Vertices") {
+                if let Some(v) = nums(now, "Vertices").map(|v| view(&v)).filter(|v| v.len() >= 2) {
+                    *pts = v;
+                }
+            }
+        }
+        Kind::Pen { pts } => {
+            if let Some(now_) = strokes(now).filter(|s| !s.is_empty()) {
+                if ink_changed() {
+                    let mut it = now_.iter().map(|s| view(s)).filter(|v| v.len() >= 2);
+                    if let Some(first) = it.next() {
+                        *pts = first;
+                    }
+                    more = it.map(|v| Annot { kind: Kind::Pen { pts: v }, ..a.clone() }).collect();
+                }
+            }
+        }
+        _ => {}
+    }
+    more
+}
+
+/// Where a Line's tip (`/L`'s second point) is, on the page as shown.
+pub fn tip(d: &Dictionary, m: &ViewToUser) -> Option<Pos2> {
+    let l = nums(d, "L").filter(|l| l.len() == 4)?;
+    Some(m.unmap(egui::pos2(l[2], l[3])))
+}
+
+/// `revise` for a note: its words and their formatting, size, color,
+/// alignment, box, and a callout's tip.
+fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_rect: impl Fn([f32; 4]) -> egui::Rect) {
+    let rich = |d: &Dictionary| d.get(b"RC").ok().and_then(text_of).and_then(|rc| rich_text_back(&rc));
+    let (rich_was, rich_now) = (rich(was), rich(now));
+    let plain = |d: &Dictionary| d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
+    let words = |r: &Option<Rich>, d: &Dictionary| r.as_ref().map(|r| (r.text.clone(), Some(r.fmts.clone()))).or_else(|| Some((plain(d)?, None)));
+    // Whether its text flows otherwise now (other words, formatting or size).
+    let mut reflowed = false;
+    if let (Some((then, then_f)), Some((text, fmts))) = (words(&rich_was, was), words(&rich_now, now)) {
+        let same = then.trim_end() == text.trim_end() && (fmts.is_none() || then_f.is_none() || fmts == then_f);
+        if !same {
+            reflowed = true;
+            let n = text.chars().count();
+            let fmts = fmts.unwrap_or_else(|| vec![a.style.whole(); n]);
+            if let Kind::Text { text: t, .. } | Kind::Callout { text: t, .. } = &mut a.kind {
+                *t = text;
+            }
+            a.style.set_fmts(&fmts);
+        }
+    }
+    // Size and color, from the rich text if it changed them there, else from `/DA`.
+    let (da_was, da_now) = (appearance(was), appearance(now));
+    let edited = |rc: (Option<f32>, Option<f32>), da: (Option<f32>, Option<f32>), tol: f32| -> Option<f32> {
+        match (rc, da) {
+            ((x, Some(y)), _) if x.is_none_or(|x| (x - y).abs() > tol) => Some(y),
+            (_, (Some(x), Some(y))) if (x - y).abs() > tol => Some(y),
+            _ => None,
+        }
+    };
+    let rc_size = (rich_was.as_ref().and_then(|r| r.size), rich_now.as_ref().and_then(|r| r.size));
+    if let Some(s) = edited(rc_size, (da_was.map(|d| d.0), da_now.map(|d| d.0)), 0.01) {
+        if let Kind::Text { size, .. } | Kind::Callout { size, .. } = &mut a.kind {
+            *size = (s / k).clamp(crate::annot::TEXT_SIZE_MIN, crate::annot::TEXT_SIZE_MAX);
+            reflowed = true;
+        }
+    }
+    let key = |c: crate::annot::Rgb| u32::from_be_bytes([0, c[0], c[1], c[2]]) as f32;
+    let rc_color = (rich_was.as_ref().and_then(|r| r.color).map(key), rich_now.as_ref().and_then(|r| r.color).map(key));
+    if let Some(c) = edited(rc_color, (da_was.map(|d| key(d.1)), da_now.map(|d| key(d.1))), 0.5) {
+        let b = (c as u32).to_be_bytes();
+        a.color = [b[1], b[2], b[3]];
+    }
+    // Alignment, from the rich text if it changed it there, else from `/Q`.
+    let q = |d: &Dictionary| d.get(b"Q").and_then(Object::as_i64).unwrap_or(0) as f32;
+    let rc_align = (rich_was.as_ref().and_then(|r| r.align).map(|a| a as u8 as f32), rich_now.as_ref().and_then(|r| r.align).map(|a| a as u8 as f32));
+    if let Some(q) = edited(rc_align, (Some(q(was)), Some(q(now))), 0.5) {
+        a.style.align = match q as i64 {
+            1 => HAlign::Center,
+            2 => HAlign::Right,
+            _ => HAlign::Left,
+        };
+    }
+    // Its box, inside the annotation's rectangle by `/RD`: as the file has it,
+    // if that changed or the text flows otherwise in it now (a box left as it
+    // was keeps its size, however the words fill it).
+    let inner = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|at| inner_rect(d, &at));
+    let moved = |(then, r): &([f32; 4], [f32; 4])| reflowed || differs(Some(then.to_vec()), Some(r.to_vec()), 0.05);
+    if let (Some((_, r)), Some(boxed)) = (inner(was).zip(inner(now)).filter(moved), a.text_box()) {
+        let r = view_rect(r);
+        let tol = 0.05 / k;
+        let mut widened = false;
+        if let Kind::Text { pos, box_w, .. } | Kind::Callout { pos, box_w, .. } = &mut a.kind {
+            if (r.min - boxed.min).length() > tol {
+                *pos = r.min;
+            }
+            if (r.width() - boxed.width()).abs() > tol {
+                *box_w = r.width();
+                widened = true;
+            }
+        }
+        if widened {
+            // A width chosen there, as one chosen here (`widen_for_edit` keeps to it).
+            a.wrap_w = Some(r.width());
+        }
+        // Its height as the file has it, measured against the text as it flows now.
+        if widened || (r.height() - boxed.height()).abs() > tol {
+            a.style.box_h = None;
+            let natural = a.text_box().map_or(0.0, |b| b.height());
+            a.style.box_h = (r.height() > natural + tol).then_some(r.height());
+        }
+    }
+    // A callout's arrowhead (`/LE`, a name; filled with an `/IC`).
+    let le = |d: &Dictionary| d.get(b"LE").and_then(Object::as_name).map_or(b"None".to_vec(), <[u8]>::to_vec);
+    if matches!(a.kind, Kind::Callout { .. }) && was.has(b"CL") && now.has(b"CL") && (le(was) != le(now) || was.has(b"IC") != now.has(b"IC")) {
+        a.style.end = end_from(&le(now), now.has(b"IC"));
+    }
+    let middle = a.text_box().map(|r| r.center());
+    if let Kind::Callout { anchor, .. } = &mut a.kind {
+        if differs(nums(was, "CL"), nums(now, "CL"), 0.05) {
+            match nums(now, "CL").filter(|cl| cl.len() >= 4) {
+                Some(cl) => *anchor = view_rect([cl[0], cl[1], cl[0], cl[1]]).min,
+                // Its leader taken away: a callout pointing into its own box shows none.
+                None => *anchor = middle.unwrap_or(*anchor),
+            }
+        }
+    }
+}
+
+/// A text string, or a text stream's text (UTF-16 or UTF-8 with its byte
+/// order mark, else taken as UTF-8, as rich text is written).
+fn text_of(o: &Object) -> Option<String> {
+    let Object::Stream(s) = o else { return lopdf::decode_text_string(o).ok() };
+    let bytes = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+    Some(match bytes.as_slice() {
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        b => String::from_utf8_lossy(b).into_owned(),
+    })
+}
+
+/// A FreeText's text size and color, from its `/DA` (`/Helv 12 Tf 1 0 0 rg`).
+fn appearance(d: &Dictionary) -> Option<(f32, crate::annot::Rgb)> {
+    let da = lopdf::decode_text_string(d.get(b"DA").ok()?).ok()?;
+    let words: Vec<&str> = da.split_whitespace().collect();
+    let at = |op: &str, n: usize| -> Option<Vec<f32>> {
+        let i = words.iter().position(|w| *w == op)?;
+        words.get(i.checked_sub(n)?..i)?.iter().map(|w| w.parse().ok()).collect()
+    };
+    let size = at("Tf", 1)?[0];
+    let c = match (at("rg", 3), at("g", 1), at("k", 4)) {
+        (Some(c), _, _) => [c[0], c[1], c[2]],
+        (None, Some(g), _) => [g[0]; 3],
+        (None, None, Some(c)) => [(1.0 - c[0]) * (1.0 - c[3]), (1.0 - c[1]) * (1.0 - c[3]), (1.0 - c[2]) * (1.0 - c[3])],
+        _ => [0.0; 3],
+    };
+    Some((size, c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)))
+}
+
+/// `/Rect` ([left, bottom, right, top]) less `/RD` ([left, top, right, bottom]).
+fn inner_rect(d: &Dictionary, at: &[f32]) -> [f32; 4] {
+    let rd = nums(d, "RD").filter(|rd| rd.len() == 4).unwrap_or(vec![0.0; 4]);
+    [at[0] + rd[0], at[1] + rd[3], at[2] - rd[2], at[3] - rd[1]]
+}
+
+/// The end `/LE` names (`filled`: with an `/IC`), as near as Greenline has one.
+fn end_from(name: &[u8], filled: bool) -> End {
+    match name {
+        b"OpenArrow" | b"ROpenArrow" => End::OpenArrow,
+        b"Circle" | b"Square" | b"Diamond" if filled => End::Dot,
+        b"Circle" | b"Square" | b"Diamond" => End::OpenDot,
+        b"Butt" => End::Dash,
+        b"Slash" => End::Slash,
+        b"None" => End::None,
+        _ => End::Arrow,
+    }
+}
+
+/// The line type whose dashes are nearest `d` (view points, on then off) at
+/// `a`'s width: one of Greenline's own if one is close, else one made to match.
+fn line_type_like(a: &Annot, d: &[f32]) -> crate::patterns::LineType {
+    let mut probe = a.clone();
+    for lt in crate::patterns::builtin_line_types() {
+        probe.style.line = Some(std::sync::Arc::new(lt.clone()));
+        if let Some(x) = dashes(&probe) {
+            if x.len() == d.len() && x.iter().zip(d).all(|(p, q)| (p - q).abs() <= 0.15 * p.max(*q) + 0.1) {
+                return lt;
+            }
+        }
+    }
+    // An odd number of dashes carries on and off into the next round: twice round makes pairs.
+    let twice: Vec<f32> = if d.len() % 2 == 1 { d.iter().chain(d).copied().collect() } else { d.to_vec() };
+    // (A dash of no length, drawn with round caps, is a dot.)
+    let comps = twice.chunks(2).flat_map(|p| [if p[0] > 0.0 { Comp::Dash(p[0]) } else { Comp::Dot }, Comp::Space(p[1])]).collect();
+    crate::patterns::LineType { name: "Dashed (Revu)".into(), scale_with_width: false, lines: vec![crate::patterns::LinePattern { offset: 0.0, comps }] }
+}
+
+/// A note read back from rich text (`/RC`).
+#[derive(Debug, PartialEq)]
+struct Rich {
+    text: String,
+    /// Each character's formatting.
+    fmts: Vec<Fmt>,
+    /// The text's size (points) and color, when all of it has the same one set.
+    size: Option<f32>,
+    color: Option<crate::annot::Rgb>,
+    /// Its lines' alignment, when they all have the same one set.
+    align: Option<HAlign>,
+}
+
+/// Rich text (`/RC`) back to a note: paragraphs as lines, `<br/>` as a line
+/// break, bold, italic and underline from styles or `<b>`, `<i>`, `<u>`, and
+/// a size and color set on all of it. `None` if it isn't rich text.
+fn rich_text_back(rc: &str) -> Option<Rich> {
+    #[derive(Clone, Copy, Default)]
+    struct Set {
+        fmt: Fmt,
+        size: Option<f32>,
+        color: Option<crate::annot::Rgb>,
+        align: Option<HAlign>,
+    }
+    let body = rc.find("<body")?;
+    let mut text = String::new();
+    let mut sets: Vec<Set> = Vec::new();
+    let mut stack: Vec<(String, Set)> = Vec::new();
+    let mut set = Set::default();
+    // Paragraphs seen, and where the last one's text starts.
+    let mut paras = 0;
+    let mut para_start = 0;
+    let mut i = body;
+    let bytes = rc.as_bytes();
+    let push = |text: &mut String, sets: &mut Vec<Set>, s: &str, f: Set| {
+        for c in s.chars() {
+            text.push(c);
+            sets.push(f);
+        }
+    };
+    while i < rc.len() {
+        if bytes[i] == b'<' {
+            let end = i + rc[i..].find('>')?;
+            let tag = &rc[i + 1..end];
+            i = end + 1;
+            if tag.starts_with('?') || tag.starts_with('!') {
+                continue;
+            }
+            let closing = tag.starts_with('/');
+            let selfclosing = tag.ends_with('/');
+            let tag = tag.trim_start_matches('/').trim_end_matches('/');
+            let (name, attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+            let name = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
+            if closing {
+                if let Some(at) = stack.iter().rposition(|(n, _)| *n == name) {
+                    set = stack[at].1;
+                    stack.truncate(at);
+                }
+                if name == "body" {
+                    break;
+                }
+                continue;
+            }
+            if name == "br" {
+                // A paragraph holding only a line break is an empty line, not two.
+                let alone = sets.len() == para_start && rc[i..].trim_start().starts_with("</p");
+                if !alone {
+                    push(&mut text, &mut sets, "\n", set);
+                }
+                continue;
+            }
+            if name == "p" || name == "div" {
+                if paras > 0 {
+                    push(&mut text, &mut sets, "\n", set);
+                }
+                paras += 1;
+                para_start = sets.len();
+            }
+            if selfclosing {
+                continue;
+            }
+            stack.push((name.clone(), set));
+            match name.as_str() {
+                "b" | "strong" => set.fmt.bold = true,
+                "i" | "em" => set.fmt.italic = true,
+                "u" => set.fmt.underline = true,
+                _ => {}
+            }
+            if let Some(style) = attr(attrs, "style") {
+                for decl in style.split(';') {
+                    let Some((key, value)) = decl.split_once(':') else { continue };
+                    let value = value.trim().to_ascii_lowercase();
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "font-weight" => set.fmt.bold = value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|w| w >= 600),
+                        "font-style" => set.fmt.italic = value == "italic" || value == "oblique",
+                        "text-decoration" => set.fmt.underline = value.contains("underline"),
+                        "font-size" => set.size = points_in(&value).or(set.size),
+                        // `font: italic bold 12pt Helvetica` (Revu writes one): its size, weight and style among its words.
+                        "font" => {
+                            let words: Vec<&str> = value.split_whitespace().collect();
+                            set.size = words.iter().copied().find_map(points_in).or(set.size);
+                            set.fmt.bold = words.iter().any(|w| *w == "bold" || *w == "bolder" || w.parse::<u32>().is_ok_and(|n| (600..=1000).contains(&n)));
+                            set.fmt.italic = words.iter().any(|w| *w == "italic" || *w == "oblique");
+                        }
+                        "text-align" => {
+                            set.align = match value.as_str() {
+                                "center" => Some(HAlign::Center),
+                                "right" | "end" => Some(HAlign::Right),
+                                "left" | "start" | "justify" => Some(HAlign::Left),
+                                _ => set.align,
+                            }
+                        }
+                        "color" => set.color = css_color(&value).or(set.color),
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            let end = rc[i..].find('<').map_or(rc.len(), |e| i + e);
+            let raw = &rc[i..end];
+            i = end;
+            // Only text inside the body's paragraphs (or bare in it) counts; layout whitespace between them doesn't.
+            if raw.trim().is_empty() && (paras == 0 || raw.contains('\n')) {
+                continue;
+            }
+            push(&mut text, &mut sets, &xml_unescape(&raw.replace(['\r', '\n'], " ")), set);
+        }
+    }
+    // A size or color all of the text has (line breaks don't count).
+    let ink: Vec<&Set> = text.chars().zip(&sets).filter(|(c, _)| *c != '\n').map(|(_, s)| s).collect();
+    let all = |f: &dyn Fn(&Set) -> Option<u32>| ink.first().and_then(|s| f(s)).filter(|v| ink.iter().all(|s| f(s) == Some(*v)));
+    let size = all(&|s| s.size.map(f32::to_bits)).map(f32::from_bits);
+    let color = all(&|s| s.color.map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]]))).map(|v| {
+        let b = v.to_be_bytes();
+        [b[1], b[2], b[3]]
+    });
+    let align = all(&|s| s.align.map(|a| a as u32)).map(|v| match v {
+        1 => HAlign::Center,
+        2 => HAlign::Right,
+        _ => HAlign::Left,
+    });
+    Some(Rich { text, fmts: sets.iter().map(|s| s.fmt).collect(), size, color, align })
+}
+
+/// A CSS size in points (`12pt`, `16px` as 12pt).
+fn points_in(v: &str) -> Option<f32> {
+    let v = v.trim();
+    if let Some(n) = v.strip_suffix("pt") {
+        n.trim().parse().ok()
+    } else if let Some(n) = v.strip_suffix("px") {
+        n.trim().parse::<f32>().ok().map(|x| x * 0.75)
+    } else {
+        None
+    }
+}
+
+/// A CSS color: `#rrggbb`, `#rgb` or `rgb(r, g, b)`.
+fn css_color(v: &str) -> Option<crate::annot::Rgb> {
+    let v = v.trim();
+    if let Some(h) = v.strip_prefix('#').filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        let n = |s: &str| u8::from_str_radix(s, 16).ok();
+        return match h.len() {
+            6 => Some([n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?]),
+            3 => Some([n(&h[0..1])? * 17, n(&h[1..2])? * 17, n(&h[2..3])? * 17]),
+            _ => None,
+        };
+    }
+    let inner = v.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let c: Vec<u8> = inner.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    (c.len() == 3).then(|| [c[0], c[1], c[2]])
+}
+
 /// A page's list of annotations, in object `id`: the page's own `/Annots`
 /// when `in_page`, else the list itself.
 fn annots_in(doc: &mut lopdf::Document, id: ObjectId, in_page: bool) -> lopdf::Result<&mut Vec<Object>> {
@@ -317,6 +984,11 @@ fn border_style(a: &Annot, width: f32, k: f32) -> Dictionary {
         _ => bs.set("S", name("S")),
     }
     bs
+}
+
+#[cfg(test)]
+pub fn tests_dashes(a: &Annot) -> Option<Vec<f32>> {
+    dashes(a)
 }
 
 /// The dash array (view points, on then off) closest to `a`'s line type: its
@@ -444,6 +1116,92 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// The value of attribute `name` in a tag's `attrs`.
+fn attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attrs;
+    while let Some(eq) = rest.find('=') {
+        let key = rest[..eq].trim();
+        let after = rest[eq + 1..].trim_start();
+        let quote = after.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let end = after[1..].find(quote)? + 1;
+        if key.rsplit(':').next() == Some(name) {
+            return Some(&after[1..end]);
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest.find(';').filter(|&e| e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let c = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some('\u{a0}'),
+            _ => entity.strip_prefix("#x").or(entity.strip_prefix("#X")).map_or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()), |h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An array of numbers, as `f32`s.
+fn floats(o: &Object) -> Option<Vec<f32>> {
+    o.as_array().ok()?.iter().map(|x| x.as_float().ok()).collect()
+}
+
+/// The numbers in array `key` of `d`.
+fn nums(d: &Dictionary, key: &str) -> Option<Vec<f32>> {
+    floats(d.get(key.as_bytes()).ok()?)
+}
+
+/// Whether two arrays of numbers differ (one missing, a length, or a number by more than `tol`).
+fn differs(a: Option<Vec<f32>>, b: Option<Vec<f32>>, tol: f32) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| (x - y).abs() > tol),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// An RGB color in array `key` of `d` (a gray, or CMYK, taken as near as RGB has it).
+fn rgb(d: &Dictionary, key: &str) -> Option<crate::annot::Rgb> {
+    let v = nums(d, key)?;
+    let c = match v.as_slice() {
+        [g] => [*g; 3],
+        [r, g, b] => [*r, *g, *b],
+        [c, m, y, k] => [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)],
+        _ => return None,
+    };
+    Some(c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8))
+}
+
 /// A PDF number, to a thousandth of a point (no float noise in the file).
 fn real(x: f32) -> Object {
     Object::Real((x as f64 * 1000.0).round() / 1000.0)
@@ -494,6 +1252,37 @@ mod tests {
         Annot { id: 1, page: 0, color: [0, 88, 220], width: 2.0, kind, wrap_w: None, group: None, style: Style::default() }
     }
 
+    /// A callout copied on its page: each copy's leader is found by its
+    /// `/IRT`, whatever order the page's annotations were saved in.
+    #[test]
+    fn parts_find_their_callout() {
+        use lopdf::{dictionary, Document};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let page = doc.new_object_id();
+        let named = |nm: &str, x: f32| dictionary! { "Type" => "Annot", "Subtype" => "FreeText", "NM" => Object::string_literal(nm), "Rect" => vec![x.into(), 0.into(), (x + 10.0).into(), 10.into()] };
+        let first = doc.add_object(named("g:t:0", 0.0));
+        let copy = doc.add_object(named("g:t:0", 100.0));
+        let mut part = |x: f32, to| {
+            let mut d = named("g:t:0.1", x);
+            d.set("IRT", Object::Reference(to));
+            doc.add_object(d)
+        };
+        // The copy's leader first.
+        let (for_copy, for_first) = (part(100.0, copy), part(0.0, first));
+        let annots: Vec<Object> = [first, copy, for_copy, for_first].into_iter().map(Object::Reference).collect();
+        doc.objects.insert(page, Object::Dictionary(dictionary! { "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()], "Annots" => annots }));
+        doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let w = Written::read(&bytes, "g:t:").unwrap();
+        let x = |d: Option<&Dictionary>| nums(d.unwrap(), "Rect").unwrap()[0];
+        assert_eq!(x(w.part(0, "g:t:0", 0, "g:t:0.1")), 0.0);
+        assert_eq!(x(w.part(0, "g:t:0", 1, "g:t:0.1")), 100.0);
+    }
+
     fn with_line(lt: LineType) -> Annot {
         let mut a = annot(Kind::Rect { rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(50.0, 50.0)) });
         a.style.line = Some(Arc::new(lt));
@@ -535,6 +1324,44 @@ mod tests {
         // Together they draw what the callout does.
         let count = |v: &[Annot]| v.iter().map(|a| a.prims().len()).sum::<usize>();
         assert_eq!(count(&p), three.prims().len());
+    }
+
+    #[test]
+    fn dashes_read_back() {
+        let a = annot(Kind::Line { a: pos2(0.0, 0.0), b: pos2(50.0, 0.0) });
+        assert_eq!(line_type_like(&a, &[12.0, 7.0]).name, "Dashed", "Greenline's own, at its width");
+        let odd = line_type_like(&a, &[3.0, 2.0, 1.0]);
+        assert_eq!(line_type_like(&a, &[0.0, 3.0]).lines[0].comps, [Comp::Dot, Comp::Space(3.0)], "round dots");
+        assert_eq!(odd.lines[0].comps, [Comp::Dash(3.0), Comp::Space(2.0), Comp::Dash(1.0), Comp::Space(3.0), Comp::Dash(2.0), Comp::Space(1.0)], "on and off carry on round");
+    }
+
+    #[test]
+    fn rich_text_reads_back() {
+        let mut style = Style::default();
+        let b = Fmt { bold: true, ..Fmt::default() };
+        let u = Fmt { underline: true, italic: true, ..Fmt::default() };
+        let text = "Seal <all> & \"laps\"\n\nTyp. Ø";
+        let n = text.chars().count();
+        let mut fmts = vec![Fmt::default(); n];
+        fmts[..4].fill(b);
+        fmts[n - 4..].fill(u);
+        style.set_fmts(&fmts);
+        let rc = rich_text(text, &style, 12.0, [0, 0, 0]);
+        let back = rich_text_back(&rc).unwrap();
+        assert_eq!((back.text.as_str(), &back.fmts, back.size, back.color), (text, &fmts, Some(12.0), Some([0, 0, 0])), "{rc}");
+        // As other apps write it.
+        let other = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font:Helvetica 12pt\">\n<p>One <b>two</b></p>\n<p style=\"font-weight:700\">Three&#160;&#x34;</p></body>";
+        let Rich { text: t, fmts: f, size, color, .. } = rich_text_back(other).unwrap();
+        assert_eq!(t, "One two\nThree\u{a0}4");
+        assert!(!f[0].bold && f[4].bold && f[8].bold && f.last().unwrap().bold);
+        assert_eq!((size, color), (Some(12.0), None), "Revu's `font:` shorthand");
+        let mixed = rich_text_back("<body style=\"color:#ff0000\"><p>a <span style=\"color:rgb(0, 0, 255);font-size:9pt\">b</span></p></body>").unwrap();
+        assert_eq!((mixed.size, mixed.color), (None, None), "not all of it");
+        assert_eq!(rich_text_back("<body><p style=\"color:#0a0\">x</p></body>").unwrap().color, Some([0, 170, 0]));
+        assert_eq!(rich_text_back("<body><p style=\"color:#é0\">x</p></body>").unwrap().color, None, "not a color");
+        let shorthand = rich_text_back("<body><p style=\"font:italic bold 12pt Helvetica;text-align:right\">x</p></body>").unwrap();
+        assert!(shorthand.fmts[0].bold && shorthand.fmts[0].italic && shorthand.align == Some(HAlign::Right), "{shorthand:?}");
+        assert_eq!(rich_text_back("plain words"), None);
     }
 
     #[test]

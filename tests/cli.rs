@@ -52,10 +52,17 @@ impl Drop for Env {
     }
 }
 
+/// PDFium is bound once per process and isn't safe to use from two threads
+/// at once: the tests (run side by side) take turns with it.
+fn pdfium_turn() -> (std::sync::MutexGuard<'static, ()>, &'static Pdfium) {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    (TURN.lock().unwrap_or_else(|e| e.into_inner()), greenline::pdf::pdfium().unwrap())
+}
+
 /// An 11 x 8.5 in sheet: a 54 x 90 pt window outline at (100, 100) in view
 /// points, its tag, a scale note and a dimension line 144 pt long.
 fn make_sheet(file: &Path) {
-    let pdfium = greenline::pdf::pdfium().unwrap();
+    let (_turn, pdfium) = pdfium_turn();
     let mut doc = pdfium.create_new_pdf().unwrap();
     let h = 612.0;
     let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(792.0), PdfPoints::new(h))).unwrap();
@@ -213,14 +220,15 @@ fn pages_count_in_the_order_the_reviewer_arranged() {
 
     let out = env.dir.join("out.pdf");
     env.run(&["export", pdf, "--proposals", "--out", out.to_str().unwrap()]);
-    let pdfium = greenline::pdf::pdfium().unwrap();
+    let (turn, pdfium) = pdfium_turn();
     let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
     let sizes: Vec<f32> = doc.pages().iter().map(|p| p.width().value).collect();
     assert_eq!(sizes, [396.0, 792.0], "exported in the arranged order");
-    drop(doc);
+    drop((doc, turn));
     // A smaller copy too (nothing to recompress here: the arranged pages as they are).
     let small = env.dir.join("small.pdf");
     env.run(&["shrink", pdf, "--out", small.to_str().unwrap()]);
+    let (_turn, pdfium) = pdfium_turn();
     let doc = pdfium.load_pdf_from_file(&small, None).unwrap();
     let sizes: Vec<f32> = doc.pages().iter().map(|p| p.width().value).collect();
     assert_eq!(sizes, [396.0, 792.0], "a smaller copy keeps the arranged order");
