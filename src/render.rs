@@ -3398,6 +3398,9 @@ mod sample {
             annots[i].fit_box_w();
         };
         let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
+        // Each sheet at 1/4" = 1'-0", with a detail (where item 12 is) at 1" = 1'-0".
+        let detail = r(40.0 + 3.0 * 290.0, 40.0 + 230.0 + 220.0 + 40.0 + 110.0 + 30.0, 200.0, 90.0);
+        let scales: Vec<crate::measure::Scale> = (0..2).flat_map(|p| [crate::measure::Scale::from_ratio(p, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(p, Some(detail), 12.0, "1\" = 1'-0\"")]).collect();
         for page in 0..2 {
             let (x0, y0) = (40.0, 40.0);
             let col = |c: usize| x0 + c as f32 * 290.0;
@@ -3445,19 +3448,32 @@ mod sample {
             annots[i].style.box_h = Some(70.0);
 
             let y2 = y1 + 220.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y2), "Below: shapes, native: each should edit in Revu (color, width, fill, points). The hatched polygon and the measurement are still drawn as Greenline drew them.");
+            label(&mut annots, &mut add, page, pos2(col(0), y2), "10. Shapes: cloud, rectangle (filled), ellipse, highlight, polyline, hatched polygon, pen. Resize or reshape each, change colors and widths, make the rectangle cloudy. (The hatch draws plainly once edited.)");
             let y3 = y2 + 40.0;
             add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
-            add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
+            let i = add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
+            annots[i].style.fill = Some(Fill { color: [232, 240, 222], alpha: 255 });
             add(&mut annots, page, blue, Kind::Ellipse { rect: r(col(1) + 20.0, y3, 100.0, 70.0) });
             add(&mut annots, page, [255, 214, 0], Kind::Highlight { rect: r(col(1) + 150.0, y3, 110.0, 30.0) });
             add(&mut annots, page, black, Kind::Poly { pts: vec![pos2(col(2), y3 + 70.0), pos2(col(2) + 60.0, y3), pos2(col(2) + 120.0, y3 + 70.0)], closed: false });
             let i = add(&mut annots, page, green, Kind::Poly { pts: vec![pos2(col(2) + 150.0, y3 + 70.0), pos2(col(2) + 200.0, y3), pos2(col(2) + 260.0, y3 + 40.0)], closed: true });
             annots[i].style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
             add(&mut annots, page, red, Kind::Pen { pts: (0..30).map(|k| pos2(col(3) + k as f32 * 8.0, y3 + 30.0 + (k as f32 * 0.6).sin() * 20.0)).collect() });
-            add(&mut annots, page, blue, Kind::Measure { pts: vec![pos2(col(0), y3 + 120.0), pos2(col(0) + 240.0, y3 + 120.0)], area: false, name: String::new(), value: "20'-0\"".into(), size: 9.0 });
+
+            let y4 = y3 + 110.0;
+            label(&mut annots, &mut add, page, pos2(col(0), y4), "11. Measurements at 1/4\" = 1'-0\" (this sheet's scale): a length, a run of three, an area. Drag an end: does Revu measure it again? Measure something new: does Revu use 1/4\" = 1'-0\"?");
+            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 9.0 };
+            add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
+            add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
+            add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
+            label(&mut annots, &mut add, page, pos2(col(3), y4), "12. Detail at 1\" = 1'-0\" (the box): measured at its own scale, in Greenline and in Revu.");
+            add(&mut annots, page, black, Kind::Rect { rect: detail });
+            add(&mut annots, page, blue, m(vec![pos2(col(3) + 20.0, y4 + 60.0), pos2(col(3) + 92.0, y4 + 60.0)], false));
+
+            label(&mut annots, &mut add, page, pos2(col(0), y4 + 80.0), "Then save, and send the file back: opened in Greenline, the edits made here should come back as Greenline markups.");
         }
-        export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &[]).unwrap();
+        crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
+        export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &scales).unwrap();
         let _ = std::fs::remove_file(&blank);
         eprintln!("wrote {}", out.display());
     }
