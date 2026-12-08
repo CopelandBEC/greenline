@@ -1119,7 +1119,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Regenerating the content stream after every object is quadratic: once at the end.
         page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
         let m = ViewToUser::for_page(&page)?;
-        let rotate = crate::carry::rotate_degrees(page.rotation()?);
+        let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales };
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
@@ -1149,7 +1149,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         let rect = [bounds.left().value, bounds.bottom().value, bounds.right().value, bounds.top().value];
                         finishes.push(crate::native::Finish {
                             name: crate::carry::part_name(&token, place[&i], k),
-                            native: crate::native::describe(part, &m, rotate, rect),
+                            native: crate::native::describe(part, &on, rect),
                             part_of: (k > 0).then_some(first),
                         });
                     }
@@ -1157,6 +1157,26 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
             }
         }
         page.regenerate_content()?;
+    }
+    // Pages with scales measure to them in Revu and Acrobat too (`/VP`), in
+    // the units the measurements show; a page that's lost its scales loses them.
+    let mut viewports = Vec::new();
+    if mode == ExportMode::Editable {
+        let units = annots.iter().find_map(|a| if let crate::annot::Kind::Measure { value, .. } = &a.kind { crate::measure::Units::of(value) } else { None });
+        let units = units.or_else(|| scales.iter().find_map(|s| crate::measure::Units::of_scale(&s.label))).unwrap_or_default();
+        // The document's own pages, and any with scales: a page inserted from another export keeps that one's.
+        let scaled: std::collections::HashSet<usize> = scales.iter().map(|s| s.page).collect();
+        for pi in (0..n as usize).filter(|&p| from_source(p) || scaled.contains(&p)) {
+            if !scaled.contains(&pi) {
+                viewports.push((pi, Vec::new()));
+                continue;
+            }
+            let page = doc.pages().get(pi as PdfPageIndex)?;
+            let m = ViewToUser::for_page(&page)?;
+            let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales };
+            let shown = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(page.width().value, page.height().value));
+            viewports.push((pi, crate::native::viewports(&on, pi, shown, units)));
+        }
     }
     // The markups go along, to come back as markups when the file is opened again.
     if mode == ExportMode::Editable && (!carried.is_empty() || !scales.is_empty()) {
@@ -1179,12 +1199,14 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     }
 
     let tmp = out.with_extension(format!("pdf.{}-{seq}.part", std::process::id()));
-    // PDFium can't name an annotation or make it native: the stamps are finished in a second pass, written to `named`.
+    // PDFium can't name an annotation or make it native, nor write viewports:
+    // an editable export is finished in a second pass (always: an earlier
+    // export's viewports may need clearing), written to `named`.
     let named = out.with_extension(format!("pdf.{}-{seq}.named", std::process::id()));
     let saved = doc
         .save_to_file(&tmp)
         .map_err(anyhow::Error::from)
-        .and_then(|_| if stamps.is_empty() { Ok(&tmp) } else { crate::native::finish(&tmp, &named, &stamps).map(|_| &named) })
+        .and_then(|_| if mode == ExportMode::Flatten { Ok(&tmp) } else { crate::native::finish(&tmp, &named, &stamps, &viewports).map(|_| &named) })
         .and_then(|f| Ok(std::fs::rename(f, out)?));
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&named);
@@ -2078,6 +2100,111 @@ pub(crate) mod tests {
         assert_eq!(probe(&back[18]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
     }
 
+    /// Measurements come out as Revu's (dimension lines, polylines and
+    /// polygons with their scale), pages with scales measure to them there
+    /// (`/VP`, replaced on an export of an export), and a measurement
+    /// lengthened there comes back measured again.
+    #[test]
+    fn editable_export_writes_revu_measurements() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-measure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for _ in 0..2 {
+            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let region = egui::Rect::from_min_max(pos2(200.0, 300.0), pos2(380.0, 580.0));
+        let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(0, Some(region), 12.0, "1\" = 1'-0\"")];
+        let measure = |pts: Vec<egui::Pos2>, area: bool| annot(0, Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 10.0 });
+        let mut annots = vec![
+            measure(vec![pos2(40.0, 40.0), pos2(184.0, 40.0)], false),
+            measure(vec![pos2(40.0, 100.0), pos2(112.0, 100.0), pos2(112.0, 172.0)], false),
+            measure(vec![pos2(40.0, 200.0), pos2(112.0, 200.0), pos2(112.0, 272.0), pos2(40.0, 272.0)], true),
+            measure(vec![pos2(220.0, 400.0), pos2(292.0, 400.0)], false),
+            annot(1, Kind::Rect { rect: egui::Rect::from_min_max(pos2(10.0, 10.0), pos2(50.0, 50.0)) }),
+        ];
+        crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
+        let values: Vec<String> = annots[..4].iter().map(|a| if let Kind::Measure { value, .. } = &a.kind { value.clone() } else { unreachable!() }).collect();
+        assert_eq!(values, ["8'-0\"", "8'-0\"", "16.00 sf", "1'-0\""]);
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        export(pdfium, &f("src.pdf"), None, &f("flat.pdf"), &annots, &HashMap::new(), ExportMode::Flatten, "test", &scales).unwrap();
+        let (editable, flat) = (pdfium.load_pdf_from_file(&f("editable.pdf"), None).unwrap(), pdfium.load_pdf_from_file(&f("flat.pdf"), None).unwrap());
+        let (a, b) = (render_region(&editable, 0, 1.0, [0, 0], [400, 600]).unwrap(), render_region(&flat, 0, 1.0, [0, 0], [400, 600]).unwrap());
+        let inked = b.pixels.iter().filter(|p| p.r() < 200 || p.g() < 200 || p.b() < 200).count();
+        let off = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| (0..3).any(|i| (x.to_array()[i] as i32 - y.to_array()[i] as i32).abs() > 64)).count();
+        assert!(inked > 1000 && off * 50 < inked, "{off} of {inked} inked pixels differ");
+        drop((editable, flat));
+
+        let name = |d: &lopdf::Dictionary, k: &str| String::from_utf8_lossy(d.get(k.as_bytes()).unwrap().as_name().unwrap()).into_owned();
+        let text = |d: &lopdf::Dictionary, k: &str| lopdf::decode_text_string(d.get(k.as_bytes()).unwrap()).unwrap();
+        let num = |d: &lopdf::Dictionary, k: &str| d.get(k.as_bytes()).unwrap().as_float().unwrap();
+        let viewports = |lo: &lopdf::Document| -> Vec<(String, Vec<f32>)> {
+            let page = lo.get_dictionary(lo.get_pages()[&1]).unwrap();
+            page.get(b"VP").unwrap().as_array().unwrap().iter().map(|v| { let v = v.as_dict().unwrap(); (text(v, "Name"), v.get(b"BBox").unwrap().as_array().unwrap().iter().map(|x| x.as_float().unwrap()).collect()) }).collect()
+        };
+        let lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_dictionary(lo.get_pages()[&1]).unwrap();
+        let dicts: Vec<&lopdf::Dictionary> = page.get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
+        assert_eq!(dicts.iter().map(|d| (name(d, "Subtype"), name(d, "IT"))).collect::<Vec<_>>(), [("Line".into(), "LineDimension".into()), ("PolyLine".into(), "PolyLineDimension".into()), ("Polygon".into(), "PolygonDimension".into()), ("Line".into(), "LineDimension".into())]);
+        assert_eq!(text(dicts[0], "Contents"), "8'-0\"");
+        assert_eq!(text(dicts[0], "DA"), "/Helv 10 Tf 1 0 0 rg", "its value's size and color");
+        for d in &dicts[..2] {
+            assert_eq!(d.get(b"LE").unwrap().as_array().unwrap().iter().map(|o| o.as_name().unwrap().to_vec()).collect::<Vec<_>>(), [b"Butt".to_vec(), b"Butt".to_vec()], "ticks at both ends");
+        }
+        let md = dicts[0].get(b"Measure").unwrap().as_dict().unwrap();
+        assert_eq!((name(md, "Subtype"), text(md, "R")), ("RL".into(), "1/4\" = 1'-0\"".into()));
+        let x = md.get(b"X").unwrap().as_array().unwrap()[0].as_dict().unwrap();
+        assert_eq!(text(x, "U"), "ft");
+        // 144 points along: 8 feet at 1/4" = 1'-0".
+        assert!((num(x, "C") * 144.0 - 8.0).abs() < 1e-4, "{}", num(x, "C"));
+        let d = md.get(b"D").unwrap().as_array().unwrap();
+        assert_eq!(d.iter().map(|n| text(n.as_dict().unwrap(), "U")).collect::<Vec<_>>(), ["ft", "in"]);
+        assert_eq!(text(md.get(b"A").unwrap().as_array().unwrap()[0].as_dict().unwrap(), "U"), "sq ft");
+        // The detail measures at its own scale.
+        let detail = dicts[3].get(b"Measure").unwrap().as_dict().unwrap();
+        assert_eq!(text(detail, "R"), "1\" = 1'-0\"");
+        // The page's scale over all of it, then the detail's over its region.
+        let vp = viewports(&lo);
+        assert_eq!(vp.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(), ["Greenline: 1/4\" = 1'-0\"", "Greenline: 1\" = 1'-0\""]);
+        assert_eq!(vp[0].1, [0.0, 0.0, 400.0, 600.0]);
+        assert_eq!(vp[1].1, [200.0, 20.0, 380.0, 300.0]);
+        assert!(lo.get_dictionary(lo.get_pages()[&2]).unwrap().get(b"VP").is_err(), "no scale, no viewport");
+        drop(lo);
+
+        // Exported again from the export: its viewports replaced, not added to.
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("editable.pdf")).unwrap()).unwrap();
+        export(pdfium, &f("editable.pdf"), None, &f("again.pdf"), &back.annots, &HashMap::new(), ExportMode::Editable, "test", &back.scales).unwrap();
+        assert_eq!(viewports(&lopdf::Document::load(f("again.pdf")).unwrap()).len(), 2);
+        // A scale taken off goes from the viewports too, and the last takes them all.
+        export(pdfium, &f("editable.pdf"), None, &f("fewer.pdf"), &back.annots, &HashMap::new(), ExportMode::Editable, "test", &back.scales[..1]).unwrap();
+        assert_eq!(viewports(&lopdf::Document::load(f("fewer.pdf")).unwrap()).len(), 1);
+        export(pdfium, &f("editable.pdf"), None, &f("none.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let lo = lopdf::Document::load(f("none.pdf")).unwrap();
+        assert!(lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"VP").is_err());
+
+        // Lengthened in Revu: measured again, in the units it showed.
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let id = lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        d.set("L", vec![40.0.into(), 560.0.into(), 328.0.into(), 560.0.into()]);
+        d.set("DA", lopdf::Object::string_literal("/Helv 14 Tf 1 0 0 rg"));
+        // The next one's caption made bigger, its rectangle grown on one side to hold it: it stays where it is.
+        let id = lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"Annots").unwrap().as_array().unwrap()[1].as_reference().unwrap();
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        let r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+        d.set("Rect", vec![r[0].into(), r[1].into(), (r[2] + 20.0).into(), (r[3] + 30.0).into()]);
+        d.set("DA", lopdf::Object::string_literal("/Helv 16 Tf 1 0 0 rg"));
+        lo.save(f("revu.pdf")).unwrap();
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("revu.pdf")).unwrap()).unwrap();
+        assert!(matches!(&back.annots[0].kind, Kind::Measure { pts, value, size, .. } if value == "16'-0\"" && *size == 14.0 && (pts[1] - pos2(328.0, 40.0)).length() < 0.01), "{:?}", back.annots[0].kind);
+        let Kind::Measure { pts: was, .. } = &annots[1].kind else { unreachable!() };
+        assert!(matches!(&back.annots[1].kind, Kind::Measure { pts, value, size, .. } if value == "8'-0\"" && *size == 16.0 && pts.iter().zip(was).all(|(p, q)| (*p - *q).length() < 0.01)), "{:?}", back.annots[1].kind);
+    }
+
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and
     /// all) still gives its markups back where their stamps were moved to.
     #[test]
@@ -2104,7 +2231,7 @@ pub(crate) mod tests {
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None }])]).unwrap();
+        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None }])], &[]).unwrap();
         // Moved 20 points right in another app.
         let doc = pdfium.load_pdf_from_file(&f("old.pdf"), None).unwrap();
         {
@@ -2366,7 +2493,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])]).unwrap();
+        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
         let c = carried(&f("moved.pdf"));
         assert_eq!(c.annots.len(), 1);
         let shown = pos2((bounds.left().value + bounds.right().value) / 2.0, 800.0 - (bounds.bottom().value + bounds.top().value) / 2.0);
@@ -2458,7 +2585,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("blank_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])]).unwrap();
+        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
         let c = carried(&f("blank_moved.pdf"));
         assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [1, 1]);
         // The first keeps its scale; the second, now with the first's stamp too, can't be told for sure: none rather than a guess.
@@ -2499,7 +2626,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("lone_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])]).unwrap();
+        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
         assert_eq!(carried(&f("lone_moved.pdf")).scales, first);
 
         // Scans swapped elsewhere, then a smaller copy made: their scales still find them.
@@ -3295,6 +3422,9 @@ mod sample {
             annots[i].fit_box_w();
         };
         let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
+        // Each sheet at 1/4" = 1'-0", with a detail (where item 12 is) at 1" = 1'-0".
+        let detail = r(40.0 + 3.0 * 290.0, 40.0 + 230.0 + 220.0 + 40.0 + 110.0 + 30.0, 200.0, 90.0);
+        let scales: Vec<crate::measure::Scale> = (0..2).flat_map(|p| [crate::measure::Scale::from_ratio(p, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(p, Some(detail), 12.0, "1\" = 1'-0\"")]).collect();
         for page in 0..2 {
             let (x0, y0) = (40.0, 40.0);
             let col = |c: usize| x0 + c as f32 * 290.0;
@@ -3342,19 +3472,32 @@ mod sample {
             annots[i].style.box_h = Some(70.0);
 
             let y2 = y1 + 220.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y2), "Below: shapes, native: each should edit in Revu (color, width, fill, points). The hatched polygon and the measurement are still drawn as Greenline drew them.");
+            label(&mut annots, &mut add, page, pos2(col(0), y2), "10. Shapes: cloud, rectangle (filled), ellipse, highlight, polyline, hatched polygon, pen. Resize or reshape each, change colors and widths, make the rectangle cloudy. (The hatch draws plainly once edited.)");
             let y3 = y2 + 40.0;
             add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
-            add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
+            let i = add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
+            annots[i].style.fill = Some(Fill { color: [232, 240, 222], alpha: 255 });
             add(&mut annots, page, blue, Kind::Ellipse { rect: r(col(1) + 20.0, y3, 100.0, 70.0) });
             add(&mut annots, page, [255, 214, 0], Kind::Highlight { rect: r(col(1) + 150.0, y3, 110.0, 30.0) });
             add(&mut annots, page, black, Kind::Poly { pts: vec![pos2(col(2), y3 + 70.0), pos2(col(2) + 60.0, y3), pos2(col(2) + 120.0, y3 + 70.0)], closed: false });
             let i = add(&mut annots, page, green, Kind::Poly { pts: vec![pos2(col(2) + 150.0, y3 + 70.0), pos2(col(2) + 200.0, y3), pos2(col(2) + 260.0, y3 + 40.0)], closed: true });
             annots[i].style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
             add(&mut annots, page, red, Kind::Pen { pts: (0..30).map(|k| pos2(col(3) + k as f32 * 8.0, y3 + 30.0 + (k as f32 * 0.6).sin() * 20.0)).collect() });
-            add(&mut annots, page, blue, Kind::Measure { pts: vec![pos2(col(0), y3 + 120.0), pos2(col(0) + 240.0, y3 + 120.0)], area: false, name: String::new(), value: "20'-0\"".into(), size: 9.0 });
+
+            let y4 = y3 + 110.0;
+            label(&mut annots, &mut add, page, pos2(col(0), y4), "11. Measurements at 1/4\" = 1'-0\" (this sheet's scale): a length, a run of three, an area. Drag an end: does Revu measure it again? Measure something new: does Revu use 1/4\" = 1'-0\"?");
+            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 9.0 };
+            add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
+            add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
+            add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
+            label(&mut annots, &mut add, page, pos2(col(3), y4), "12. Detail at 1\" = 1'-0\" (the box): measured at its own scale, in Greenline and in Revu.");
+            add(&mut annots, page, black, Kind::Rect { rect: detail });
+            add(&mut annots, page, blue, m(vec![pos2(col(3) + 20.0, y4 + 60.0), pos2(col(3) + 92.0, y4 + 60.0)], false));
+
+            label(&mut annots, &mut add, page, pos2(col(0), y4 + 80.0), "Then save, and send the file back: opened in Greenline, the edits made here should come back as Greenline markups.");
         }
-        export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &[]).unwrap();
+        crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
+        export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &scales).unwrap();
         let _ = std::fs::remove_file(&blank);
         eprintln!("wrote {}", out.display());
     }

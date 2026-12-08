@@ -47,6 +47,30 @@ pub enum Units {
     Metric,
 }
 
+impl Units {
+    /// The units a measurement's value text (`value_text`) is in, if it says.
+    pub fn of(value: &str) -> Option<Units> {
+        let v = value.trim_end();
+        if v.ends_with(" mm") || v.ends_with(" m") || v.ends_with(" m²") {
+            Some(Units::Metric)
+        } else if v.ends_with('"') || v.ends_with(" sf") {
+            Some(Units::Imperial)
+        } else {
+            None
+        }
+    }
+
+    /// The units a scale was set in, if its label says: a metric ratio
+    /// (`1:50`), or a calibration's length (`Calibrated: 3.200 m (≈ 1:50)`).
+    pub fn of_scale(label: &str) -> Option<Units> {
+        if label.starts_with("1:") {
+            return Some(Units::Metric);
+        }
+        let length = label.strip_prefix("Calibrated:")?;
+        Units::of(length.split(" (").next().unwrap_or(length))
+    }
+}
+
 /// Common drawing scales: label and real length per paper length.
 pub const PRESETS: &[(&str, f64)] = &[
     ("1/16\" = 1'-0\"", 192.0),

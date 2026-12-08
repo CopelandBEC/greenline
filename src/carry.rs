@@ -374,9 +374,19 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let mut more = Vec::new();
             // Placed by what its annotation says now (`native::revise`), or else moved along with it.
             let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
-            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &then, rotate)?)));
+            let on = crate::native::On { m: &then, rotate, scales: &c.scales };
+            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &on)?)));
             match native {
-                Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &then, d),
+                Some((now, was)) => {
+                    more = crate::native::revise(&mut b, &was, now, &then, d);
+                    // A measurement measured again where its points are now (on its page as exported),
+                    // to its scale as exported, in the units it showed.
+                    if let Kind::Measure { value, .. } = &b.kind {
+                        if let Some(units) = crate::measure::Units::of(value) {
+                            crate::measure::relabel(std::slice::from_mut(&mut b), &c.scales, units);
+                        }
+                    }
+                }
                 None => b.translate_whole(d),
             }
             if let Some(w) = &written {
