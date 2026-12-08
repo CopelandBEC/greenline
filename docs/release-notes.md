@@ -17,8 +17,8 @@ Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF ann
 **Edits come back to Greenline.** Open the edited PDF in Greenline again, and the changes come back as Greenline markups you can keep working on: new wording and formatting, moved points and tips, colors, line widths and fills. As in 2.2, markups moved, deleted or copied in the other app follow along too.
 
 **Known limitations**
-- Some Greenline styling has no equivalent in Revu: hatched fills, line types with symbols, see-through fills, and text aligned to the middle or bottom of a tall box. These look as Greenline drew them until the markup is edited in Revu, which redraws it in a plain style.
-- Revu callouts have a single leader, so a callout with several leaders arrives as a callout plus grouped arrows.
+- Hatched fills, line types with symbols, see-through fills and text set to the middle or bottom of a box look as Greenline drew them, but Greenline doesn't yet pass them to Revu in a form Revu keeps: editing such a markup in Revu redraws it plainly. Plain dashed line types carry over.
+- A callout with several leaders arrives as a callout plus arrows grouped with it, so they move together.
 - Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
 
 Press `F1` in the app for all shortcuts, your name on exported comments, appearance, and the pattern library folder.
