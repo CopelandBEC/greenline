@@ -1,20 +1,24 @@
-Greenline 2.3.0-rc.1 — fast PDF markup for drawing, spec and deck review. A release candidate: please try it in Bluebeam Revu and report anything off before 2.3.0.
+Greenline 2.3.0-rc.1 — fast PDF markup for drawing, spec and deck review.
+
+This is a release candidate for 2.3.0: feature-complete, and still being tested with Bluebeam Revu. For day-to-day work, 2.2.0 remains the current stable release.
 
 **Install (Windows 10/11, 64-bit):** download `Greenline-2.3.0-rc.1-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 Because the installer isn't code-signed yet, Windows may show "Windows protected your PC": click **More info → Run anyway**.
 
-**New in 2.3**
-- **Markups editable in Bluebeam Revu.** In a PDF exported as editable (`Ctrl+Alt+E`), markups are now Revu's own:
-  - text boxes and callouts: edit the wording, size, color and box, and drag a callout's tip
-  - arrows and lines: drag the ends, change the heads
-  - shapes (clouds, rectangles, ellipses, highlights, polylines, polygons, pen): reshape them, recolor them, change widths and fills
-  - measurements: Revu measures them again as they're edited
+**New in 2.3: markups you can edit in Bluebeam Revu**
 
-  Until they're edited, each looks exactly as it does in Greenline. Acrobat can edit them too.
-- **Scales go along.** Sheets and details with a scale in Greenline get it in Revu and Acrobat too, so anything new measured there uses the same scale.
-- **Edits come back.** Open the file in Greenline again after editing it in Revu, and the edits come back as Greenline markups: changed wording and formatting, moved tips and points, new colors, widths and fills. Markups moved, deleted or copied there carry back as in 2.2.
-- **What Revu can't hold:** hatches, symbol line types, see-through fills and text set in the middle or at the bottom of a tall box. These show as Greenline drew them until the markup is edited in Revu, then are drawn plainly. A callout with several leaders comes over as one callout plus grouped arrows, since Revu callouts have one leader. A measurement recalibrated on its own in Revu keeps its sheet's or detail's scale when it comes back, as Greenline keeps scales per sheet and detail.
+Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF annotations that Bluebeam Revu and Adobe Acrobat can edit, not just move. Until someone edits them, they look exactly as they did in Greenline.
+- **Text boxes and callouts:** change the wording, text size, color and box; drag a callout's tip.
+- **Arrows and lines:** move the ends, change the arrowheads.
+- **Shapes** (clouds, rectangles, ellipses, highlights, polylines, polygons and freehand pen): reshape, recolor, and change line widths and fills.
+- **Measurements:** arrive as Revu measurements and are recalculated as they're edited.
+- **Drawing scales come too.** Each sheet or detail scaled in Greenline keeps its scale in Revu and Acrobat, so new measurements made there use the same scale.
 
-**Please check in Revu** (the sample file has a numbered list of things to try): editing each kind of markup, measuring on a scaled sheet, then saving and opening the file in Greenline again.
+**Edits come back to Greenline.** Open the edited PDF in Greenline again, and the changes come back as Greenline markups you can keep working on: new wording and formatting, moved points and tips, colors, line widths and fills. As in 2.2, markups moved, deleted or copied in the other app follow along too.
+
+**Known limitations**
+- Some Greenline styling has no equivalent in Revu: hatched fills, line types with symbols, see-through fills, and text aligned to the middle or bottom of a tall box. These look as Greenline drew them until the markup is edited in Revu, which redraws it in a plain style.
+- Revu callouts have a single leader, so a callout with several leaders arrives as a callout plus grouped arrows.
+- Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
 
 Press `F1` in the app for all shortcuts, your name on exported comments, appearance, and the pattern library folder.
