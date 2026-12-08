@@ -360,20 +360,20 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                 Some((d, size)) => m.before(|p| crate::annot::turn_point(p, d, size)),
                 None => *m,
             };
-            // Shown elsewhere now (moved, perhaps to another page): it goes
-            // along, by how far its annotation's center is from the center of
-            // what it was made from.
+            // Shown elsewhere now (moved, perhaps to another page): how far
+            // its annotation's center is from the center of what it was made from.
             let was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
             let d = m.unmap(center(now)) - was;
-            if d.length() > 0.01 {
-                b.translate_whole(d);
-            }
+            let d = if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
             let mut more = Vec::new();
+            // Placed by what its annotation says now (`native::revise`), or else moved along with it.
+            let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
+            let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &m, rotate)?)));
+            match native {
+                Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &m, d),
+                None => b.translate_whole(d),
+            }
             if let Some(w) = &written {
-                let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
-                if let (Some(now), Some(was)) = (w.get(*pi, &name(&c.token, k), nth), crate::native::exported(a, &m, rotate)) {
-                    more = crate::native::revise(&mut b, &was, now, &m);
-                }
                 // A callout's other leaders, each an arrow of its own there: where their tips are now, if they're still there.
                 // (A tip still where it was exported wasn't moved there on its own: it went along.)
                 if let (Kind::Callout { leaders: then, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {

@@ -1836,6 +1836,7 @@ pub(crate) mod tests {
         let text_str = |s: &str| lopdf::Object::string_literal(s);
         let user = |page: usize, pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = ms[page].map(*p); [q.x, q.y] }).collect() };
         let first_leader = find(&lo, 0, ":1.1");
+        let green = lo.add_object(real(&[0.0, 1.0, 0.0]));
         let mut edit = |page: usize, suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
             let id = find(&lo, page, suffix);
             e(lo.get_object_mut(id).unwrap().as_dict_mut().unwrap());
@@ -1848,7 +1849,16 @@ pub(crate) mod tests {
             d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
             d.set("Q", 1);
         });
-        edit(0, ":1", &|d| d.set("CL", real(&user(0, &[pos2(350.0, 500.0), pos2(300.0, 400.0), pos2(220.0, 300.0)]))));
+        // The callout's tip moved alone (its rectangle grown to hold it, its box where it was), its head now a hollow dot.
+        edit(0, ":1", &|d| {
+            d.set("CL", real(&user(0, &[pos2(350.0, 500.0), pos2(300.0, 400.0), pos2(220.0, 300.0)])));
+            let get = |k: &[u8]| -> Vec<f32> { d.get(k).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
+            let (r, rd) = (get(b"Rect"), get(b"RD"));
+            d.set("Rect", real(&[r[0], r[1] - 80.0, r[2] + 20.0, r[3]]));
+            d.set("RD", real(&[rd[0], rd[1], rd[2] + 20.0, rd[3] + 80.0]));
+            d.set("LE", lopdf::Object::Name(b"Circle".to_vec()));
+            d.remove(b"IC");
+        });
         edit(0, ":1.2", &|d| { let mut l = user(0, &[pos2(0.0, 0.0), pos2(10.0, 590.0)]); l[..2].copy_from_slice(&d.get(b"L").unwrap().as_array().unwrap().iter().take(2).map(|o| o.as_float().unwrap()).collect::<Vec<_>>()); d.set("L", real(&l)); });
         edit(0, ":2", &|d| {
             d.set("L", real(&user(0, &[pos2(100.0, 500.0), pos2(10.0, 590.0)])));
@@ -1856,7 +1866,8 @@ pub(crate) mod tests {
         });
         edit(0, ":3", &|d| d.set("LE", vec![lopdf::Object::Name(b"None".to_vec()), lopdf::Object::Name(b"OpenArrow".to_vec())]));
         edit(0, ":4", &|d| {
-            d.set("IC", real(&[0.0, 1.0, 0.0]));
+            // Kept as an object of its own, as some writers do.
+            d.set("IC", lopdf::Object::Reference(green));
             d.set("C", real(&[0.0, 0.0, 0.0]));
             d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0);
         });
@@ -1867,6 +1878,7 @@ pub(crate) mod tests {
         edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); });
         edit(0, ":10", &|d| d.set("InkList", vec![real(&user(0, &[pos2(30.0, 500.0), pos2(70.0, 530.0)])), real(&user(0, &[pos2(100.0, 500.0), pos2(120.0, 520.0), pos2(140.0, 500.0)]))]));
         edit(1, ":11", &|d| {
+            d.set("DA", text_str("/Helv 12 Tf 0 1 1 0 k"));
             d.set("Rect", real(&ms[1].rect(r(50.0, 60.0, 200.0, 80.0))));
             d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
         });
@@ -1883,8 +1895,10 @@ pub(crate) mod tests {
         let fmts = back[0].style.fmts(text.chars().count());
         assert!(fmts[5].italic && !fmts[0].italic && !fmts[0].bold && fmts[text.len() - 1].bold, "{:?}", back[0].style);
         assert_eq!((back[0].color, back[0].style.align), ([0, 0, 255], crate::annot::HAlign::Center));
-        let Kind::Callout { anchor, leaders, .. } = &back[1].kind else { panic!() };
+        let Kind::Callout { anchor, leaders, pos, .. } = &back[1].kind else { panic!() };
         assert!((*anchor - pos2(350.0, 500.0)).length() < 0.01, "{anchor:?}");
+        assert!((*pos - pos2(60.0, 250.0)).length() < 0.01, "its box stays put: {pos:?}");
+        assert_eq!(back[1].style.end, crate::annot::End::OpenDot);
         assert!(leaders.len() == 1 && (leaders[0] - pos2(10.0, 590.0)).length() < 0.01, "{leaders:?}");
         assert!(matches!(back[2].kind, Kind::Arrow { a, b } if (a - pos2(10.0, 590.0)).length() < 0.01 && (b - pos2(100.0, 500.0)).length() < 0.01), "turned round: {:?}", back[2].kind);
         assert_eq!(back[2].style.end, crate::annot::End::Arrow);
@@ -1901,6 +1915,7 @@ pub(crate) mod tests {
         assert!(matches!(&back[10].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 3 && back[11].page == 0), "the stroke added follows");
         let Kind::Text { pos, box_w, .. } = &back[12].kind else { panic!() };
         assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
+        assert_eq!(back[12].color, [255, 0, 0], "CMYK red");
         assert!(same(&back[13], &annots[12]));
     }
 

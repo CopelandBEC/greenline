@@ -304,13 +304,13 @@ impl Written {
                     continue;
                 };
                 let Some(nm) = d.get(b"NM").ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
-                out.0.entry((i, nm)).or_default().push(d.clone());
+                out.0.entry((i, nm)).or_default().push(resolved(d, &doc));
             }
         }
         Ok(out)
     }
 
-    /// The `nth` annotation named `name` on page `page`.
+    /// The `nth` annotation named `name` on page `page` (its values all in it, none by reference).
     pub fn get(&self, page: usize, name: &str, nth: usize) -> Option<&Dictionary> {
         self.0.get(&(page, name.to_string()))?.get(nth)
     }
@@ -332,18 +332,46 @@ pub fn stamp_rect(a: &Annot, m: &ViewToUser) -> [f32; 4] {
     m.rect(a.bounds().expand(a.width + 2.0))
 }
 
+/// An annotation's dictionary with the values it keeps elsewhere (a writer
+/// may keep any as objects of their own) put in, all the way down, but for
+/// its links to other objects (its page, appearance, popup, the annotation
+/// it replies to).
+fn resolved(d: &Dictionary, doc: &lopdf::Document) -> Dictionary {
+    fn put(o: &Object, doc: &lopdf::Document, depth: usize) -> Object {
+        match o {
+            Object::Reference(id) if depth < 8 => doc.get_object(*id).map_or(Object::Null, |o| put(o, doc, depth + 1)),
+            Object::Array(v) => Object::Array(v.iter().map(|o| put(o, doc, depth + 1)).collect()),
+            Object::Dictionary(d) => Object::Dictionary(d.iter().map(|(k, v)| (k.clone(), put(v, doc, depth + 1))).collect()),
+            o => o.clone(),
+        }
+    }
+    d.iter()
+        .map(|(k, v)| match k.as_slice() {
+            b"P" | b"AP" | b"Popup" | b"IRT" | b"Parent" => (k.clone(), v.clone()),
+            _ => (k.clone(), put(v, doc, 0)),
+        })
+        .collect()
+}
+
 /// Edits made to a markup's annotation in another app (Revu, Acrobat), taken
-/// into `a` (the markup, moved along with its annotation): whatever `now` (its
-/// dictionary as saved there) says that differs from `was` (`exported`), in
-/// the PDF user space `m` maps to. A key still as Greenline wrote it wasn't
-/// edited, so it leaves `a` as it is; one that was is taken as it is now. So
-/// what has no key (a hatch, a line type's symbols, a translucent fill,
-/// formatting runs Revu kept) stays as Greenline had it. Returns any markups
-/// it's become more of: pen strokes added to its ink.
-pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser) -> Vec<Annot> {
+/// into `a` (the markup as exported): whatever `now` (its dictionary as saved
+/// there) says that differs from `was` (`exported`), in the PDF user space `m`
+/// maps to. A key still as Greenline wrote it wasn't edited, so it leaves `a`
+/// as it is; one that was is taken as it is now. So what has no key (a hatch,
+/// a line type's symbols, a translucent fill, formatting runs Revu kept)
+/// stays as Greenline had it, and where a markup is comes from its keys: a
+/// callout whose tip was moved keeps its box where it was. Only an annotation
+/// moved by its `/Rect` alone (as PDFium moves one), its points left as they
+/// were, goes by `moved` (how far its rectangle's center went, view points).
+/// Returns any markups it's become more of: pen strokes added to its ink.
+pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser, moved: egui::Vec2) -> Vec<Annot> {
     let subtype = |d: &Dictionary| d.get(b"Subtype").and_then(Object::as_name).map(<[u8]>::to_vec).ok();
-    let (Some(at), Some(at_was)) = (nums(now, "Rect").filter(|r| r.len() == 4), nums(was, "Rect").filter(|r| r.len() == 4)) else { return Vec::new() };
+    let (Some(at), Some(at_was)) = (nums(now, "Rect").filter(|r| r.len() == 4), nums(was, "Rect").filter(|r| r.len() == 4)) else {
+        a.translate_whole(moved);
+        return Vec::new();
+    };
     if subtype(was) != subtype(now) {
+        a.translate_whole(moved);
         return Vec::new();
     }
     let k = m.scale();
@@ -351,6 +379,23 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser)
     // A rectangle in user space ([left, bottom, right, top]) on the page as shown.
     let view_rect = |r: [f32; 4]| egui::Rect::from_two_pos(m.unmap(egui::pos2(r[0], r[1])), m.unmap(egui::pos2(r[2], r[3])));
     let changed = |key: &str| differs(nums(was, key), nums(now, key), 0.05);
+    let strokes = |d: &Dictionary| d.get(b"InkList").and_then(Object::as_array).ok().map(|l| l.iter().filter_map(floats).collect::<Vec<_>>());
+    let ink_changed = || {
+        let (then, now_) = (strokes(was).unwrap_or_default(), strokes(now).unwrap_or_default());
+        then.len() != now_.len() || then.iter().zip(&now_).any(|(x, y)| differs(Some(x.clone()), Some(y.clone()), 0.05))
+    };
+    // Where its points are kept (shapes and notes are placed by their rectangles, less `/RD`).
+    let by_points = match a.kind {
+        Kind::Arrow { .. } | Kind::Line { .. } => Some(changed("L")),
+        Kind::Highlight { .. } => Some(changed("QuadPoints")),
+        Kind::Poly { .. } => Some(changed("Vertices")),
+        Kind::Pen { .. } => Some(ink_changed()),
+        Kind::Measure { .. } => Some(changed(if now.has(b"L") { "L" } else { "Vertices" })),
+        _ => None,
+    };
+    if by_points == Some(false) {
+        a.translate_whole(moved);
+    }
     let mut more = Vec::new();
     let width_was = a.width;
 
@@ -394,7 +439,9 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser)
             }
             // Its ends: a head at either end makes it an arrow (pointing there), none a line.
             let ends = |d: &Dictionary| d.get(b"LE").and_then(Object::as_array).ok().map(|v| v.iter().map(|o| o.as_name().map(<[u8]>::to_vec).unwrap_or_default()).collect::<Vec<_>>());
-            if let Some(le) = ends(now).filter(|le| le.len() == 2 && Some(le) != ends(was).as_ref()) {
+            // (A filled end made hollow there keeps its name and loses its `/IC`.)
+            let edited = ends(now) != ends(was) || now.has(b"IC") != was.has(b"IC");
+            if let Some(le) = ends(now).filter(|le| le.len() == 2 && edited) {
                 let filled = now.get(b"IC").is_ok();
                 let (head, flip) = match (le[0].as_slice(), le[1].as_slice()) {
                     (b"None", b"None") => (None, false),
@@ -445,10 +492,8 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser)
             }
         }
         Kind::Pen { pts } => {
-            let strokes = |d: &Dictionary| d.get(b"InkList").and_then(Object::as_array).ok().map(|l| l.iter().filter_map(floats).collect::<Vec<_>>());
             if let Some(now_) = strokes(now).filter(|s| !s.is_empty()) {
-                let then = strokes(was).unwrap_or_default();
-                if now_.len() != then.len() || now_.iter().zip(&then).any(|(x, y)| differs(Some(x.clone()), Some(y.clone()), 0.05)) {
+                if ink_changed() {
                     let mut it = now_.iter().map(|s| view(s)).filter(|v| v.len() >= 2);
                     if let Some(first) = it.next() {
                         *pts = first;
@@ -526,6 +571,13 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
             a.style.box_h = Some(r.height());
         }
     }
+    // A callout's arrowhead (`/LE`, a name; filled with an `/IC`).
+    let le = |d: &Dictionary| d.get(b"LE").and_then(Object::as_name).map(<[u8]>::to_vec).ok();
+    if matches!(a.kind, Kind::Callout { .. }) && (le(was) != le(now) || was.has(b"IC") != now.has(b"IC")) {
+        if let Some(e) = le(now) {
+            a.style.end = end_from(&e, now.has(b"IC"));
+        }
+    }
     let middle = a.text_box().map(|r| r.center());
     if let Kind::Callout { anchor, .. } = &mut a.kind {
         if differs(nums(was, "CL"), nums(now, "CL"), 0.05) {
@@ -547,9 +599,10 @@ fn appearance(d: &Dictionary) -> Option<(f32, crate::annot::Rgb)> {
         words.get(i.checked_sub(n)?..i)?.iter().map(|w| w.parse().ok()).collect()
     };
     let size = at("Tf", 1)?[0];
-    let c = match (at("rg", 3), at("g", 1)) {
-        (Some(c), _) => [c[0], c[1], c[2]],
-        (None, Some(g)) => [g[0]; 3],
+    let c = match (at("rg", 3), at("g", 1), at("k", 4)) {
+        (Some(c), _, _) => [c[0], c[1], c[2]],
+        (None, Some(g), _) => [g[0]; 3],
+        (None, None, Some(c)) => [(1.0 - c[0]) * (1.0 - c[3]), (1.0 - c[1]) * (1.0 - c[3]), (1.0 - c[2]) * (1.0 - c[3])],
         _ => [0.0; 3],
     };
     Some((size, c.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8)))
