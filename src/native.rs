@@ -579,9 +579,11 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
         let b = (c as u32).to_be_bytes();
         a.color = [b[1], b[2], b[3]];
     }
-    let q = |d: &Dictionary| d.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
-    if q(was) != q(now) {
-        a.style.align = match q(now) {
+    // Alignment, from the rich text if it changed it there, else from `/Q`.
+    let q = |d: &Dictionary| d.get(b"Q").and_then(Object::as_i64).unwrap_or(0) as f32;
+    let rc_align = (rich_was.as_ref().and_then(|r| r.align).map(|a| a as u8 as f32), rich_now.as_ref().and_then(|r| r.align).map(|a| a as u8 as f32));
+    if let Some(q) = edited(rc_align, (Some(q(was)), Some(q(now))), 0.5) {
+        a.style.align = match q as i64 {
             1 => HAlign::Center,
             2 => HAlign::Right,
             _ => HAlign::Left,
@@ -682,7 +684,8 @@ fn line_type_like(a: &Annot, d: &[f32]) -> crate::patterns::LineType {
     }
     // An odd number of dashes carries on and off into the next round: twice round makes pairs.
     let twice: Vec<f32> = if d.len() % 2 == 1 { d.iter().chain(d).copied().collect() } else { d.to_vec() };
-    let comps = twice.chunks(2).flat_map(|p| [Comp::Dash(p[0]), Comp::Space(p[1])]).collect();
+    // (A dash of no length, drawn with round caps, is a dot.)
+    let comps = twice.chunks(2).flat_map(|p| [if p[0] > 0.0 { Comp::Dash(p[0]) } else { Comp::Dot }, Comp::Space(p[1])]).collect();
     crate::patterns::LineType { name: "Dashed (Revu)".into(), scale_with_width: false, lines: vec![crate::patterns::LinePattern { offset: 0.0, comps }] }
 }
 
@@ -695,6 +698,8 @@ struct Rich {
     /// The text's size (points) and color, when all of it has the same one set.
     size: Option<f32>,
     color: Option<crate::annot::Rgb>,
+    /// Its lines' alignment, when they all have the same one set.
+    align: Option<HAlign>,
 }
 
 /// Rich text (`/RC`) back to a note: paragraphs as lines, `<br/>` as a line
@@ -706,6 +711,7 @@ fn rich_text_back(rc: &str) -> Option<Rich> {
         fmt: Fmt,
         size: Option<f32>,
         color: Option<crate::annot::Rgb>,
+        align: Option<HAlign>,
     }
     let body = rc.find("<body")?;
     let mut text = String::new();
@@ -780,8 +786,21 @@ fn rich_text_back(rc: &str) -> Option<Rich> {
                         "font-style" => set.fmt.italic = value == "italic" || value == "oblique",
                         "text-decoration" => set.fmt.underline = value.contains("underline"),
                         "font-size" => set.size = points_in(&value).or(set.size),
-                        // `font: Helvetica 12pt` (Revu's), its size among its words.
-                        "font" => set.size = value.split_whitespace().find_map(points_in).or(set.size),
+                        // `font: italic bold 12pt Helvetica` (Revu writes one): its size, weight and style among its words.
+                        "font" => {
+                            let words: Vec<&str> = value.split_whitespace().collect();
+                            set.size = words.iter().copied().find_map(points_in).or(set.size);
+                            set.fmt.bold = words.iter().any(|w| *w == "bold" || *w == "bolder" || w.parse::<u32>().is_ok_and(|n| (600..=1000).contains(&n)));
+                            set.fmt.italic = words.iter().any(|w| *w == "italic" || *w == "oblique");
+                        }
+                        "text-align" => {
+                            set.align = match value.as_str() {
+                                "center" => Some(HAlign::Center),
+                                "right" | "end" => Some(HAlign::Right),
+                                "left" | "start" | "justify" => Some(HAlign::Left),
+                                _ => set.align,
+                            }
+                        }
                         "color" => set.color = css_color(&value).or(set.color),
                         _ => {}
                     }
@@ -806,7 +825,12 @@ fn rich_text_back(rc: &str) -> Option<Rich> {
         let b = v.to_be_bytes();
         [b[1], b[2], b[3]]
     });
-    Some(Rich { text, fmts: sets.iter().map(|s| s.fmt).collect(), size, color })
+    let align = all(&|s| s.align.map(|a| a as u32)).map(|v| match v {
+        1 => HAlign::Center,
+        2 => HAlign::Right,
+        _ => HAlign::Left,
+    });
+    Some(Rich { text, fmts: sets.iter().map(|s| s.fmt).collect(), size, color, align })
 }
 
 /// A CSS size in points (`12pt`, `16px` as 12pt).
@@ -1190,6 +1214,7 @@ mod tests {
         let a = annot(Kind::Line { a: pos2(0.0, 0.0), b: pos2(50.0, 0.0) });
         assert_eq!(line_type_like(&a, &[12.0, 7.0]).name, "Dashed", "Greenline's own, at its width");
         let odd = line_type_like(&a, &[3.0, 2.0, 1.0]);
+        assert_eq!(line_type_like(&a, &[0.0, 3.0]).lines[0].comps, [Comp::Dot, Comp::Space(3.0)], "round dots");
         assert_eq!(odd.lines[0].comps, [Comp::Dash(3.0), Comp::Space(2.0), Comp::Dash(1.0), Comp::Space(3.0), Comp::Dash(2.0), Comp::Space(1.0)], "on and off carry on round");
     }
 
@@ -1209,7 +1234,7 @@ mod tests {
         assert_eq!((back.text.as_str(), &back.fmts, back.size, back.color), (text, &fmts, Some(12.0), Some([0, 0, 0])), "{rc}");
         // As other apps write it.
         let other = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font:Helvetica 12pt\">\n<p>One <b>two</b></p>\n<p style=\"font-weight:700\">Three&#160;&#x34;</p></body>";
-        let Rich { text: t, fmts: f, size, color } = rich_text_back(other).unwrap();
+        let Rich { text: t, fmts: f, size, color, .. } = rich_text_back(other).unwrap();
         assert_eq!(t, "One two\nThree\u{a0}4");
         assert!(!f[0].bold && f[4].bold && f[8].bold && f.last().unwrap().bold);
         assert_eq!((size, color), (Some(12.0), None), "Revu's `font:` shorthand");
@@ -1217,6 +1242,8 @@ mod tests {
         assert_eq!((mixed.size, mixed.color), (None, None), "not all of it");
         assert_eq!(rich_text_back("<body><p style=\"color:#0a0\">x</p></body>").unwrap().color, Some([0, 170, 0]));
         assert_eq!(rich_text_back("<body><p style=\"color:#é0\">x</p></body>").unwrap().color, None, "not a color");
+        let shorthand = rich_text_back("<body><p style=\"font:italic bold 12pt Helvetica;text-align:right\">x</p></body>").unwrap();
+        assert!(shorthand.fmts[0].bold && shorthand.fmts[0].italic && shorthand.align == Some(HAlign::Right), "{shorthand:?}");
         assert_eq!(rich_text_back("plain words"), None);
     }
 
