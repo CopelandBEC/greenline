@@ -49,6 +49,12 @@ enum Pick {
     Patterns,
     /// Where to save a new blank document: page size (points) and count.
     NewDoc(Vec2, usize),
+    /// Where to save a new document copied from this template.
+    NewFrom(PathBuf),
+    /// The shared templates folder.
+    TemplateDir,
+    /// A PDF to keep as a template of one's own.
+    AddTemplate,
     /// A photo or sketch to place as a markup.
     Picture,
     /// The shared pattern library folder.
@@ -461,11 +467,18 @@ struct NewDoc {
     size: usize,
     landscape: bool,
     pages: usize,
+    /// From a template rather than blank.
+    from_template: bool,
+    /// The templates to pick from (read when the window opens), and the one picked.
+    templates: Vec<crate::templates::Template>,
+    template: Option<PathBuf>,
+    /// The folders `templates` was read from (read again when they change).
+    scanned: Option<Vec<PathBuf>>,
 }
 
 impl Default for NewDoc {
     fn default() -> Self {
-        Self { size: 0, landscape: false, pages: 1 }
+        Self { size: 0, landscape: false, pages: 1, from_template: false, templates: Vec::new(), template: None, scanned: None }
     }
 }
 
@@ -1823,15 +1836,15 @@ impl App {
             Pick::Images(_) => d.add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"]),
             Pick::Patterns => d.add_filter("Bluebeam line types and hatches", &["blx", "bhx"]),
             Pick::Picture => d.add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"]),
-            Pick::NewDoc(..) => {
+            Pick::NewDoc(..) | Pick::NewFrom(_) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name("Untitled.pdf");
                 match self.path.as_ref().and_then(|p| p.parent()) {
                     Some(dir) => d.set_directory(dir),
                     None => d,
                 }
             }
-            Pick::PatternDir => d,
-            Pick::InsertPages(_) => d.add_filter("PDF", &["pdf"]),
+            Pick::PatternDir | Pick::TemplateDir => d,
+            Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
         };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -1841,9 +1854,10 @@ impl App {
                 Pick::Export(..) => d.save_file().into_iter().collect(),
                 Pick::Images(_) | Pick::Patterns => d.pick_files().unwrap_or_default(),
                 Pick::Picture => d.pick_file().into_iter().collect(),
-                Pick::NewDoc(..) => d.save_file().into_iter().collect(),
-                Pick::PatternDir => d.pick_folder().into_iter().collect(),
+                Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
+                Pick::PatternDir | Pick::TemplateDir => d.pick_folder().into_iter().collect(),
                 Pick::InsertPages(_) => d.pick_file().into_iter().collect(),
+                Pick::AddTemplate => d.pick_files().unwrap_or_default(),
             };
             tx.send((pick, paths)).ok();
             ctx.request_repaint();
@@ -1888,19 +1902,35 @@ impl App {
                 }
             }
             Pick::NewDoc(size, pages) => {
-                if let Some(chosen) = paths.into_iter().next() {
-                    // The dialog may leave off the extension; a name it didn't confirm mustn't replace a file.
-                    let has_ext = chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-                    let path = if has_ext { chosen } else { chosen.with_extension("pdf") };
-                    let real = path.parent().and_then(|d| dunce::canonicalize(d).ok()).zip(path.file_name()).map(|(d, f)| d.join(f)).unwrap_or_else(|| path.clone());
-                    if self.path.as_ref().is_some_and(|p| *p == real || dunce::canonicalize(&path).is_ok_and(|o| o == *p)) {
-                        self.toast("Refusing to overwrite the open PDF: choose another name".into());
-                    } else if path.exists() || sidecar::file_for(&real).exists() || proposals::file_for(&real).exists() {
-                        // New makes a new file: never one over a document (or its saved markups).
-                        self.toast(format!("{} already exists or has saved markups: New needs a new name", path.display()));
-                    } else {
-                        self.create_blank(path, real, size, pages);
+                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
+                    self.create_blank(path, real, size, pages);
+                }
+            }
+            Pick::NewFrom(template) => {
+                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
+                    self.create_from(path, real, &template);
+                }
+            }
+            Pick::TemplateDir => {
+                if let Some(dir) = paths.into_iter().next() {
+                    self.prefs.template_dir = Some(dir);
+                    self.prefs_dirty = true;
+                }
+            }
+            Pick::AddTemplate => {
+                let own = crate::templates::own_dir();
+                let mut n = 0;
+                for p in paths {
+                    let to = p.file_name().map(|f| own.join(f));
+                    if let Some(to) = to.filter(|_| std::fs::create_dir_all(&own).is_ok()) {
+                        if std::fs::copy(&p, &to).is_ok() {
+                            n += 1;
+                        }
                     }
+                }
+                self.toast(format!("Added {n} template{} (kept in {})", if n == 1 { "" } else { "s" }, own.display()));
+                if let Some(nd) = &mut self.new_doc {
+                    nd.scanned = None;
                 }
             }
             Pick::Picture => {
@@ -1931,6 +1961,38 @@ impl App {
     /// a sheet, otherwise with the next click (or drag to size).
     /// Writes a new blank PDF at `path` (`real`: its canonical form; nothing is
     /// there yet). The path's markups lock is taken first and held until it opens.
+    /// The file a new document is saved as, from the name chosen: with `.pdf`,
+    /// and never the open PDF or a file (or saved markups) already there.
+    fn new_target(&mut self, chosen: PathBuf) -> Option<(PathBuf, PathBuf)> {
+        // The dialog may leave off the extension; a name it didn't confirm mustn't replace a file.
+        let has_ext = chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let path = if has_ext { chosen } else { chosen.with_extension("pdf") };
+        let real = path.parent().and_then(|d| dunce::canonicalize(d).ok()).zip(path.file_name()).map(|(d, f)| d.join(f)).unwrap_or_else(|| path.clone());
+        if self.path.as_ref().is_some_and(|p| *p == real || dunce::canonicalize(&path).is_ok_and(|o| o == *p)) {
+            self.toast("Refusing to overwrite the open PDF: choose another name".into());
+            None
+        } else if path.exists() || sidecar::file_for(&real).exists() || proposals::file_for(&real).exists() {
+            // New makes a new file: never one over a document (or its saved markups).
+            self.toast(format!("{} already exists or has saved markups: New needs a new name", path.display()));
+            None
+        } else {
+            Some((path, real))
+        }
+    }
+
+    /// A new document that's a copy of `template` (the template itself never changes), opened.
+    fn create_from(&mut self, path: PathBuf, real: PathBuf, template: &std::path::Path) {
+        let lock = match sidecar::lock(&real) {
+            Ok(Some(l)) => l,
+            Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
+            Err(e) => return self.toast(format!("Could not lock that path's markups: {e}")),
+        };
+        match std::fs::copy(template, &path) {
+            Ok(_) => self.open_with(path, Some(lock)),
+            Err(e) => self.toast(format!("Could not create the document: {e}")),
+        }
+    }
+
     fn create_blank(&mut self, path: PathBuf, real: PathBuf, size: Vec2, pages: usize) {
         if self.creating.is_some() || self.worker.is_none() {
             return;
@@ -2444,11 +2506,60 @@ impl App {
 
     /// The New document window: page size, orientation and count, then where to save it.
     fn new_doc_window(&mut self, ctx: &egui::Context) {
+        let dirs: Vec<PathBuf> = self.prefs.template_dir.iter().cloned().chain([crate::templates::own_dir()]).collect();
         let Some(nd) = &mut self.new_doc else { return };
+        if nd.from_template && nd.scanned.as_ref() != Some(&dirs) {
+            nd.templates = crate::templates::list(&dirs);
+            nd.scanned = Some(dirs);
+        }
         let mut open = true;
         let mut create = None;
+        let mut create_from = None;
         let mut cancel = false;
+        let mut choose_dir = false;
+        let mut add = false;
         egui::Window::new("New document").open(&mut open).resizable(false).collapsible(false).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut nd.from_template, false, "Blank");
+                ui.selectable_value(&mut nd.from_template, true, "From a template");
+            });
+            ui.separator();
+            if nd.from_template {
+                if nd.templates.is_empty() {
+                    ui.weak("No templates yet. Choose your firm's templates folder (a shared drive folder of PDFs works), or add PDFs of your own.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let mut group = None;
+                        for t in &nd.templates {
+                            if group != Some(&t.group) {
+                                group = Some(&t.group);
+                                if !t.group.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.strong(&t.group);
+                                }
+                            }
+                            let on = nd.template.as_ref() == Some(&t.path);
+                            if ui.selectable_label(on, &t.name).on_hover_text(t.path.display().to_string()).clicked() {
+                                nd.template = Some(t.path.clone());
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    choose_dir = ui.button("Templates folder…").on_hover_text("A folder of PDFs to start from, such as the firm's shared templates (also in F1)").clicked();
+                    add = ui.button("Add a PDF…").on_hover_text("Keep a PDF of your own as a template").clicked();
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(nd.template.is_some(), egui::Button::new("Create…")).on_hover_text("Choose where to save the copy; the template stays as it is").clicked() {
+                        create_from = nd.template.clone();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                return;
+            }
             egui::Grid::new("newdoc").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Page size");
                 egui::ComboBox::from_id_salt("newsize").width(180.0).selected_text(PAGE_SIZES[nd.size].0).show_ui(ui, |ui| {
@@ -2481,8 +2592,15 @@ impl App {
         if let Some((size, pages)) = create {
             self.ask = Some(Pick::NewDoc(size, pages));
             self.new_doc = None;
+        } else if let Some(t) = create_from {
+            self.ask = Some(Pick::NewFrom(t));
+            self.new_doc = None;
         } else if !open || cancel {
             self.new_doc = None;
+        } else if choose_dir {
+            self.ask = Some(Pick::TemplateDir);
+        } else if add {
+            self.ask = Some(Pick::AddTemplate);
         }
     }
 
@@ -8369,7 +8487,7 @@ impl App {
                     ("Ctrl+Tab / Ctrl+W", "Next tab (Shift: previous; also Ctrl+PgDn/PgUp) / close tab — opening another PDF opens it in a new tab; drag a tab to move it"),
                     ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there (or drag the tab onto a side); ⇄ swaps the sides"),
                     ("Panels ⏷ ▸ My toolbar…", "A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page"),
-                    ("Ctrl+N", "New blank document: pick the page size and count, then mark up or drop images on it"),
+                    ("Ctrl+N", "New document: blank (pick the page size and count) or from a template (a copy of one of the PDFs in the templates folder set below), then mark up or drop images on it"),
                     ("Shift+I or drop an image", "Insert a PNG or JPEG photo or sketch as a markup: Shift+I picks one (also tool menu ▸ Insert image…); one dropped on a sheet is placed there"),
                     ("Ctrl+F", "Find text in the document: Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes"),
                     ("Zoom % (status bar)", "Click for fit width, fit page, actual size and preset zooms"),
@@ -8415,6 +8533,20 @@ impl App {
                 }
                 if ui.button("Reload").on_hover_text("Read the library again after its files change").clicked() {
                     self.reload_patterns();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Templates folder:");
+                match &self.prefs.template_dir {
+                    Some(d) => ui.monospace(d.display().to_string()),
+                    None => ui.weak("none"),
+                };
+                if ui.button("Choose…").on_hover_text("A folder of PDFs a new document can start from (New ▸ From a template), such as the firm's shared sketch pads").clicked() {
+                    self.ask = Some(Pick::TemplateDir);
+                }
+                if self.prefs.template_dir.is_some() && ui.button("Clear").clicked() {
+                    self.prefs.template_dir = None;
+                    self.prefs_dirty = true;
                 }
             });
             let (nl, nh) = (self.patterns.line_types.len(), self.patterns.hatches.len());

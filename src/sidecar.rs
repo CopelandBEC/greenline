@@ -99,6 +99,8 @@ pub struct Prefs {
     /// "My toolbar": the buttons picked for it, in order (empty: not shown).
     #[serde(deserialize_with = "crate::quickbar::lenient")]
     pub toolbar: Vec<crate::quickbar::Action>,
+    /// Shared folder of document templates (PDFs a new document can start from).
+    pub template_dir: Option<PathBuf>,
     /// Colors picked with the color menu's custom picker, latest first.
     pub recent_colors: Vec<[u8; 3]>,
 }
@@ -116,6 +118,7 @@ impl Default for Prefs {
             pattern_dir: None,
             toolbar: Vec::new(),
             recent_colors: Vec::new(),
+            template_dir: None,
         }
     }
 }
