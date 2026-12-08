@@ -293,6 +293,27 @@ pub const COLORS: [(Rgb, &str); 6] = [
     ([255, 214, 0], "Yellow"),
 ];
 
+/// More markup colors, in the color menu beside the six above (which keep keys 1–6).
+pub const MORE_COLORS: [(Rgb, &str); 12] = [
+    ([0x44, 0x69, 0x04], "Dark green"),
+    ([0, 150, 136], "Teal"),
+    ([0, 170, 230], "Cyan"),
+    ([20, 40, 120], "Navy"),
+    ([120, 60, 200], "Purple"),
+    ([220, 0, 150], "Magenta"),
+    ([255, 120, 170], "Pink"),
+    ([140, 0, 20], "Dark red"),
+    ([130, 80, 30], "Brown"),
+    ([120, 120, 120], "Gray"),
+    ([190, 190, 190], "Light gray"),
+    ([255, 255, 255], "White"),
+];
+
+/// A color's name if it's one of the named ones.
+pub fn color_name(c: Rgb) -> Option<&'static str> {
+    COLORS.iter().chain(MORE_COLORS.iter()).find(|x| x.0 == c).map(|x| x.1)
+}
+
 // ---------------------------------------------------------------------------
 // Text layout (Helvetica metrics; Liberation Sans on screen is metric-compatible)
 
@@ -393,8 +414,9 @@ pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range
     out
 }
 
+/// The margin between a note's box and its text (kept tight, as on a drawing).
 pub fn pad(size: f32) -> f32 {
-    0.45 * size
+    0.25 * size
 }
 pub fn line_h(size: f32) -> f32 {
     1.2 * size

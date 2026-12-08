@@ -608,10 +608,11 @@ pub struct App {
     dirty: bool,
 
     tool: Tool,
-    tool_color: HashMap<Tool, usize>,
-    /// Fill chosen per tool: a color index (`COLORS`, then white) or none.
+    /// Color chosen per tool (absent: the first of `COLORS`).
+    tool_color: HashMap<Tool, Rgb>,
+    /// Fill color chosen per tool, or none.
     /// Absent: the markup's own default (callouts white, areas a tint, others none).
-    tool_fill: HashMap<Tool, Option<usize>>,
+    tool_fill: HashMap<Tool, Option<Rgb>>,
     /// Opacity of new fills, 0..=255.
     fill_alpha: u8,
     /// The opacity slider's value during a drag (percent), applied on release.
@@ -655,6 +656,8 @@ pub struct App {
     show_help: bool,
     /// The window for picking "My toolbar" buttons.
     customize_bar: bool,
+    /// The color menu's custom picker, before it's used.
+    custom_color: Color32,
     notice: Option<Notice>,
     /// Markups copied (Ctrl+C), with the text put on the clipboard for them.
     clip: Option<(String, Vec<Annot>)>,
@@ -818,7 +821,7 @@ impl App {
             redo: Vec::new(),
             dirty: false,
             tool: Tool::Callout,
-            tool_color: HashMap::from([(Tool::Highlight, 5)]),
+            tool_color: HashMap::from([(Tool::Highlight, COLORS[5].0)]),
             tool_fill: HashMap::new(),
             fill_alpha: 128,
             fill_pending: None,
@@ -845,6 +848,7 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
             clip: None,
             clip_steps: 0,
@@ -2958,16 +2962,12 @@ impl App {
     }
 
     fn color(&self) -> Rgb {
-        COLORS[self.color_idx(self.tool)].0
-    }
-
-    fn color_idx(&self, tool: Tool) -> usize {
-        *self.tool_color.get(&tool).unwrap_or(&0)
+        *self.tool_color.get(&self.tool).unwrap_or(&COLORS[0].0)
     }
 
     /// The fill chosen for the current tool, if one was (`Some(None)`: none).
     fn tool_fill(&self) -> Option<Option<Fill>> {
-        self.tool_fill.get(&self.tool).map(|i| i.map(|i| Fill { color: fill_color(i), alpha: self.fill_alpha }))
+        self.tool_fill.get(&self.tool).map(|c| c.map(|color| Fill { color, alpha: self.fill_alpha }))
     }
 
     /// Gives a new markup the current tool's look.
@@ -3197,7 +3197,9 @@ impl App {
     }
 
     fn start_edit(&mut self, id: u64) {
-        if let Some(a) = self.find_mut(id) {
+        // A new note gets room to type in; one with text keeps its box as it is
+        // (clicking into it mustn't make it jump wider), and wraps in it.
+        if let Some(a) = self.find_mut(id).filter(|a| a.text().is_empty()) {
             a.widen_for_edit();
         }
         self.edit_sel = None;
@@ -3456,22 +3458,31 @@ impl App {
     }
 
     fn set_color(&mut self, idx: usize) {
-        self.tool_color.insert(self.tool, idx);
-        self.edit_selected(|a| a.color = COLORS[idx].0);
+        self.set_rgb(COLORS[idx].0);
+    }
+
+    /// The color for the tool and the selected markups.
+    fn set_rgb(&mut self, c: Rgb) {
+        self.tool_color.insert(self.tool, c);
+        self.edit_selected(|a| a.color = c);
     }
 
     /// Fill for the tool and the selected markups that take one: a color
     /// index (`COLORS`, then white) or none.
     fn set_fill(&mut self, idx: Option<usize>) {
+        self.set_fill_rgb(idx.map(fill_color));
+    }
+
+    fn set_fill_rgb(&mut self, c: Option<Rgb>) {
         // With Select it's an edit of the selection, not a default for what's placed next.
         if self.tool != Tool::Select {
-            self.tool_fill.insert(self.tool, idx);
+            self.tool_fill.insert(self.tool, c);
         }
         let alpha = self.fill_alpha;
         // A recolored fill keeps its opacity.
         self.edit_fills(|a| {
             let keep = a.effective_fill().map_or(alpha, |f| f.alpha);
-            a.set_fill(idx.map(|i| Fill { color: fill_color(i), alpha: keep }));
+            a.set_fill(c.map(|color| Fill { color, alpha: keep }));
         });
     }
 
@@ -3481,15 +3492,8 @@ impl App {
         self.fill_alpha = alpha;
         // A callout's or area's default fill becomes a chosen one, so new ones get this opacity.
         if self.tool != Tool::Select && !self.tool_fill.contains_key(&self.tool) {
-            match self.shown_fill() {
-                Some(f) if f.color == WHITE => {
-                    self.tool_fill.insert(self.tool, Some(COLORS.len()));
-                }
-                Some(f) => {
-                    let i = COLORS.iter().position(|c| c.0 == f.color).unwrap_or(0);
-                    self.tool_fill.insert(self.tool, Some(i));
-                }
-                None => {}
+            if let Some(f) = self.shown_fill() {
+                self.tool_fill.insert(self.tool, Some(f.color));
             }
         }
         self.edit_fills(|a| {
@@ -4088,7 +4092,10 @@ impl App {
             self.overview_keys(ctx);
             return;
         }
-        if pressed(Key::S) {
+        // Shift+S: snapshot; S alone: the page thumbnails.
+        if pressed(Key::S) && shift && !self.pages.is_empty() {
+            self.set_tool(Tool::Snapshot);
+        } else if pressed(Key::S) {
             self.show_sidebar = !self.show_sidebar;
         }
         if pressed(Key::Backslash) && !self.pages.is_empty() {
@@ -4128,9 +4135,13 @@ impl App {
             return;
         }
         for (t, _, k) in TOOLS {
-            if pressed(k) && (k != Key::N || shift == (t == Tool::Polygon)) {
+            if pressed(k) && (k != Key::N || shift == (t == Tool::Polygon)) && !(k == Key::E && shift) {
                 self.set_tool(t);
             }
+        }
+        // Shift+E: erase part of the sheet (E alone measures an area).
+        if pressed(Key::E) && shift {
+            self.set_tool(Tool::Erase);
         }
         if pressed(Key::Escape) {
             self.escape();
@@ -6309,11 +6320,11 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(self.tool == Tool::Erase, "Erase").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
+                if ui.selectable_label(self.tool == Tool::Erase, "Erase   (Shift+E)").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
                     self.set_tool(Tool::Erase);
                     ui.close();
                 }
-                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
+                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot   (Shift+S)").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
                     self.set_tool(Tool::Snapshot);
                     ui.close();
                 }
@@ -6364,6 +6375,7 @@ impl App {
                     self.set_color(i);
                 }
             }
+            self.more_colors_button(ui, cur);
             self.fill_button(ui);
             ui.separator();
             let mut w = self.width;
@@ -6431,6 +6443,81 @@ impl App {
         });
     }
 
+    /// The swatch after the six colors: more named colors, recent custom ones, and a picker.
+    fn more_colors_button(&mut self, ui: &mut Ui, cur: Rgb) {
+        let named = COLORS.iter().any(|c| c.0 == cur);
+        let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        let rect = rect.round_to_pixels(ui.pixels_per_point());
+        if !named {
+            swatch_ring(ui, rect);
+            ui.painter().rect_filled(rect.shrink(2.0), 3.0, Color32::from_rgb(cur[0], cur[1], cur[2]));
+        } else {
+            // A little wheel of colors: there are more here.
+            let c = rect.center();
+            for (k, (rgb, _)) in annot::MORE_COLORS.iter().take(8).enumerate() {
+                let a = k as f32 / 8.0 * std::f32::consts::TAU;
+                ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 5.0, 2.2, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            }
+        }
+        let tip = if named { "More colors".to_string() } else { format!("{} · more colors", annot::color_name(cur).unwrap_or("Custom color")) };
+        let resp = resp.on_hover_text(tip);
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.label("Color");
+            if let Some(c) = self.color_grid(ui, Some(cur)) {
+                self.set_rgb(c);
+            }
+        });
+    }
+
+    /// The extra named colors, the recent custom ones, and a custom picker;
+    /// the color clicked or picked, if any.
+    fn color_grid(&mut self, ui: &mut Ui, cur: Option<Rgb>) -> Option<Rgb> {
+        let mut out = None;
+        let edge = ui.visuals().widgets.inactive.fg_stroke.color.gamma_multiply(0.5);
+        let mut swatch = |ui: &mut Ui, c: Rgb, name: &str| {
+            let (r, sw) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            let r = r.round_to_pixels(ui.pixels_per_point());
+            if cur == Some(c) {
+                swatch_ring(ui, r);
+            }
+            ui.painter().rect_filled(r.shrink(2.0), 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+            if cur != Some(c) {
+                ui.painter().rect_stroke(r.shrink(2.0), 3.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            }
+            if sw.on_hover_text(name).clicked() {
+                out = Some(c);
+            }
+        };
+        for row in annot::MORE_COLORS.chunks(6) {
+            ui.horizontal(|ui| {
+                for (c, name) in row {
+                    swatch(ui, *c, name);
+                }
+            });
+        }
+        let recent = self.prefs.recent_colors.clone();
+        if !recent.is_empty() {
+            ui.weak("Recent");
+            ui.horizontal(|ui| {
+                for c in recent {
+                    swatch(ui, c, &format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
+                }
+            });
+        }
+        ui.collapsing("Custom…", |ui| {
+            egui::color_picker::color_picker_color32(ui, &mut self.custom_color, egui::color_picker::Alpha::Opaque);
+            if ui.button("Use this color").clicked() {
+                let c = [self.custom_color.r(), self.custom_color.g(), self.custom_color.b()];
+                self.prefs.recent_colors.retain(|x| *x != c);
+                self.prefs.recent_colors.insert(0, c);
+                self.prefs.recent_colors.truncate(6);
+                self.prefs_dirty = true;
+                out = Some(c);
+            }
+        });
+        out
+    }
+
     /// Fill swatch: opens a picker for the fill color (or none) and its opacity.
     fn fill_button(&mut self, ui: &mut Ui) {
         let shown = self.shown_fill();
@@ -6470,6 +6557,11 @@ impl App {
                     if sw.on_hover_text(fill_name(c)).clicked() {
                         self.set_fill(Some(i));
                     }
+                }
+            });
+            ui.collapsing("More colors", |ui| {
+                if let Some(c) = self.color_grid(ui, shown.map(|f| f.color)) {
+                    self.set_fill_rgb(Some(c));
                 }
             });
             // While dragging, the slider shows the value it will set on release (one undo step per drag).
@@ -7843,7 +7935,7 @@ impl App {
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let mut csv = String::from("No,Page,Type,Color,Comment\n");
         for (n, a) in order.iter().enumerate() {
-            let color = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
+            let color = annot::color_name(a.color).unwrap_or("Custom");
             csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()));
         }
         match std::fs::write(&out, csv) {
@@ -7955,6 +8047,7 @@ impl App {
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
                     ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
                     ("S / O / M / I", "Page thumbnails / overview of all pages / markup list / stamps"),
+                    ("Shift+E / Shift+S", "Erase part of the sheet / snapshot part of it to the clipboard: drag a box, or click out an outline"),
                     ("Ctrl+G / Ctrl+Shift+G", "Group / ungroup the selection   ·   Alt+click one piece of a group"),
                     ("In overview", "Arrows move, Enter opens, Ctrl+wheel resizes, O or Esc closes"),
                     ("Pages", "Drag a thumbnail (sidebar or overview) to move the page; right-click to open it in a new tab (another view of the same document) or split view, insert blank pages or pages from another PDF, rotate, or delete"),
@@ -8432,10 +8525,17 @@ fn straight(from: Pos2, p: Pos2) -> Pos2 {
     if d == Vec2::ZERO {
         return p;
     }
-    let step = std::f32::consts::FRAC_PI_4;
-    let a = (d.y.atan2(d.x) / step).round() * step;
-    let dir = vec2(a.cos(), a.sin());
-    from + dir * d.dot(dir)
+    // Exactly across, up and down or at 45° (not by way of sin and cos, which
+    // leave a vertical line a hair off).
+    let k = ((d.y.atan2(d.x) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let dir = [vec2(1.0, 0.0), vec2(h, h), vec2(0.0, 1.0), vec2(-h, h), vec2(-1.0, 0.0), vec2(-h, -h), vec2(0.0, -1.0), vec2(h, -h)][k as usize];
+    let p = from + dir * d.dot(dir);
+    match k {
+        0 | 4 => pos2(p.x, from.y),
+        2 | 6 => pos2(from.x, p.y),
+        _ => p,
+    }
 }
 
 /// A markup too small on screen to make out (under `below` pixels across, zoomed
@@ -8742,7 +8842,7 @@ fn fill_color(i: usize) -> Rgb {
 }
 
 fn fill_name(c: Rgb) -> &'static str {
-    COLORS.iter().find(|x| x.0 == c).map_or(if c == WHITE { "White" } else { "Custom" }, |x| x.1)
+    annot::color_name(c).unwrap_or("Custom")
 }
 
 /// The ring round the chosen swatch, drawn first: a pixel-aligned rounded block

@@ -99,6 +99,8 @@ pub struct Prefs {
     /// "My toolbar": the buttons picked for it, in order (empty: not shown).
     #[serde(deserialize_with = "crate::quickbar::lenient")]
     pub toolbar: Vec<crate::quickbar::Action>,
+    /// Colors picked with the color menu's custom picker, latest first.
+    pub recent_colors: Vec<[u8; 3]>,
 }
 
 impl Default for Prefs {
@@ -113,6 +115,7 @@ impl Default for Prefs {
             units: Units::Imperial,
             pattern_dir: None,
             toolbar: Vec::new(),
+            recent_colors: Vec::new(),
         }
     }
 }
