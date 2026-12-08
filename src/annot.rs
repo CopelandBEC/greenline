@@ -842,7 +842,46 @@ impl Annot {
     /// page `size` before turning): its points go where they are on the
     /// turned page. Notes and images stay upright, centered where they were.
     pub fn turn(&mut self, degrees: i32, size: Vec2) {
-        let f = |p: Pos2| turn_point(p, degrees, size);
+        self.map_points(|p| turn_point(p, degrees, size));
+    }
+
+    /// The box round the markup's own points (no line width or arrowheads):
+    /// what turning and mirroring go round, so a turn and its undo agree.
+    pub fn extent(&self) -> Rect {
+        let pts = |v: &[Pos2]| v.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
+        match &self.kind {
+            Kind::Callout { anchor, leaders, .. } => {
+                let mut r = self.text_box().unwrap_or(Rect::NOTHING).union(Rect::from_min_max(*anchor, *anchor));
+                for t in leaders {
+                    r = r.union(Rect::from_min_max(*t, *t));
+                }
+                r
+            }
+            Kind::Text { .. } => self.text_box().unwrap_or(Rect::NOTHING),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect,
+            Kind::Arrow { a, b } | Kind::Line { a, b } => pts(&[*a, *b]),
+            Kind::Pen { pts: v } | Kind::Poly { pts: v, .. } | Kind::Measure { pts: v, .. } => pts(v),
+        }
+    }
+
+    /// Turns the markup a quarter about `c`, clockwise on the sheet (or
+    /// counterclockwise). Notes and images stay upright, centered where they go.
+    pub fn rotate_about(&mut self, c: Pos2, clockwise: bool) {
+        self.map_points(|p| {
+            let d = p - c;
+            if clockwise { c + vec2(-d.y, d.x) } else { c + vec2(d.y, -d.x) }
+        });
+    }
+
+    /// Mirrors the markup across the vertical line through `c` (`horizontal`:
+    /// left and right swap) or the horizontal one. Text and images stay readable.
+    pub fn mirror_about(&mut self, c: Pos2, horizontal: bool) {
+        self.map_points(|p| if horizontal { pos2(2.0 * c.x - p.x, p.y) } else { pos2(p.x, 2.0 * c.y - p.y) });
+    }
+
+    /// Moves each point through `f`, a quarter turn or a mirror (rectangles stay
+    /// rectangles); notes and images move so their centers follow.
+    fn map_points(&mut self, f: impl Fn(Pos2) -> Pos2) {
         let fr = |r: Rect| Rect::from_two_pos(f(r.min), f(r.max));
         let note = self.text_box();
         match &mut self.kind {

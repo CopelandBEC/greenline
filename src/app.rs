@@ -3387,6 +3387,28 @@ impl App {
         }
     }
 
+    /// Turns or mirrors the selection about its middle (on each page it's on,
+    /// separately), as one undo step.
+    fn turn_selected(&mut self, how: Turn) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let mut mids: HashMap<usize, Rect> = HashMap::new();
+        for a in self.annots.iter().filter(|a| self.selected.contains(&a.id)) {
+            let r = mids.entry(a.page).or_insert(Rect::NOTHING);
+            *r = r.union(a.extent());
+        }
+        self.edit_selected(|a| {
+            let c = mids[&a.page].center();
+            match how {
+                Turn::Clockwise => a.rotate_about(c, true),
+                Turn::Counterclockwise => a.rotate_about(c, false),
+                Turn::FlipHorizontal => a.mirror_about(c, true),
+                Turn::FlipVertical => a.mirror_about(c, false),
+            }
+        });
+    }
+
     /// Applies `f` to every selected markup as one undo step.
     fn edit_selected(&mut self, mut f: impl FnMut(&mut Annot)) {
         if self.selected.is_empty() {
@@ -3797,6 +3819,9 @@ impl App {
             ui.separator();
             self.stack_buttons(ui);
             ui.separator();
+            ui.menu_button("Align", |ui| self.align_buttons(ui));
+            ui.menu_button("Rotate and flip", |ui| self.turn_buttons(ui));
+            ui.separator();
             let (flat, live) = self.selected.iter().filter_map(|&id| self.find(id)).fold((0, 0), |(f, l), a| if a.style.flat { (f + 1, l) } else { (f, l + 1) });
             if live > 0 && ui.button("Flatten").on_hover_text("Make it part of the sheet: drawn under the other markups, no longer picked on the sheet, erasable, and in snapshots (the PDF itself is still untouched)").clicked() {
                 self.set_flat(true);
@@ -3843,6 +3868,38 @@ impl App {
             // Part of the sheet now: not picked there.
             self.selected.clear();
             self.toast(format!("Flattened {n} markup{} into the sheet · Ctrl+Z to undo", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    /// Align and center on the page: for the Arrange and right-click menus.
+    fn align_buttons(&mut self, ui: &mut Ui) {
+        let several = self.arrange_units().len() > 1;
+        ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
+        for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
+            if ui.button(name).clicked() {
+                self.arrange_markups(how);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
+            self.arrange_markups(Arrange::PageCenter);
+            ui.close();
+        }
+    }
+
+    /// Rotate and flip: for the Arrange and right-click menus.
+    fn turn_buttons(&mut self, ui: &mut Ui) {
+        for (how, name, keys) in [
+            (Turn::Clockwise, "Rotate 90° clockwise", "Ctrl+R"),
+            (Turn::Counterclockwise, "Rotate 90° counterclockwise", "Ctrl+Shift+R"),
+            (Turn::FlipHorizontal, "Flip horizontal", "Ctrl+Shift+H"),
+            (Turn::FlipVertical, "Flip vertical", "Ctrl+Shift+J"),
+        ] {
+            if ui.add(egui::Button::new(name).shortcut_text(keys)).on_hover_text("About the middle of the selection; text and images stay upright").clicked() {
+                self.turn_selected(how);
+                ui.close();
+            }
         }
     }
 
@@ -4048,6 +4105,15 @@ impl App {
                     (false, false) => Stack::Backward,
                     (false, true) => Stack::Back,
                 });
+            }
+            if pressed(Key::R) {
+                self.turn_selected(if shift { Turn::Counterclockwise } else { Turn::Clockwise });
+            }
+            if pressed(Key::H) && shift {
+                self.turn_selected(Turn::FlipHorizontal);
+            }
+            if pressed(Key::J) && shift {
+                self.turn_selected(Turn::FlipVertical);
             }
             if pressed(Key::D) && !self.selected.is_empty() {
                 let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
@@ -6342,19 +6408,9 @@ impl App {
             .on_hover_text("Markup tool: the button shows the active one");
             ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
                 ui.menu_button("Arrange ⏷", |ui| {
-                    let several = self.arrange_units().len() > 1;
-                    ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
-                    for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
-                        if ui.button(name).clicked() {
-                            self.arrange_markups(how);
-                            ui.close();
-                        }
-                    }
+                    self.align_buttons(ui);
                     ui.separator();
-                    if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
-                        self.arrange_markups(Arrange::PageCenter);
-                        ui.close();
-                    }
+                    self.turn_buttons(ui);
                     ui.separator();
                     self.stack_buttons(ui);
                 })
@@ -8042,6 +8098,7 @@ impl App {
                     ("Right-click a markup", "Cut, copy, delete, stack order, flatten or unflatten, group"),
                     ("Flatten (right-click)", "Makes markups part of the sheet: drawn under the others, not picked, and erasable with the Erase tool (tool menu); Snapshot copies part of the sheet to the clipboard"),
                     ("Arrow sample beside the line type", "End of the selected callouts and arrows: arrow, open arrow, dot, open dot, dash, slash or none"),
+                    ("Ctrl+R / Ctrl+Shift+R", "Rotate the selected markups 90° clockwise / counterclockwise about their middle   ·   Ctrl+Shift+H / Ctrl+Shift+J flip them horizontally / vertically (Arrange ⏷ and right-click too)"),
                     ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
@@ -8367,6 +8424,15 @@ fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
     // Reaped in the background, so no zombie is left.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Turning or mirroring the selected markups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    Clockwise,
+    Counterclockwise,
+    FlipHorizontal,
+    FlipVertical,
 }
 
 /// Where `restack` moves the selected markups in the drawing order.
@@ -11700,5 +11766,75 @@ mod tests {
         assert_eq!(app.path, Some(PathBuf::from("/b.pdf")));
         assert!(app.scale_win.calib.is_none(), "a's line isn't b's");
         assert!(app.scale_page() < app.pages.len(), "scale window would index pages[{}]", app.scale_page());
+    }
+
+    #[test]
+    fn selected_markups_rotate_and_flip_about_their_middle() {
+        let mut app = app();
+        let l = app.add(0, Kind::Line { a: pos2(100.0, 100.0), b: pos2(300.0, 100.0) });
+        let r = app.add(0, Kind::Rect { rect: Rect::from_min_max(pos2(100.0, 200.0), pos2(300.0, 300.0)) });
+        app.selected = vec![l, r];
+        // Together they span 100..300 x 100..300: the middle is (200, 200).
+        app.turn_selected(Turn::Clockwise);
+        let Kind::Line { a, b } = app.find(l).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(300.0, 100.0), pos2(300.0, 300.0)));
+        let Kind::Rect { rect } = app.find(r).unwrap().kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(200.0, 300.0)));
+        app.turn_selected(Turn::Counterclockwise);
+        let Kind::Line { a, b } = app.find(l).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(100.0, 100.0), pos2(300.0, 100.0)));
+        app.turn_selected(Turn::FlipVertical);
+        let Kind::Rect { rect } = app.find(r).unwrap().kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0)));
+        // A note stays upright, its middle following.
+        let t = app.add(0, Kind::Text { pos: pos2(400.0, 100.0), box_w: 100.0, text: "Hi".into(), size: 10.0 });
+        let before = app.find(t).unwrap().text_box().unwrap();
+        app.selected = vec![l, t];
+        app.turn_selected(Turn::FlipHorizontal);
+        let after = app.find(t).unwrap().text_box().unwrap();
+        assert_eq!(after.size(), before.size());
+        assert!((after.center().x - (100.0 + 500.0 - before.center().x)).abs() < 0.01);
+        // One undo step each.
+        app.undo();
+        assert_eq!(app.find(t).unwrap().text_box().unwrap(), before);
+    }
+
+    #[test]
+    fn shift_straightens_exactly() {
+        let from = pos2(10.0, 10.0);
+        assert_eq!(straight(from, pos2(13.0, 410.0)).x, 10.0);
+        assert_eq!(straight(from, pos2(410.0, 7.0)).y, 10.0);
+        let d = straight(from, pos2(110.0, 104.0)) - from;
+        assert!((d.x - d.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clicking_into_a_note_keeps_its_box() {
+        let mut app = app();
+        let t = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 60.0, text: "Short".into(), size: 10.0 });
+        let before = app.find(t).unwrap().text_box().unwrap();
+        app.start_edit(t);
+        assert_eq!(app.find(t).unwrap().text_box().unwrap(), before);
+        app.commit_edit();
+        // A new, empty one gets room to type in.
+        app.set_tool(Tool::Text);
+        app.click(app.page_to_screen(0, pos2(200.0, 400.0)), false, Mods::default());
+        let w = app.find(app.editing.unwrap()).unwrap().text_box().unwrap().width();
+        assert_eq!(w, annot::default_box_w(app.text_size));
+    }
+
+    #[test]
+    fn more_colors_and_custom_ones_color_the_selection() {
+        let mut app = app();
+        let r = rect(&mut app, 10.0, 10.0);
+        app.selected = vec![r];
+        app.set_rgb(annot::MORE_COLORS[4].0);
+        assert_eq!(app.find(r).unwrap().color, annot::MORE_COLORS[4].0);
+        app.set_fill_rgb(Some([1, 2, 3]));
+        assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.color), Some([1, 2, 3]));
+        // A new markup takes the tool's color.
+        app.set_tool(Tool::Rect);
+        app.set_rgb([9, 9, 9]);
+        assert_eq!(app.color(), [9, 9, 9]);
     }
 }
