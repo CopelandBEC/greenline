@@ -6,7 +6,9 @@
 //! appearance (`render::emit_prims`), so every viewer shows exactly what
 //! Greenline does. Once the file is saved, `finish` turns each of those stamps
 //! into the native annotation `describe` says (a FreeText for a note, a Line
-//! for an arrow), keeping its appearance, and names it for `carry`. The keys
+//! for an arrow, a Square for a rectangle or cloud, a Circle, a Highlight, a
+//! PolyLine or Polygon, Ink for pen), keeping its appearance, and names it
+//! for `carry`. The keys
 //! describe the look faithfully (color, width, dashes, fill, font and size),
 //! since Revu redraws an annotation from them once it's edited. What has no
 //! key (a hatch, the symbols along a line, a translucent fill, text set in
@@ -67,9 +69,9 @@ pub fn parts(a: &Annot) -> Vec<Annot> {
 
 /// The native annotation `a` (one of `parts`) becomes: its `/Subtype` and the
 /// keys that describe it, in the PDF user space `m` maps to, on a page turned
-/// `rotate` degrees, its stamp taking `rect` ([left, bottom, right, top]).
+/// `rotate` degrees, its stamp taking `at` ([left, bottom, right, top]).
 /// `None`: it stays a stamp.
-pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Option<Dictionary> {
+pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, at: [f32; 4]) -> Option<Dictionary> {
     let k = m.scale();
     let mut d = Dictionary::new();
     match &a.kind {
@@ -99,7 +101,7 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
             }
             let border = if callout { a.width * k } else { 0.0 };
             d.set("BS", border_style(a, border, k));
-            d.set("RD", insets(rect, m.rect(boxed)));
+            d.set("RD", insets(at, m.rect(boxed)));
             if rotate % 360 != 0 {
                 d.set("Rotate", rotate as i64);
             }
@@ -129,9 +131,79 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, rect: [f32; 4]) -> Optio
             }
             d.set("BS", border_style(a, a.width * k, k));
         }
+        Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Cloud { rect } => {
+            let (subtype, subj) = match a.kind {
+                Kind::Rect { .. } => ("Square", "Rectangle"),
+                Kind::Ellipse { .. } => ("Circle", "Ellipse"),
+                _ => ("Square", "Cloud"),
+            };
+            d.set("Subtype", name(subtype));
+            d.set("Subj", string(subj));
+            d.set("C", color(a.color));
+            interior(&mut d, a);
+            d.set("BS", border_style(a, a.width * k, k));
+            // The shape inside `/Rect` by `/RD`: a border's outer edge, or a
+            // cloud's rectangle (its bumps reach out past it).
+            let inner = if matches!(a.kind, Kind::Cloud { .. }) {
+                d.set("BE", cloudy(*rect));
+                *rect
+            } else {
+                rect.expand(a.width / 2.0)
+            };
+            d.set("RD", insets(at, m.rect(inner)));
+        }
+        Kind::Highlight { rect } => {
+            // Revu draws a highlight as the PDF's own (multiplied, so the
+            // drawing shows through), the nearest to Greenline's tint: as a
+            // rectangle it would be opaque once edited (no key keeps a fill's
+            // opacity apart, and PDFium ignores `/CA` on a drawn look).
+            let [l, b, r, t] = m.rect(*rect);
+            d.set("Subtype", name("Highlight"));
+            d.set("Subj", string("Highlight"));
+            d.set("QuadPoints", [l, t, r, t, l, b, r, b].into_iter().map(real).collect::<Vec<_>>());
+            d.set("C", color(a.color));
+        }
+        Kind::Poly { pts, closed } => {
+            d.set("Subtype", name(if *closed { "Polygon" } else { "PolyLine" }));
+            d.set("Subj", string(if *closed { "Polygon" } else { "Polyline" }));
+            d.set("Vertices", points(&pts.iter().map(|p| m.map(*p)).collect::<Vec<_>>()));
+            d.set("C", color(a.color));
+            if *closed {
+                interior(&mut d, a);
+            } else {
+                d.set("LE", vec![name("None"), name("None")]);
+            }
+            d.set("BS", border_style(a, a.width * k, k));
+        }
+        Kind::Pen { pts } => {
+            d.set("Subtype", name("Ink"));
+            d.set("Subj", string("Pen"));
+            d.set("InkList", vec![Object::Array(points(&pts.iter().map(|p| m.map(*p)).collect::<Vec<_>>()))]);
+            d.set("C", color(a.color));
+            d.set("BS", border_style(a, a.width * k, k));
+        }
         _ => return None,
     }
     Some(d)
+}
+
+/// A closed shape's fill (`/IC`), when it's opaque: Revu keeps a fill's
+/// opacity in no standard key (`/CA` fades the outline too), so a
+/// translucent fill is drawn until the shape is edited, then left clear
+/// rather than made opaque over the drawing.
+fn interior(d: &mut Dictionary, a: &Annot) {
+    if let Some(f) = a.effective_fill().filter(|f| f.alpha == 255) {
+        d.set("IC", color(f.color));
+    }
+}
+
+/// A cloud's border effect (`/BE`): bumps as big as Greenline's, near enough
+/// (Revu and Acrobat know two sizes).
+fn cloudy(rect: egui::Rect) -> Dictionary {
+    let mut be = Dictionary::new();
+    be.set("S", name("C"));
+    be.set("I", if crate::annot::cloud_radius(rect) >= 8.0 { 2 } else { 1 });
+    be
 }
 
 /// Turns the stamps an editable export just made into what `pages` says, in
