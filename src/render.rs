@@ -2192,10 +2192,17 @@ pub(crate) mod tests {
         let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
         d.set("L", vec![40.0.into(), 560.0.into(), 328.0.into(), 560.0.into()]);
         d.set("DA", lopdf::Object::string_literal("/Helv 14 Tf 1 0 0 rg"));
+        // The next one's caption made bigger, its rectangle grown on one side to hold it: it stays where it is.
+        let id = lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"Annots").unwrap().as_array().unwrap()[1].as_reference().unwrap();
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        let r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+        d.set("Rect", vec![r[0].into(), r[1].into(), (r[2] + 20.0).into(), (r[3] + 30.0).into()]);
+        d.set("DA", lopdf::Object::string_literal("/Helv 16 Tf 1 0 0 rg"));
         lo.save(f("revu.pdf")).unwrap();
         let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("revu.pdf")).unwrap()).unwrap();
         assert!(matches!(&back.annots[0].kind, Kind::Measure { pts, value, size, .. } if value == "16'-0\"" && *size == 14.0 && (pts[1] - pos2(328.0, 40.0)).length() < 0.01), "{:?}", back.annots[0].kind);
-        assert!(matches!(&back.annots[1].kind, Kind::Measure { value, .. } if value == "8'-0\""), "left alone");
+        let Kind::Measure { pts: was, .. } = &annots[1].kind else { unreachable!() };
+        assert!(matches!(&back.annots[1].kind, Kind::Measure { pts, value, size, .. } if value == "8'-0\"" && *size == 16.0 && pts.iter().zip(was).all(|(p, q)| (*p - *q).length() < 0.01)), "{:?}", back.annots[1].kind);
     }
 
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and

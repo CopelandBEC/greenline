@@ -602,7 +602,11 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
             differs(inner(was), inner(now), 0.05)
         }
     };
-    if !by_points {
+    // Moved whole (only its rectangle changed, keeping its size): it goes along.
+    // A rectangle grown or shrunk around keys left alone (a caption restyled,
+    // a line widened) moved nothing.
+    let size = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| vec![(r[2] - r[0]).abs(), (r[3] - r[1]).abs()]);
+    if !by_points && !differs(size(was), size(now), 0.05) {
         a.translate_whole(moved);
     }
     let mut more = Vec::new();
