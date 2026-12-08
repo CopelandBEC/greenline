@@ -3404,6 +3404,8 @@ mod sample {
             let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(size.0), PdfPoints::new(size.1))).unwrap();
             page.set_rotation(r);
         }
+        // A third, for markups made with Revu's own tools.
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(1224.0), PdfPoints::new(792.0))).unwrap();
         doc.save_to_file(&blank).unwrap();
         drop(doc);
 
@@ -3496,6 +3498,31 @@ mod sample {
 
             label(&mut annots, &mut add, page, pos2(col(0), y4 + 80.0), "Then save, and send the file back: opened in Greenline, the edits made here should come back as Greenline markups.");
         }
+        // Sheet 3: what Revu writes for what Greenline doesn't pass to it yet
+        // (hatches, symbol line types, see-through fills, text set lower in
+        // its box, callouts with more leaders), so Greenline can write the same.
+        let page = 2;
+        let (x0, y0) = (40.0, 40.0);
+        label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), "Sheet 3: made in Revu. Using Revu's own tools (not Greenline's), make each markup below inside its box. This shows how Revu saves them, so Greenline can keep them.");
+        let items = [
+            "13. A callout with two or more leaders (Revu's callout tool, leaders added as Revu allows).",
+            "14. A rectangle with a hatch fill from your Revu hatch library. Write the hatch's name next to it.",
+            "15. Two lines: one with a line type that has symbols (fence, insulation...), one with a plain dashed line type. Write their names.",
+            "16. A rectangle with a see-through fill (say 50%) and a solid outline (100%).",
+            "17. A tall text box with its text set to the middle, and one set to the bottom.",
+            "18. Back on sheet 1: give item 10's hatched polygon a hatch from your library, and item 5's callout a symbol line type.",
+        ];
+        for (n, text) in items.iter().enumerate() {
+            let (c, row) = (n % 3, n / 3);
+            let at = pos2(x0 + c as f32 * 390.0, y0 + 20.0 + row as f32 * 340.0);
+            label(&mut annots, &mut add, page, at, text);
+            if n < 5 {
+                let i = add(&mut annots, page, [160, 160, 160], Kind::Rect { rect: r(at.x, at.y + 40.0, 350.0, 260.0) });
+                annots[i].width = 0.5;
+                annots[i].style.flat = true;
+            }
+        }
+        label(&mut annots, &mut add, page, pos2(x0 + 780.0, y0 + 20.0 + 340.0 + 60.0), "Write your Revu version here: ________   Then save normally (don't flatten) and send the file back.");
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
         export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &scales).unwrap();
         let _ = std::fs::remove_file(&blank);
