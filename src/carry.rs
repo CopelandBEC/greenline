@@ -361,32 +361,38 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                 Some((d, size)) => m.before(|p| crate::annot::turn_point(p, d, size)),
                 None => *m,
             };
+            // Its page as it was when exported (cropped as it was then, say):
+            // its annotation is read in that frame, where what was written for
+            // it describes it, and brought into the page's frame now after.
+            let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
             // Shown elsewhere now (moved, perhaps to another page): how far
             // its annotation's center is from the center of what it was made from.
             let was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
-            let d = m.unmap(center(now)) - was;
-            let d = if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
+            let small = |d: egui::Vec2| if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
+            let d = small(then.unmap(center(now)) - was);
+            let reframed = small(m.unmap(then.map(was)) - was);
             let mut more = Vec::new();
             // Placed by what its annotation says now (`native::revise`), or else moved along with it.
             let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
-            // What was written for it, on its page as exported (cropped as it was then, say).
-            let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
             let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &then, rotate)?)));
             match native {
-                Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &m, d),
+                Some((now, was)) => more = crate::native::revise(&mut b, &was, now, &then, d),
                 None => b.translate_whole(d),
             }
             if let Some(w) = &written {
                 // A callout's other leaders, each an arrow of its own there: where their tips are now, if they're still there.
                 // (A tip still where it was exported wasn't moved there on its own: it went along.)
-                if let (Kind::Callout { leaders: then, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
+                if let (Kind::Callout { leaders: was, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
                     let mut kept = Vec::new();
-                    for (p, (tip, was)) in leaders.iter().zip(then).enumerate() {
+                    for (p, (tip, was)) in leaders.iter().zip(was).enumerate() {
                         let Some(d) = w.part(*pi, &name(&c.token, k), nth, &part_name(&c.token, k, p + 1)) else { continue };
-                        kept.push(crate::native::tip(d, &m).filter(|t| (*t - *was).length() * m.scale() > 0.05).unwrap_or(*tip));
+                        kept.push(crate::native::tip(d, &then).filter(|t| (*t - *was).length() * then.scale() > 0.05).unwrap_or(*tip));
                     }
                     *leaders = kept;
                 }
+            }
+            for x in std::iter::once(&mut b).chain(&mut more) {
+                x.translate_whole(reframed);
             }
             for x in std::iter::once(&mut b).chain(&mut more) {
                 if let Some((d, size)) = turned {

@@ -1758,6 +1758,77 @@ pub(crate) mod tests {
         assert!(c.annots.len() == annots.len() && c.annots.iter().zip(&annots).all(|(a, b)| a.kind_name() == b.kind_name() && (a.bounds().center() - b.bounds().center()).length() < 0.01));
     }
 
+    /// Edits read back on a page cropped elsewhere since (the same size,
+    /// the drawing 50 points further right and up): read where they were
+    /// made, then shown where the drawing is now.
+    #[test]
+    fn edits_on_a_recropped_page_come_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-recrop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let annots = vec![
+            annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Tip moved".into(), size: 14.0, leaders: vec![] }),
+            annot(0, Kind::Callout { anchor: pos2(330.0, 120.0), pos: pos2(60.0, 50.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 180.0)] }),
+            annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(250.0, 450.0), egui::vec2(100.0, 60.0)) }),
+        ];
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let m = {
+            let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
+            ViewToUser::for_page(&pdf.pages().get(0).unwrap()).unwrap()
+        };
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let real = |v: &[f32]| -> lopdf::Object { v.iter().map(|&x| lopdf::Object::Real(x as f64)).collect::<Vec<_>>().into() };
+        let nums = |d: &lopdf::Dictionary, k: &[u8]| -> Vec<f32> { d.get(k).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
+        let annot_ids: Vec<(String, lopdf::ObjectId)> = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| {
+            let id = o.as_reference().unwrap();
+            (lopdf::decode_text_string(lo.get_dictionary(id).unwrap().get(b"NM").unwrap()).unwrap(), id)
+        }).collect();
+        let mut edit = |suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
+            let id = annot_ids.iter().find(|(n, _)| n.ends_with(suffix)).unwrap().1;
+            e(lo.get_object_mut(id).unwrap().as_dict_mut().unwrap());
+        };
+        // The first callout's tip moved, its box left where it was.
+        edit(":0", &|d| {
+            let mut cl = nums(d, b"CL");
+            let tip = m.map(pos2(350.0, 500.0));
+            cl[..2].copy_from_slice(&[tip.x, tip.y]);
+            d.set("CL", real(&cl));
+        });
+        // The second moved 20 points right by its rectangles alone (its leader's too).
+        for suffix in [":1", ":1.1"] {
+            edit(suffix, &|d| {
+                let r = nums(d, b"Rect");
+                d.set("Rect", real(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
+            });
+        }
+        // Dashed, with the standard's dashes.
+        edit(":2", &|d| d.set("BS", lopdf::dictionary! { "S" => "D", "W" => 2 }));
+        let page = lo.get_object_mut(page).unwrap().as_dict_mut().unwrap();
+        page.set("MediaBox", real(&[0.0, 0.0, 500.0, 700.0]));
+        page.set("CropBox", real(&[50.0, 50.0, 450.0, 650.0]));
+        lo.save(f("recropped.pdf")).unwrap();
+
+        let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("recropped.pdf")).unwrap()).expect("carried markups").annots;
+        let shift = egui::vec2(-50.0, 50.0);
+        let near = |a: egui::Pos2, b: egui::Pos2| (a - b).length() < 0.05;
+        let Kind::Callout { anchor, pos, .. } = &back[0].kind else { panic!() };
+        assert!(near(*anchor, pos2(350.0, 500.0) + shift) && near(*pos, pos2(60.0, 250.0) + shift), "{:?}", back[0].kind);
+        let Kind::Callout { anchor, pos, leaders, .. } = &back[1].kind else { panic!() };
+        let moved = shift + egui::vec2(20.0, 0.0);
+        assert!(near(*anchor, pos2(330.0, 120.0) + moved) && near(*pos, pos2(60.0, 50.0) + moved) && near(leaders[0], pos2(300.0, 180.0) + moved), "{:?}", back[1].kind);
+        let Kind::Rect { rect } = &back[2].kind else { panic!() };
+        assert!(near(rect.min, pos2(250.0, 450.0) + shift), "{rect:?}");
+        assert!(back[2].style.line.is_some(), "dashed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Markups whose annotations were edited in Revu come back edited: words,
     /// formatting, size, color, box, a callout's tip and leaders, a line's
     /// points and ends, a shape's rectangle, fill, width, dashes and clouding,

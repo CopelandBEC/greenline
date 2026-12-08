@@ -453,7 +453,12 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         }
         let style = |d: &Dictionary| {
             Some(match (d.get(b"BS").and_then(Object::as_dict), legacy(d)) {
-                (Ok(bs), _) => (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(floats)),
+                (Ok(bs), _) => {
+                    let s = bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec());
+                    // Dashed with no dashes given: the standard's 3 on, 3 off.
+                    let dashes = bs.get(b"D").ok().and_then(floats).or_else(|| (s == b"D").then(|| vec![3.0]));
+                    (s, dashes)
+                }
                 (_, Some((_, Some(dashes)))) => (b"D".to_vec(), Some(dashes)),
                 _ => (b"S".to_vec(), None),
             })
