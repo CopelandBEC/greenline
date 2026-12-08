@@ -2189,10 +2189,12 @@ pub(crate) mod tests {
         // Lengthened in Revu: measured again, in the units it showed.
         let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
         let id = lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
-        lo.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("L", vec![40.0.into(), 560.0.into(), 328.0.into(), 560.0.into()]);
+        let d = lo.get_object_mut(id).unwrap().as_dict_mut().unwrap();
+        d.set("L", vec![40.0.into(), 560.0.into(), 328.0.into(), 560.0.into()]);
+        d.set("DA", lopdf::Object::string_literal("/Helv 14 Tf 1 0 0 rg"));
         lo.save(f("revu.pdf")).unwrap();
         let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("revu.pdf")).unwrap()).unwrap();
-        assert!(matches!(&back.annots[0].kind, Kind::Measure { pts, value, .. } if value == "16'-0\"" && (pts[1] - pos2(328.0, 40.0)).length() < 0.01), "{:?}", back.annots[0].kind);
+        assert!(matches!(&back.annots[0].kind, Kind::Measure { pts, value, size, .. } if value == "16'-0\"" && *size == 14.0 && (pts[1] - pos2(328.0, 40.0)).length() < 0.01), "{:?}", back.annots[0].kind);
         assert!(matches!(&back.annots[1].kind, Kind::Measure { value, .. } if value == "8'-0\""), "left alone");
     }
 

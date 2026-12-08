@@ -725,11 +725,17 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                 }
             }
         }
-        Kind::Measure { pts, .. } => {
+        Kind::Measure { pts, size, .. } => {
             let key = if now.has(b"L") { "L" } else { "Vertices" };
             if changed(key) {
                 if let Some(v) = nums(now, key).map(|v| view(&v)).filter(|v| v.len() >= 2) {
                     *pts = v;
+                }
+            }
+            // Its value's size (`/DA`; its color goes with the line's, `/C`).
+            if let (Some((s0, _)), Some((s1, _))) = (appearance(was), appearance(now)) {
+                if (s0 - s1).abs() > 0.01 {
+                    *size = (s1 / k).clamp(crate::annot::TEXT_SIZE_MIN, crate::annot::TEXT_SIZE_MAX);
                 }
             }
         }
