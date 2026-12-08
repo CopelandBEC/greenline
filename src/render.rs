@@ -1797,6 +1797,10 @@ pub(crate) mod tests {
         annots.push(annot(1, Kind::Rect { rect: r(300.0, 200.0, 80.0, 50.0) }));
         annots.push(annot(1, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0)] }));
         annots.push(annot(1, Kind::Arrow { a: pos2(20.0, 20.0), b: pos2(120.0, 40.0) }));
+        annots.push(annot(1, Kind::Callout { anchor: pos2(330.0, 120.0), pos: pos2(60.0, 450.0), box_w: 160.0, text: "Widened".into(), size: 14.0, leaders: vec![] }));
+        let mut dashed = annot(1, Kind::Line { a: pos2(20.0, 560.0), b: pos2(200.0, 560.0) });
+        dashed.style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
+        annots.push(dashed);
         export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
         let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried markups").annots;
 
@@ -1892,6 +1896,18 @@ pub(crate) mod tests {
         });
         // Its ends taken away (no `/LE`: none).
         edit(1, ":14", &|d| { d.remove(b"LE"); });
+        // Its box widened away from its leader (its rectangle with it), its color set in the rich text alone.
+        edit(1, ":15", &|d| {
+            // Its rectangle grown 80 to the right as shown (along y in user space, on this turned page); `/RD` as it was.
+            let mut r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+            let q = ms[1].map(pos2(80.0, 0.0)) - ms[1].map(pos2(0.0, 0.0));
+            if q.y < 0.0 { r[1] += q.y } else { r[3] += q.y }
+            d.set("Rect", real(&r));
+            let rc = lopdf::decode_text_string(d.get(b"RC").unwrap()).unwrap().replace("color:#FF0000", "color:#0000FF");
+            d.set("RC", text_str(&rc));
+        });
+        // Twice as wide, its dashes as the file had them.
+        edit(1, ":16", &|d| d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0));
         // A leader taken away.
         let page0 = pages[&1];
         lo.get_object_mut(page0).unwrap().as_dict_mut().unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().retain(|o| o.as_reference().ok() != Some(first_leader));
@@ -1931,6 +1947,12 @@ pub(crate) mod tests {
         whole.translate_whole(egui::vec2(30.0, 0.0));
         assert!(same(&back[14], &whole), "{:?}", back[14].kind);
         assert!(matches!(back[15].kind, Kind::Line { .. }), "an arrow without ends is a line");
+        let Kind::Callout { anchor, pos, box_w, .. } = &back[16].kind else { panic!() };
+        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[16].kind);
+        assert_eq!(back[16].color, [0, 0, 255], "the rich text's color");
+        assert_eq!(back[17].width, 4.0);
+        let probe = |a: &Annot| crate::native::tests_dashes(a);
+        assert_eq!(probe(&back[17]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
     }
 
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and

@@ -392,8 +392,15 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         Kind::Pen { .. } => Some(ink_changed()),
         Kind::Measure { .. } => Some(changed(if now.has(b"L") { "L" } else { "Vertices" })),
         // A callout's leader (`/CL`) runs from its tip to its box: unchanged
-        // while its box went elsewhere, it was moved by `/Rect` alone.
-        Kind::Callout { .. } => Some(changed("CL")),
+        // while its box went elsewhere the same size, it was moved by
+        // `/Rect` alone. (A box resized there leaves its tip where it was.)
+        Kind::Callout { .. } => {
+            let size = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| {
+                let i = inner_rect(d, &r);
+                vec![i[2] - i[0], i[3] - i[1]]
+            });
+            Some(changed("CL") || differs(size(was), size(now), 0.05))
+        }
         _ => None,
     };
     if by_points == Some(false) {
@@ -415,7 +422,12 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         }
         let style = |d: &Dictionary| d.get(b"BS").and_then(Object::as_dict).ok().map(|bs| (bs.get(b"S").and_then(Object::as_name).map(<[u8]>::to_vec).unwrap_or(b"S".to_vec()), bs.get(b"D").ok().and_then(|o| floats(o))));
         if let (Some(then), Some(now_)) = (style(was), style(now)) {
-            if then.0 != now_.0 || differs(then.1, now_.1.clone(), 0.05) {
+            // (A width changed alone keeps the dashes as long as the file says: a line type
+            // of dashes that grows with the width is matched again. One with symbols, which
+            // the file can't say, is kept.)
+            let plain = |l: &crate::patterns::LineType| l.lines.iter().all(|p| p.comps.iter().all(|c| !matches!(c, Comp::Symbol { .. })));
+            let regrown = a.width != width_was && a.style.line.as_deref().is_some_and(|l| l.scale_with_width && plain(l));
+            if then.0 != now_.0 || differs(then.1, now_.1.clone(), 0.05) || regrown {
                 a.style.line = match (now_.0.as_slice(), now_.1) {
                     (b"D", Some(d)) => Some(std::sync::Arc::new(line_type_like(a, &d.iter().map(|x| x / k).collect::<Vec<_>>()))),
                     _ => None,
@@ -520,14 +532,11 @@ pub fn tip(d: &Dictionary, m: &ViewToUser) -> Option<Pos2> {
 /// `revise` for a note: its words and their formatting, size, color,
 /// alignment, box, and a callout's tip.
 fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_rect: impl Fn([f32; 4]) -> egui::Rect) {
-    let text_of = |d: &Dictionary| -> Option<(String, Option<Vec<Fmt>>)> {
-        let rc = d.get(b"RC").ok().and_then(|o| lopdf::decode_text_string(o).ok()).and_then(|rc| rich_text_back(&rc));
-        match rc {
-            Some((t, f)) => Some((t, Some(f))),
-            None => Some((d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok())?.replace("\r\n", "\n").replace('\r', "\n"), None)),
-        }
-    };
-    if let (Some((then, then_f)), Some((text, fmts))) = (text_of(was), text_of(now)) {
+    let rich = |d: &Dictionary| d.get(b"RC").ok().and_then(|o| lopdf::decode_text_string(o).ok()).and_then(|rc| rich_text_back(&rc));
+    let (rich_was, rich_now) = (rich(was), rich(now));
+    let plain = |d: &Dictionary| d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
+    let words = |r: &Option<Rich>, d: &Dictionary| r.as_ref().map(|r| (r.text.clone(), Some(r.fmts.clone()))).or_else(|| Some((plain(d)?, None)));
+    if let (Some((then, then_f)), Some((text, fmts))) = (words(&rich_was, was), words(&rich_now, now)) {
         let same = then.trim_end() == text.trim_end() && (fmts.is_none() || then_f.is_none() || fmts == then_f);
         if !same {
             let n = text.chars().count();
@@ -538,16 +547,26 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
             a.style.set_fmts(&fmts);
         }
     }
-    let (da_then, da_now) = (appearance(was), appearance(now));
-    if let (Some((s0, c0)), Some((s1, c1))) = (da_then, da_now) {
-        if (s0 - s1).abs() > 0.01 {
-            if let Kind::Text { size, .. } | Kind::Callout { size, .. } = &mut a.kind {
-                *size = (s1 / k).clamp(crate::annot::TEXT_SIZE_MIN, crate::annot::TEXT_SIZE_MAX);
-            }
+    // Size and color, from the rich text if it changed them there, else from `/DA`.
+    let (da_was, da_now) = (appearance(was), appearance(now));
+    let edited = |rc: (Option<f32>, Option<f32>), da: (Option<f32>, Option<f32>), tol: f32| -> Option<f32> {
+        match (rc, da) {
+            ((x, Some(y)), _) if x.is_none_or(|x| (x - y).abs() > tol) => Some(y),
+            (_, (Some(x), Some(y))) if (x - y).abs() > tol => Some(y),
+            _ => None,
         }
-        if c0 != c1 {
-            a.color = c1;
+    };
+    let rc_size = (rich_was.as_ref().and_then(|r| r.size), rich_now.as_ref().and_then(|r| r.size));
+    if let Some(s) = edited(rc_size, (da_was.map(|d| d.0), da_now.map(|d| d.0)), 0.01) {
+        if let Kind::Text { size, .. } | Kind::Callout { size, .. } = &mut a.kind {
+            *size = (s / k).clamp(crate::annot::TEXT_SIZE_MIN, crate::annot::TEXT_SIZE_MAX);
         }
+    }
+    let key = |c: crate::annot::Rgb| u32::from_be_bytes([0, c[0], c[1], c[2]]) as f32;
+    let rc_color = (rich_was.as_ref().and_then(|r| r.color).map(key), rich_now.as_ref().and_then(|r| r.color).map(key));
+    if let Some(c) = edited(rc_color, (da_was.map(|d| key(d.1)), da_now.map(|d| key(d.1))), 0.5) {
+        let b = (c as u32).to_be_bytes();
+        a.color = [b[1], b[2], b[3]];
     }
     let q = |d: &Dictionary| d.get(b"Q").and_then(Object::as_i64).unwrap_or(0);
     if q(was) != q(now) {
@@ -647,24 +666,41 @@ fn line_type_like(a: &Annot, d: &[f32]) -> crate::patterns::LineType {
     crate::patterns::LineType { name: "Dashed (Revu)".into(), scale_with_width: false, lines: vec![crate::patterns::LinePattern { offset: 0.0, comps }] }
 }
 
-/// Rich text (`/RC`) back to a note's text and each character's formatting:
-/// paragraphs as lines, `<br/>` as a line break, bold, italic and underline
-/// from styles or `<b>`, `<i>`, `<u>`. `None` if it isn't rich text.
-fn rich_text_back(rc: &str) -> Option<(String, Vec<Fmt>)> {
+/// A note read back from rich text (`/RC`).
+#[derive(Debug, PartialEq)]
+struct Rich {
+    text: String,
+    /// Each character's formatting.
+    fmts: Vec<Fmt>,
+    /// The text's size (points) and color, when all of it has the same one set.
+    size: Option<f32>,
+    color: Option<crate::annot::Rgb>,
+}
+
+/// Rich text (`/RC`) back to a note: paragraphs as lines, `<br/>` as a line
+/// break, bold, italic and underline from styles or `<b>`, `<i>`, `<u>`, and
+/// a size and color set on all of it. `None` if it isn't rich text.
+fn rich_text_back(rc: &str) -> Option<Rich> {
+    #[derive(Clone, Copy, Default)]
+    struct Set {
+        fmt: Fmt,
+        size: Option<f32>,
+        color: Option<crate::annot::Rgb>,
+    }
     let body = rc.find("<body")?;
     let mut text = String::new();
-    let mut fmts = Vec::new();
-    let mut stack: Vec<(String, Fmt)> = Vec::new();
-    let mut fmt = Fmt::default();
+    let mut sets: Vec<Set> = Vec::new();
+    let mut stack: Vec<(String, Set)> = Vec::new();
+    let mut set = Set::default();
     // Paragraphs seen, and where the last one's text starts.
     let mut paras = 0;
     let mut para_start = 0;
     let mut i = body;
     let bytes = rc.as_bytes();
-    let push = |text: &mut String, fmts: &mut Vec<Fmt>, s: &str, f: Fmt| {
+    let push = |text: &mut String, sets: &mut Vec<Set>, s: &str, f: Set| {
         for c in s.chars() {
             text.push(c);
-            fmts.push(f);
+            sets.push(f);
         }
     };
     while i < rc.len() {
@@ -682,7 +718,7 @@ fn rich_text_back(rc: &str) -> Option<(String, Vec<Fmt>)> {
             let name = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
             if closing {
                 if let Some(at) = stack.iter().rposition(|(n, _)| *n == name) {
-                    fmt = stack[at].1;
+                    set = stack[at].1;
                     stack.truncate(at);
                 }
                 if name == "body" {
@@ -692,27 +728,27 @@ fn rich_text_back(rc: &str) -> Option<(String, Vec<Fmt>)> {
             }
             if name == "br" {
                 // A paragraph holding only a line break is an empty line, not two.
-                let alone = fmts.len() == para_start && rc[i..].trim_start().starts_with("</p");
+                let alone = sets.len() == para_start && rc[i..].trim_start().starts_with("</p");
                 if !alone {
-                    push(&mut text, &mut fmts, "\n", fmt);
+                    push(&mut text, &mut sets, "\n", set);
                 }
                 continue;
             }
             if name == "p" || name == "div" {
                 if paras > 0 {
-                    push(&mut text, &mut fmts, "\n", fmt);
+                    push(&mut text, &mut sets, "\n", set);
                 }
                 paras += 1;
-                para_start = fmts.len();
+                para_start = sets.len();
             }
             if selfclosing {
                 continue;
             }
-            stack.push((name.clone(), fmt));
+            stack.push((name.clone(), set));
             match name.as_str() {
-                "b" | "strong" => fmt.bold = true,
-                "i" | "em" => fmt.italic = true,
-                "u" => fmt.underline = true,
+                "b" | "strong" => set.fmt.bold = true,
+                "i" | "em" => set.fmt.italic = true,
+                "u" => set.fmt.underline = true,
                 _ => {}
             }
             if let Some(style) = attr(attrs, "style") {
@@ -720,9 +756,13 @@ fn rich_text_back(rc: &str) -> Option<(String, Vec<Fmt>)> {
                     let Some((key, value)) = decl.split_once(':') else { continue };
                     let value = value.trim().to_ascii_lowercase();
                     match key.trim().to_ascii_lowercase().as_str() {
-                        "font-weight" => fmt.bold = value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|w| w >= 600),
-                        "font-style" => fmt.italic = value == "italic" || value == "oblique",
-                        "text-decoration" => fmt.underline = value.contains("underline"),
+                        "font-weight" => set.fmt.bold = value == "bold" || value == "bolder" || value.parse::<u32>().is_ok_and(|w| w >= 600),
+                        "font-style" => set.fmt.italic = value == "italic" || value == "oblique",
+                        "text-decoration" => set.fmt.underline = value.contains("underline"),
+                        "font-size" => set.size = points_in(&value).or(set.size),
+                        // `font: Helvetica 12pt` (Revu's), its size among its words.
+                        "font" => set.size = value.split_whitespace().find_map(points_in).or(set.size),
+                        "color" => set.color = css_color(&value).or(set.color),
                         _ => {}
                     }
                 }
@@ -735,11 +775,48 @@ fn rich_text_back(rc: &str) -> Option<(String, Vec<Fmt>)> {
             if raw.trim().is_empty() && (paras == 0 || raw.contains('\n')) {
                 continue;
             }
-            push(&mut text, &mut fmts, &xml_unescape(&raw.replace(['\r', '\n'], " ")), fmt);
+            push(&mut text, &mut sets, &xml_unescape(&raw.replace(['\r', '\n'], " ")), set);
         }
     }
-    Some((text, fmts))
+    // A size or color all of the text has (line breaks don't count).
+    let ink: Vec<&Set> = text.chars().zip(&sets).filter(|(c, _)| *c != '\n').map(|(_, s)| s).collect();
+    let all = |f: &dyn Fn(&Set) -> Option<u32>| ink.first().and_then(|s| f(s)).filter(|v| ink.iter().all(|s| f(s) == Some(*v)));
+    let size = all(&|s| s.size.map(f32::to_bits)).map(f32::from_bits);
+    let color = all(&|s| s.color.map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]]))).map(|v| {
+        let b = v.to_be_bytes();
+        [b[1], b[2], b[3]]
+    });
+    Some(Rich { text, fmts: sets.iter().map(|s| s.fmt).collect(), size, color })
 }
+
+/// A CSS size in points (`12pt`, `16px` as 12pt).
+fn points_in(v: &str) -> Option<f32> {
+    let v = v.trim();
+    if let Some(n) = v.strip_suffix("pt") {
+        n.trim().parse().ok()
+    } else if let Some(n) = v.strip_suffix("px") {
+        n.trim().parse::<f32>().ok().map(|x| x * 0.75)
+    } else {
+        None
+    }
+}
+
+/// A CSS color: `#rrggbb`, `#rgb` or `rgb(r, g, b)`.
+fn css_color(v: &str) -> Option<crate::annot::Rgb> {
+    let v = v.trim();
+    if let Some(h) = v.strip_prefix('#') {
+        let n = |s: &str| u8::from_str_radix(s, 16).ok();
+        return match h.len() {
+            6 => Some([n(&h[0..2])?, n(&h[2..4])?, n(&h[4..6])?]),
+            3 => Some([n(&h[0..1])? * 17, n(&h[1..2])? * 17, n(&h[2..3])? * 17]),
+            _ => None,
+        };
+    }
+    let inner = v.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let c: Vec<u8> = inner.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    (c.len() == 3).then(|| [c[0], c[1], c[2]])
+}
+
 /// A page's list of annotations, in object `id`: the page's own `/Annots`
 /// when `in_page`, else the list itself.
 fn annots_in(doc: &mut lopdf::Document, id: ObjectId, in_page: bool) -> lopdf::Result<&mut Vec<Object>> {
@@ -777,6 +854,11 @@ fn border_style(a: &Annot, width: f32, k: f32) -> Dictionary {
         _ => bs.set("S", name("S")),
     }
     bs
+}
+
+#[cfg(test)]
+pub fn tests_dashes(a: &Annot) -> Option<Vec<f32>> {
+    dashes(a)
 }
 
 /// The dash array (view points, on then off) closest to `a`'s line type: its
@@ -1103,12 +1185,17 @@ mod tests {
         fmts[n - 4..].fill(u);
         style.set_fmts(&fmts);
         let rc = rich_text(text, &style, 12.0, [0, 0, 0]);
-        assert_eq!(rich_text_back(&rc), Some((text.to_string(), fmts)), "{rc}");
+        let back = rich_text_back(&rc).unwrap();
+        assert_eq!((back.text.as_str(), &back.fmts, back.size, back.color), (text, &fmts, Some(12.0), Some([0, 0, 0])), "{rc}");
         // As other apps write it.
         let other = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\" style=\"font:Helvetica 12pt\">\n<p>One <b>two</b></p>\n<p style=\"font-weight:700\">Three&#160;&#x34;</p></body>";
-        let (t, f) = rich_text_back(other).unwrap();
+        let Rich { text: t, fmts: f, size, color } = rich_text_back(other).unwrap();
         assert_eq!(t, "One two\nThree\u{a0}4");
         assert!(!f[0].bold && f[4].bold && f[8].bold && f.last().unwrap().bold);
+        assert_eq!((size, color), (Some(12.0), None), "Revu's `font:` shorthand");
+        let mixed = rich_text_back("<body style=\"color:#ff0000\"><p>a <span style=\"color:rgb(0, 0, 255);font-size:9pt\">b</span></p></body>").unwrap();
+        assert_eq!((mixed.size, mixed.color), (None, None), "not all of it");
+        assert_eq!(rich_text_back("<body><p style=\"color:#0a0\">x</p></body>").unwrap().color, Some([0, 170, 0]));
         assert_eq!(rich_text_back("plain words"), None);
     }
 
