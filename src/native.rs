@@ -157,10 +157,12 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, at: [f32; 4]) -> Option<
             // drawing shows through), the nearest to Greenline's tint: as a
             // rectangle it would be opaque once edited (no key keeps a fill's
             // opacity apart, and PDFium ignores `/CA` on a drawn look).
-            let [l, b, r, t] = m.rect(*rect);
             d.set("Subtype", name("Highlight"));
             d.set("Subj", string("Highlight"));
-            d.set("QuadPoints", [l, t, r, t, l, b, r, b].into_iter().map(real).collect::<Vec<_>>());
+            // Its corners as shown (top left, top right, bottom left, bottom
+            // right): viewers take the first edge for the way it runs, which
+            // on a turned page isn't the PDF's x.
+            d.set("QuadPoints", points(&[rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].map(|p| m.map(p))));
             d.set("C", color(a.color));
         }
         Kind::Poly { pts, closed } => {

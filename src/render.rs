@@ -1736,8 +1736,7 @@ pub(crate) mod tests {
             assert!(close(&inner(dicts[2]), &m.rect(rect)));
             assert_eq!(name(dicts[2].get(b"BE").unwrap().as_dict().unwrap(), "S"), "C");
             let Kind::Highlight { rect } = a[3].kind else { unreachable!() };
-            let [l, b, rr, t] = m.rect(rect);
-            assert!(close(&nums(dicts[3].get(b"QuadPoints").unwrap()), &[l, t, rr, t, l, b, rr, b]));
+            assert!(close(&nums(dicts[3].get(b"QuadPoints").unwrap()), &on(&[rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()])), "corners as shown");
             let (Kind::Poly { pts: open, .. }, Kind::Poly { pts: closed, .. }, Kind::Pen { pts: ink }) = (&a[4].kind, &a[5].kind, &a[6].kind) else { unreachable!() };
             assert!(close(&nums(dicts[4].get(b"Vertices").unwrap()), &on(open)));
             assert!(close(&nums(dicts[5].get(b"Vertices").unwrap()), &on(closed)));
