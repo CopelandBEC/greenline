@@ -67,7 +67,7 @@ The person accepts the markups in Greenline, and the CSV is ready for a spreadsh
 
 `shrink <pdf> [--dpi 200] [--out F.pdf]` writes a smaller copy (`<name>_smaller.pdf` by default): big color and gray images, such as scans and photos, are brought down to the resolution given and recompressed. Vector drawing, text, 1-bit scans and annotations are left as they are, and the original is never changed. Its pages are in the reviewer's order, like an export. The result gives the sizes before and after, and `check_pages` lists any page that looks noticeably different afterwards. Look at those pages before sending the copy on.
 
-A PDF exported from Greenline as editable carries its markups. With nothing saved for it, `list` and the other commands read them from the file, as Greenline does when it opens it.
+A PDF exported from Greenline as editable carries its markups. With nothing saved for it, `list` and the other commands read them from the file, as Greenline does when it opens it, edits made to them in Bluebeam Revu or Acrobat included.
 
 ## Limits
 

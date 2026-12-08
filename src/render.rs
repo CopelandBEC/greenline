@@ -1195,12 +1195,14 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     }
 
     let tmp = out.with_extension(format!("pdf.{}-{seq}.part", std::process::id()));
-    // PDFium can't name an annotation or make it native: the stamps are finished in a second pass, written to `named`.
+    // PDFium can't name an annotation or make it native, nor write viewports:
+    // an editable export is finished in a second pass (always: an earlier
+    // export's viewports may need clearing), written to `named`.
     let named = out.with_extension(format!("pdf.{}-{seq}.named", std::process::id()));
     let saved = doc
         .save_to_file(&tmp)
         .map_err(anyhow::Error::from)
-        .and_then(|_| if stamps.is_empty() && viewports.is_empty() { Ok(&tmp) } else { crate::native::finish(&tmp, &named, &stamps, &viewports).map(|_| &named) })
+        .and_then(|_| if mode == ExportMode::Flatten { Ok(&tmp) } else { crate::native::finish(&tmp, &named, &stamps, &viewports).map(|_| &named) })
         .and_then(|f| Ok(std::fs::rename(f, out)?));
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&named);
@@ -2145,7 +2147,9 @@ pub(crate) mod tests {
         let dicts: Vec<&lopdf::Dictionary> = page.get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
         assert_eq!(dicts.iter().map(|d| (name(d, "Subtype"), name(d, "IT"))).collect::<Vec<_>>(), [("Line".into(), "LineDimension".into()), ("PolyLine".into(), "PolyLineDimension".into()), ("Polygon".into(), "PolygonDimension".into()), ("Line".into(), "LineDimension".into())]);
         assert_eq!(text(dicts[0], "Contents"), "8'-0\"");
-        assert_eq!(dicts[0].get(b"LE").unwrap().as_array().unwrap().iter().map(|o| o.as_name().unwrap().to_vec()).collect::<Vec<_>>(), [b"Butt".to_vec(), b"Butt".to_vec()], "ticks at both ends");
+        for d in &dicts[..2] {
+            assert_eq!(d.get(b"LE").unwrap().as_array().unwrap().iter().map(|o| o.as_name().unwrap().to_vec()).collect::<Vec<_>>(), [b"Butt".to_vec(), b"Butt".to_vec()], "ticks at both ends");
+        }
         let md = dicts[0].get(b"Measure").unwrap().as_dict().unwrap();
         assert_eq!((name(md, "Subtype"), text(md, "R")), ("RL".into(), "1/4\" = 1'-0\"".into()));
         let x = md.get(b"X").unwrap().as_array().unwrap()[0].as_dict().unwrap();
@@ -2170,6 +2174,12 @@ pub(crate) mod tests {
         let back = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("editable.pdf")).unwrap()).unwrap();
         export(pdfium, &f("editable.pdf"), None, &f("again.pdf"), &back.annots, &HashMap::new(), ExportMode::Editable, "test", &back.scales).unwrap();
         assert_eq!(viewports(&lopdf::Document::load(f("again.pdf")).unwrap()).len(), 2);
+        // A scale taken off goes from the viewports too, and the last takes them all.
+        export(pdfium, &f("editable.pdf"), None, &f("fewer.pdf"), &back.annots, &HashMap::new(), ExportMode::Editable, "test", &back.scales[..1]).unwrap();
+        assert_eq!(viewports(&lopdf::Document::load(f("fewer.pdf")).unwrap()).len(), 1);
+        export(pdfium, &f("editable.pdf"), None, &f("none.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let lo = lopdf::Document::load(f("none.pdf")).unwrap();
+        assert!(lo.get_dictionary(lo.get_pages()[&1]).unwrap().get(b"VP").is_err());
 
         // Lengthened in Revu: measured again, in the units it showed.
         let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();

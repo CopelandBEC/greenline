@@ -224,7 +224,7 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
                 }
                 "PolyLine" => {
                     d.set("Vertices", points(&user));
-                    d.set("LE", vec![name("None"), name("None")]);
+                    d.set("LE", vec![name("Butt"), name("Butt")]);
                 }
                 _ => {
                     d.set("Vertices", points(&user));
@@ -323,7 +323,7 @@ fn cloudy(rect: egui::Rect) -> Dictionary {
 /// the page's last `finishes.len()` annotations, in order. Each becomes an
 /// object of its own (PDFium writes them into the page), with its page in
 /// `/P`. Each page in `viewports` gets those (`viewports`), in place of any
-/// an earlier export gave it. The changes are appended to the file as it is
+/// an earlier export gave it, and the rest lose any it gave them. The changes are appended to the file as it is
 /// (an incremental update).
 pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports: &[(usize, Vec<Dictionary>)]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
@@ -378,8 +378,10 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
         }
         *annots_in(&mut doc.new_document, holder_id, holder.is_none())? = entries;
     }
-    for (pi, ours) in viewports {
-        let page_id = *page_ids.get(&(*pi as u32 + 1)).ok_or_else(|| anyhow::anyhow!("no page {}", pi + 1))?;
+    // Every page's viewports: an earlier export's replaced by this one's (none, for a page that's lost its scales).
+    let ours: HashMap<usize, &Vec<Dictionary>> = viewports.iter().map(|(p, v)| (*p, v)).collect();
+    for (&n, &page_id) in &page_ids {
+        let pi = n as usize - 1;
         let prev = doc.get_prev_documents();
         let theirs: Vec<Object> = match prev.get_dictionary(page_id)?.get(b"VP") {
             Ok(Object::Reference(id)) => prev.get_object(*id)?.as_array()?.clone(),
@@ -391,12 +393,20 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
                 Object::Reference(id) => prev.get_dictionary(*id).ok(),
                 o => o.as_dict().ok(),
             };
-            d.and_then(|d| lopdf::decode_text_string(d.get(b"Name").ok()?).ok()).is_some_and(|n| n.starts_with(VIEWPORT))
+            d.and_then(|d| lopdf::decode_text_string(d.get_deref(b"Name", prev).ok()?).ok()).is_some_and(|n| n.starts_with(VIEWPORT))
         };
+        if !theirs.iter().any(earlier) && !ours.contains_key(&pi) {
+            continue;
+        }
         let mut vp: Vec<Object> = theirs.into_iter().filter(|o| !earlier(o)).collect();
-        vp.extend(ours.iter().cloned().map(Object::Dictionary));
+        vp.extend(ours.get(&pi).into_iter().flat_map(|v| v.iter().cloned().map(Object::Dictionary)));
         doc.opt_clone_object_to_new_document(page_id)?;
-        doc.new_document.get_object_mut(page_id)?.as_dict_mut()?.set("VP", vp);
+        let page = doc.new_document.get_object_mut(page_id)?.as_dict_mut()?;
+        if vp.is_empty() {
+            page.remove(b"VP");
+        } else {
+            page.set("VP", vp);
+        }
     }
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
     doc.save_to(&mut w)?;
