@@ -656,6 +656,8 @@ pub struct App {
     show_help: bool,
     /// The window for picking "My toolbar" buttons.
     customize_bar: bool,
+    /// Match format: the look picked up, given to each markup clicked (Esc ends).
+    matching: Option<Annot>,
     /// The color menu's custom picker, before it's used.
     custom_color: Color32,
     notice: Option<Notice>,
@@ -848,6 +850,7 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
             clip: None,
@@ -3387,6 +3390,40 @@ impl App {
         }
     }
 
+    /// Match format: picks up the lead selected markup's look, to give to the
+    /// markups clicked next (or boxed by a drag) until Esc. Again: ends it.
+    fn start_matching(&mut self) {
+        if self.matching.take().is_some() {
+            self.toast("Match format ended".into());
+            return;
+        }
+        let Some(a) = self.lead().cloned() else {
+            self.toast("Select the markup whose look to copy, then Match format (Q)".into());
+            return;
+        };
+        self.commit_edit();
+        self.set_tool(Tool::Select);
+        self.toast(format!("Match format: click markups to give them this {}'s look · Esc ends", a.kind_name().to_lowercase()));
+        self.selected = vec![a.id];
+        self.matching = Some(a);
+    }
+
+    /// Gives the markups `ids` the look picked up for Match format, as far as
+    /// each takes it (a line gets no fill, a shape no text size), as one undo step.
+    fn give_format(&mut self, ids: &[u64]) {
+        let Some(src) = self.matching.clone() else { return };
+        let ids: Vec<u64> = ids.iter().copied().filter(|&id| id != src.id && self.find(id).is_some_and(|a| !a.style.erase)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.snapshot();
+        for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
+            match_format(&src, a);
+        }
+        self.selected = ids;
+        self.changed();
+    }
+
     /// Turns or mirrors the selection about its middle (on each page it's on,
     /// separately), as one undo step.
     fn turn_selected(&mut self, how: Turn) {
@@ -3471,6 +3508,7 @@ impl App {
             self.toast(format!("Unfinished {what} dropped: its outline crossed itself"));
         }
         self.placing = None;
+        self.matching = None;
         self.queued_pictures.clear();
         self.picture_epoch += 1;
         self.tool = t;
@@ -3821,6 +3859,10 @@ impl App {
             ui.separator();
             ui.menu_button("Align", |ui| self.align_buttons(ui));
             ui.menu_button("Rotate and flip", |ui| self.turn_buttons(ui));
+            if ui.add(egui::Button::new("Match format").shortcut_text("Q")).on_hover_text("Then click other markups to give them this one's look").clicked() {
+                self.start_matching();
+                ui.close();
+            }
             ui.separator();
             let (flat, live) = self.selected.iter().filter_map(|&id| self.find(id)).fold((0, 0), |(f, l), a| if a.style.flat { (f + 1, l) } else { (f, l + 1) });
             if live > 0 && ui.button("Flatten").on_hover_text("Make it part of the sheet: drawn under the other markups, no longer picked on the sheet, erasable, and in snapshots (the PDF itself is still untouched)").clicked() {
@@ -4232,6 +4274,9 @@ impl App {
                 self.start_edit(id);
             }
         }
+        if pressed(Key::Q) {
+            self.start_matching();
+        }
         if pressed(Key::W) {
             self.fit_width();
         }
@@ -4302,7 +4347,9 @@ impl App {
             self.annots = before;
             cancelled = true;
         }
-        if self.find.open && !cancelled && self.placing.is_none() {
+        if !cancelled && self.matching.take().is_some() {
+            self.toast("Match format ended".into());
+        } else if self.find.open && !cancelled && self.placing.is_none() {
             // An open find bar goes first: its highlights are what's on top.
             self.close_find();
         } else if self.placing.take().is_some() {
@@ -4407,6 +4454,8 @@ impl App {
             ctx.set_cursor_icon(if matches!(self.drag, Drag::Pan) { CursorIcon::Grabbing } else { CursorIcon::Grab });
         } else if resp.hovered() && self.placing.is_some() {
             ctx.set_cursor_icon(CursorIcon::Crosshair);
+        } else if resp.hovered() && self.matching.is_some() {
+            ctx.set_cursor_icon(CursorIcon::Copy);
         } else if resp.hovered() {
             let icon = match self.tool {
                 Tool::Select => {
@@ -4443,6 +4492,10 @@ impl App {
         let p = self.screen_to_page(page, start);
         if self.placing.is_some() {
             self.drag = Drag::Place { page, start: p, cur: p };
+            return;
+        }
+        if self.matching.is_some() {
+            self.drag = Drag::Marquee { page, start: p, cur: p };
             return;
         }
         self.drag = match self.tool {
@@ -4555,6 +4608,10 @@ impl App {
             Drag::Marquee { page, start, cur } => {
                 let r = Rect::from_two_pos(start, cur);
                 let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && a.touches(r)).map(|a| a.id).collect();
+                if self.matching.is_some() {
+                    self.give_format(&hits);
+                    return;
+                }
                 for id in hits {
                     self.select_more(self.with_group(id, false));
                 }
@@ -4605,6 +4662,13 @@ impl App {
         }
         // The click that ends typing is otherwise swallowed.
         if was_editing {
+            return;
+        }
+        if self.matching.is_some() {
+            if let Some(id) = self.hit(page, p) {
+                let ids = self.with_group(id, mods.single);
+                self.give_format(&ids);
+            }
             return;
         }
         match self.tool {
@@ -8098,6 +8162,7 @@ impl App {
                     ("Right-click a markup", "Cut, copy, delete, stack order, flatten or unflatten, group"),
                     ("Flatten (right-click)", "Makes markups part of the sheet: drawn under the others, not picked, and erasable with the Erase tool (tool menu); Snapshot copies part of the sheet to the clipboard"),
                     ("Arrow sample beside the line type", "End of the selected callouts and arrows: arrow, open arrow, dot, open dot, dash, slash or none"),
+                    ("Q", "Match format: select a markup, press Q, then click (or drag a box round) markups to give them its color, line, fill, ends and text style; Esc ends"),
                     ("Ctrl+R / Ctrl+Shift+R", "Rotate the selected markups 90° clockwise / counterclockwise about their middle   ·   Ctrl+Shift+H / Ctrl+Shift+J flip them horizontally / vertically (Arrange ⏷ and right-click too)"),
                     ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
@@ -8424,6 +8489,39 @@ fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
     // Reaped in the background, so no zombie is left.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Gives `a` the look of `src` as far as it takes it: color and width, fill,
+/// line type and hatch, line ends, and a note's text size, formatting and alignment.
+fn match_format(src: &Annot, a: &mut Annot) {
+    a.color = src.color;
+    a.width = src.width;
+    if a.fillable() {
+        a.set_fill(src.effective_fill());
+    }
+    if a.takes_line_type() {
+        a.style.line = src.style.line.clone();
+    }
+    if a.hatchable() {
+        a.style.hatch = src.style.hatch.clone();
+    }
+    if a.takes_end() && src.takes_end() {
+        a.style.end = src.style.end;
+    }
+    let note = |k: &Kind| matches!(k, Kind::Callout { .. } | Kind::Text { .. });
+    if note(&a.kind) && note(&src.kind) {
+        let whole = src.style.whole();
+        let n = a.text().chars().count();
+        a.style.set_fmts(&vec![whole; n.max(1)]);
+        a.style.align = src.style.align;
+        a.style.valign = src.style.valign;
+        if let (Kind::Callout { size, .. } | Kind::Text { size, .. }, Some(s)) = (&mut a.kind, src.text_size()) {
+            *size = s;
+        }
+        a.fit_box_w();
+    } else if let (Kind::Measure { size, .. }, Kind::Measure { size: s, .. }) = (&mut a.kind, &src.kind) {
+        *size = *s;
+    }
 }
 
 /// Turning or mirroring the selected markups.
@@ -11836,5 +11934,32 @@ mod tests {
         app.set_tool(Tool::Rect);
         app.set_rgb([9, 9, 9]);
         assert_eq!(app.color(), [9, 9, 9]);
+    }
+
+    #[test]
+    fn match_format_gives_clicked_markups_the_look() {
+        let mut app = app();
+        let src = rect(&mut app, 10.0, 10.0);
+        let dst = rect(&mut app, 300.0, 300.0);
+        let line = app.add(0, Kind::Line { a: pos2(10.0, 500.0), b: pos2(200.0, 500.0) });
+        if let Some(a) = app.find_mut(src) {
+            a.color = COLORS[1].0;
+            a.width = 4.0;
+            a.style.fill = Some(Fill { color: COLORS[2].0, alpha: 100 });
+        }
+        app.selected = vec![src];
+        app.start_matching();
+        assert!(app.matching.is_some());
+        app.click(app.page_to_screen(0, pos2(300.0, 350.0)), false, Mods::default());
+        let d = app.find(dst).unwrap();
+        assert_eq!((d.color, d.width, d.style.fill), (COLORS[1].0, 4.0, Some(Fill { color: COLORS[2].0, alpha: 100 })));
+        // A line takes the color and width, not the fill; still matching until Esc.
+        app.click(app.page_to_screen(0, pos2(100.0, 500.0)), false, Mods::default());
+        let l = app.find(line).unwrap();
+        assert_eq!((l.color, l.width, l.style.fill), (COLORS[1].0, 4.0, None));
+        app.escape();
+        assert!(app.matching.is_none());
+        app.undo();
+        assert_eq!(app.find(line).unwrap().color, COLORS[0].0);
     }
 }
