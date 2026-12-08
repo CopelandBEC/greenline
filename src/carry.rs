@@ -382,7 +382,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                 if let (Kind::Callout { leaders: then, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
                     let mut kept = Vec::new();
                     for (p, (tip, was)) in leaders.iter().zip(then).enumerate() {
-                        let Some(d) = w.get(*pi, &part_name(&c.token, k, p + 1), nth) else { continue };
+                        let Some(d) = w.part(*pi, &name(&c.token, k), nth, &part_name(&c.token, k, p + 1)) else { continue };
                         kept.push(crate::native::tip(d, &m).filter(|t| (*t - *was).length() * m.scale() > 0.05).unwrap_or(*tip));
                     }
                     *leaders = kept;

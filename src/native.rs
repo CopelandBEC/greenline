@@ -288,7 +288,7 @@ fn load_light(bytes: &[u8]) -> lopdf::Result<lopdf::Document> {
 /// whatever app last had it: each one's dictionary by its page (from 0) and
 /// name, in the order they're on the page (a page copied there has its own).
 #[derive(Default)]
-pub struct Written(HashMap<(usize, String), Vec<Dictionary>>);
+pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>);
 
 impl Written {
     pub fn read(bytes: &[u8], prefix: &str) -> anyhow::Result<Written> {
@@ -297,6 +297,7 @@ impl Written {
         for (i, (_, page_id)) in doc.get_pages().into_iter().enumerate() {
             let Ok(annots) = doc.get_dictionary(page_id).and_then(|p| p.get_deref(b"Annots", &doc)).and_then(Object::as_array) else { continue };
             for a in annots {
+                let id = a.as_reference().ok();
                 let Ok(d) = (match a {
                     Object::Reference(id) => doc.get_dictionary(*id),
                     o => o.as_dict(),
@@ -304,7 +305,7 @@ impl Written {
                     continue;
                 };
                 let Some(nm) = d.get_deref(b"NM", &doc).ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
-                out.0.entry((i, nm)).or_default().push(resolved(d, &doc));
+                out.0.entry((i, nm)).or_default().push((id, resolved(d, &doc)));
             }
         }
         Ok(out)
@@ -312,7 +313,21 @@ impl Written {
 
     /// The `nth` annotation named `name` on page `page` (its values all in it, none by reference).
     pub fn get(&self, page: usize, name: &str, nth: usize) -> Option<&Dictionary> {
-        self.0.get(&(page, name.to_string()))?.get(nth)
+        self.0.get(&(page, name.to_string()))?.get(nth).map(|(_, d)| d)
+    }
+
+    /// The annotation named `name` on page `page` that is part of the `nth`
+    /// named `first` there (`parts`): the one whose `/IRT` is it, as a copy's
+    /// parts stay together however a page's annotations were ordered since,
+    /// else the `nth` of them.
+    pub fn part(&self, page: usize, first: &str, nth: usize, name: &str) -> Option<&Dictionary> {
+        let parts = self.0.get(&(page, name.to_string()))?;
+        let to = self.0.get(&(page, first.to_string())).and_then(|v| v.get(nth)).and_then(|(id, _)| *id);
+        let replying = |d: &Dictionary| d.get(b"IRT").ok().and_then(|o| o.as_reference().ok());
+        match to {
+            Some(to) if parts.iter().any(|(_, d)| replying(d).is_some()) => parts.iter().find(|(_, d)| replying(d) == Some(to)).map(|(_, d)| d),
+            _ => parts.get(nth).map(|(_, d)| d),
+        }
     }
 }
 
@@ -385,13 +400,13 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         let (then, now_) = (strokes(was).unwrap_or_default(), strokes(now).unwrap_or_default());
         then.len() != now_.len() || then.iter().zip(&now_).any(|(x, y)| differs(Some(x.clone()), Some(y.clone()), 0.05))
     };
-    // Where its points are kept (shapes and notes are placed by their rectangles, less `/RD`).
+    // Whether it was placed there by its keys (else it goes along with its annotation's `/Rect`).
     let by_points = match a.kind {
-        Kind::Arrow { .. } | Kind::Line { .. } => Some(changed("L")),
-        Kind::Highlight { .. } => Some(changed("QuadPoints")),
-        Kind::Poly { .. } => Some(changed("Vertices")),
-        Kind::Pen { .. } => Some(ink_changed()),
-        Kind::Measure { .. } => Some(changed(if now.has(b"L") { "L" } else { "Vertices" })),
+        Kind::Arrow { .. } | Kind::Line { .. } => changed("L"),
+        Kind::Highlight { .. } => changed("QuadPoints"),
+        Kind::Poly { .. } => changed("Vertices"),
+        Kind::Pen { .. } => ink_changed(),
+        Kind::Measure { .. } => changed(if now.has(b"L") { "L" } else { "Vertices" }),
         // A callout's leader (`/CL`) runs from its tip to its box: unchanged
         // while its box went elsewhere the same size, it was moved by
         // `/Rect` alone. (A box resized there leaves its tip where it was.)
@@ -400,11 +415,16 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                 let i = inner_rect(d, &r);
                 vec![i[2] - i[0], i[3] - i[1]]
             });
-            Some(changed("CL") || differs(size(was), size(now), 0.05))
+            changed("CL") || differs(size(was), size(now), 0.05)
         }
-        _ => None,
+        // Placed by its rectangle less `/RD`: as written, it goes along with
+        // its annotation (on a page cropped there since, say).
+        _ => {
+            let inner = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| inner_rect(d, &r).to_vec());
+            differs(inner(was), inner(now), 0.05)
+        }
     };
-    if by_points == Some(false) {
+    if !by_points {
         a.translate_whole(moved);
     }
     let mut more = Vec::new();
@@ -1175,6 +1195,37 @@ mod tests {
 
     fn annot(kind: Kind) -> Annot {
         Annot { id: 1, page: 0, color: [0, 88, 220], width: 2.0, kind, wrap_w: None, group: None, style: Style::default() }
+    }
+
+    /// A callout copied on its page: each copy's leader is found by its
+    /// `/IRT`, whatever order the page's annotations were saved in.
+    #[test]
+    fn parts_find_their_callout() {
+        use lopdf::{dictionary, Document};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let page = doc.new_object_id();
+        let named = |nm: &str, x: f32| dictionary! { "Type" => "Annot", "Subtype" => "FreeText", "NM" => Object::string_literal(nm), "Rect" => vec![x.into(), 0.into(), (x + 10.0).into(), 10.into()] };
+        let first = doc.add_object(named("g:t:0", 0.0));
+        let copy = doc.add_object(named("g:t:0", 100.0));
+        let mut part = |x: f32, to| {
+            let mut d = named("g:t:0.1", x);
+            d.set("IRT", Object::Reference(to));
+            doc.add_object(d)
+        };
+        // The copy's leader first.
+        let (for_copy, for_first) = (part(100.0, copy), part(0.0, first));
+        let annots: Vec<Object> = [first, copy, for_copy, for_first].into_iter().map(Object::Reference).collect();
+        doc.objects.insert(page, Object::Dictionary(dictionary! { "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()], "Annots" => annots }));
+        doc.objects.insert(pages, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let w = Written::read(&bytes, "g:t:").unwrap();
+        let x = |d: Option<&Dictionary>| nums(d.unwrap(), "Rect").unwrap()[0];
+        assert_eq!(x(w.part(0, "g:t:0", 0, "g:t:0.1")), 0.0);
+        assert_eq!(x(w.part(0, "g:t:0", 1, "g:t:0.1")), 100.0);
     }
 
     fn with_line(lt: LineType) -> Annot {
