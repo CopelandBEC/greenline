@@ -1795,6 +1795,8 @@ pub(crate) mod tests {
         annots.push(annot(0, Kind::Pen { pts: vec![pos2(30.0, 500.0), pos2(60.0, 520.0), pos2(90.0, 505.0)] }));
         annots.push(annot(1, Kind::Text { pos: pos2(40.0, 60.0), box_w: 220.0, text: "Turned".into(), size: 12.0 }));
         annots.push(annot(1, Kind::Rect { rect: r(300.0, 200.0, 80.0, 50.0) }));
+        annots.push(annot(1, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 520.0)] }));
+        annots.push(annot(1, Kind::Arrow { a: pos2(20.0, 20.0), b: pos2(120.0, 40.0) }));
         export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
         let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried markups").annots;
 
@@ -1882,6 +1884,14 @@ pub(crate) mod tests {
             d.set("Rect", real(&ms[1].rect(r(50.0, 60.0, 200.0, 80.0))));
             d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
         });
+        // Moved by its rectangle alone, as PDFium moves an annotation: all of it goes along.
+        edit(1, ":13", &|d| {
+            let r: Vec<f32> = d.get(b"Rect").unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect();
+            let q = ms[1].map(pos2(30.0, 0.0)) - ms[1].map(pos2(0.0, 0.0));
+            d.set("Rect", real(&[r[0] + q.x, r[1] + q.y, r[2] + q.x, r[3] + q.y]));
+        });
+        // Its ends taken away (no `/LE`: none).
+        edit(1, ":14", &|d| { d.remove(b"LE"); });
         // A leader taken away.
         let page0 = pages[&1];
         lo.get_object_mut(page0).unwrap().as_dict_mut().unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().retain(|o| o.as_reference().ok() != Some(first_leader));
@@ -1917,6 +1927,10 @@ pub(crate) mod tests {
         assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
         assert_eq!(back[12].color, [255, 0, 0], "CMYK red");
         assert!(same(&back[13], &annots[12]));
+        let mut whole = annots[13].clone();
+        whole.translate_whole(egui::vec2(30.0, 0.0));
+        assert!(same(&back[14], &whole), "{:?}", back[14].kind);
+        assert!(matches!(back[15].kind, Kind::Line { .. }), "an arrow without ends is a line");
     }
 
     /// A 2.2 export (each markup one stamp, a callout's extra leaders and

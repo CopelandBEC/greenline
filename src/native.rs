@@ -303,7 +303,7 @@ impl Written {
                 }) else {
                     continue;
                 };
-                let Some(nm) = d.get(b"NM").ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
+                let Some(nm) = d.get_deref(b"NM", &doc).ok().and_then(|o| lopdf::decode_text_string(o).ok()).filter(|n| n.starts_with(prefix)) else { continue };
                 out.0.entry((i, nm)).or_default().push(resolved(d, &doc));
             }
         }
@@ -391,6 +391,9 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         Kind::Poly { .. } => Some(changed("Vertices")),
         Kind::Pen { .. } => Some(ink_changed()),
         Kind::Measure { .. } => Some(changed(if now.has(b"L") { "L" } else { "Vertices" })),
+        // A callout's leader (`/CL`) runs from its tip to its box: unchanged
+        // while its box went elsewhere, it was moved by `/Rect` alone.
+        Kind::Callout { .. } => Some(changed("CL")),
         _ => None,
     };
     if by_points == Some(false) {
@@ -438,7 +441,8 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                 }
             }
             // Its ends: a head at either end makes it an arrow (pointing there), none a line.
-            let ends = |d: &Dictionary| d.get(b"LE").and_then(Object::as_array).ok().map(|v| v.iter().map(|o| o.as_name().map(<[u8]>::to_vec).unwrap_or_default()).collect::<Vec<_>>());
+            // (None: no ends, as the PDF has it without `/LE`.)
+            let ends = |d: &Dictionary| Some(d.get(b"LE").and_then(Object::as_array).ok().map_or(vec![b"None".to_vec(); 2], |v| v.iter().map(|o| o.as_name().map(<[u8]>::to_vec).unwrap_or_default()).collect::<Vec<_>>()));
             // (A filled end made hollow there keeps its name and loses its `/IC`.)
             let edited = ends(now) != ends(was) || now.has(b"IC") != was.has(b"IC");
             if let Some(le) = ends(now).filter(|le| le.len() == 2 && edited) {
@@ -572,11 +576,9 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
         }
     }
     // A callout's arrowhead (`/LE`, a name; filled with an `/IC`).
-    let le = |d: &Dictionary| d.get(b"LE").and_then(Object::as_name).map(<[u8]>::to_vec).ok();
-    if matches!(a.kind, Kind::Callout { .. }) && (le(was) != le(now) || was.has(b"IC") != now.has(b"IC")) {
-        if let Some(e) = le(now) {
-            a.style.end = end_from(&e, now.has(b"IC"));
-        }
+    let le = |d: &Dictionary| d.get(b"LE").and_then(Object::as_name).map_or(b"None".to_vec(), <[u8]>::to_vec);
+    if matches!(a.kind, Kind::Callout { .. }) && was.has(b"CL") && now.has(b"CL") && (le(was) != le(now) || was.has(b"IC") != now.has(b"IC")) {
+        a.style.end = end_from(&le(now), now.has(b"IC"));
     }
     let middle = a.text_box().map(|r| r.center());
     if let Kind::Callout { anchor, .. } = &mut a.kind {
@@ -639,7 +641,9 @@ fn line_type_like(a: &Annot, d: &[f32]) -> crate::patterns::LineType {
             }
         }
     }
-    let comps = d.chunks(2).flat_map(|p| [Comp::Dash(p[0]), Comp::Space(*p.get(1).unwrap_or(&p[0]))]).collect();
+    // An odd number of dashes carries on and off into the next round: twice round makes pairs.
+    let twice: Vec<f32> = if d.len() % 2 == 1 { d.iter().chain(d).copied().collect() } else { d.to_vec() };
+    let comps = twice.chunks(2).flat_map(|p| [Comp::Dash(p[0]), Comp::Space(p[1])]).collect();
     crate::patterns::LineType { name: "Dashed (Revu)".into(), scale_with_width: false, lines: vec![crate::patterns::LinePattern { offset: 0.0, comps }] }
 }
 
@@ -1077,6 +1081,14 @@ mod tests {
         // Together they draw what the callout does.
         let count = |v: &[Annot]| v.iter().map(|a| a.prims().len()).sum::<usize>();
         assert_eq!(count(&p), three.prims().len());
+    }
+
+    #[test]
+    fn dashes_read_back() {
+        let a = annot(Kind::Line { a: pos2(0.0, 0.0), b: pos2(50.0, 0.0) });
+        assert_eq!(line_type_like(&a, &[12.0, 7.0]).name, "Dashed", "Greenline's own, at its width");
+        let odd = line_type_like(&a, &[3.0, 2.0, 1.0]);
+        assert_eq!(odd.lines[0].comps, [Comp::Dash(3.0), Comp::Space(2.0), Comp::Dash(1.0), Comp::Space(3.0), Comp::Dash(2.0), Comp::Space(1.0)], "on and off carry on round");
     }
 
     #[test]
