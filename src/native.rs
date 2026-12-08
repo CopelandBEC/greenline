@@ -7,8 +7,8 @@
 //! Greenline does. Once the file is saved, `finish` turns each of those stamps
 //! into the native annotation `describe` says (a FreeText for a note, a Line
 //! for an arrow, a Square for a rectangle or cloud, a Circle, a Highlight, a
-//! PolyLine or Polygon, Ink for pen), keeping its appearance, and names it
-//! for `carry`. The keys
+//! PolyLine or Polygon, Ink for pen, a measurement Revu's own with its
+//! scale), keeping its appearance, and names it for `carry`. The keys
 //! describe the look faithfully (color, width, dashes, fill, font and size),
 //! since Revu redraws an annotation from them once it's edited. What has no
 //! key (a hatch, the symbols along a line, a translucent fill, text set in
@@ -20,12 +20,17 @@
 //! changed annotations to the file PDFium wrote, as an incremental update,
 //! leaving every byte PDFium wrote as it was (encrypted again if the file is).
 //!
+//! Opened in Greenline again, what was edited there comes back (`revise`):
+//! each key that no longer says what Greenline wrote (`exported`) is taken
+//! in, as read from the file (`Written`).
+//!
 //! Revu gives a callout one leader. A callout with more is exported in parts
 //! (`parts`): the callout with its first leader, and an arrow for each of the
 //! others, grouped with it (`/IRT`, `/RT /Group`) so they move together.
 
 use crate::annot::{Annot, End, Fmt, HAlign, Kind, Style};
 use crate::patterns::Comp;
+use crate::measure::Scale;
 use crate::render::ViewToUser;
 use egui::Pos2;
 use lopdf::{Dictionary, Object, ObjectId, StringFormat};
@@ -68,11 +73,22 @@ pub fn parts(a: &Annot) -> Vec<Annot> {
     std::iter::once(first).chain(leaders.iter().map(|&tip| arrow(tip))).collect()
 }
 
+/// The page a markup is described on.
+#[derive(Clone, Copy)]
+pub struct On<'a> {
+    /// View points to its PDF user space.
+    pub m: &'a ViewToUser,
+    /// Its turn (`/Rotate`), degrees.
+    pub rotate: u16,
+    /// The drawing scales (all pages'): a measurement carries its own.
+    pub scales: &'a [Scale],
+}
+
 /// The native annotation `a` (one of `parts`) becomes: its `/Subtype` and the
-/// keys that describe it, in the PDF user space `m` maps to, on a page turned
-/// `rotate` degrees, its stamp taking `at` ([left, bottom, right, top]).
-/// `None`: it stays a stamp.
-pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, at: [f32; 4]) -> Option<Dictionary> {
+/// keys that describe it, on page `on`, its stamp taking `at` ([left, bottom,
+/// right, top]). `None`: it stays a stamp.
+pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
+    let (m, rotate) = (on.m, on.rotate);
     let k = m.scale();
     let mut d = Dictionary::new();
     match &a.kind {
@@ -185,10 +201,103 @@ pub fn describe(a: &Annot, m: &ViewToUser, rotate: u16, at: [f32; 4]) -> Option<
             d.set("C", color(a.color));
             d.set("BS", border_style(a, a.width * k, k));
         }
+        Kind::Measure { pts, area, value, .. } if pts.len() >= 2 => {
+            // A length along two points is a dimension line, its ticks butt
+            // ends; along more, a dimensioned polyline; an area, a polygon.
+            let (subtype, it) = match (*area, pts.len()) {
+                (true, _) => ("Polygon", "PolygonDimension"),
+                (false, 2) => ("Line", "LineDimension"),
+                _ => ("PolyLine", "PolyLineDimension"),
+            };
+            d.set("Subtype", name(subtype));
+            d.set("Subj", string(if *area { "Area Measurement" } else { "Length Measurement" }));
+            d.set("C", color(a.color));
+            d.set("BS", border_style(a, a.width * k, k));
+            let user: Vec<Pos2> = pts.iter().map(|p| m.map(*p)).collect();
+            match subtype {
+                "Line" => {
+                    d.set("L", points(&user));
+                    d.set("LE", vec![name("Butt"), name("Butt")]);
+                    // Its value on the line, as Greenline sets it.
+                    d.set("Cap", true);
+                    d.set("CP", name("Inline"));
+                }
+                "PolyLine" => {
+                    d.set("Vertices", points(&user));
+                    d.set("LE", vec![name("None"), name("None")]);
+                }
+                _ => {
+                    d.set("Vertices", points(&user));
+                    interior(&mut d, a);
+                }
+            }
+            d.set("IT", name(it));
+            // Its scale, so Revu measures it again as it's edited (none: a plain line or shape).
+            if let Some(s) = crate::measure::scale_for(on.scales, a.page, pts) {
+                d.set("Measure", measure(s, k, crate::measure::Units::of(value).unwrap_or_default()));
+            }
+        }
         _ => return None,
     }
     Some(d)
 }
+
+/// A measure dictionary (`/Measure`, `/Subtype /RL`) for scale `s` at `k` PDF
+/// points per view point: lengths in feet and inches to 1/8" and areas in
+/// square feet, or metres and square metres, as Greenline shows them.
+pub fn measure(s: &Scale, k: f32, units: crate::measure::Units) -> Dictionary {
+    let format = |unit: &str, c: f64, f: &str, d: i64| {
+        let mut n = Dictionary::new();
+        n.set("Type", name("NumberFormat"));
+        n.set("U", string(unit));
+        n.set("C", Object::Real(c));
+        n.set("F", name(f));
+        n.set("D", d);
+        Object::Dictionary(n)
+    };
+    // Real inches per PDF point.
+    let per = s.per_pt / k as f64;
+    let mut md = Dictionary::new();
+    md.set("Type", name("Measure"));
+    md.set("Subtype", name("RL"));
+    md.set("R", string(&s.label));
+    match units {
+        crate::measure::Units::Imperial => {
+            md.set("X", vec![format("ft", per / 12.0, "D", 100)]);
+            md.set("D", vec![format("ft", 1.0, "T", 1), format("in", 12.0, "F", 8)]);
+            md.set("A", vec![format("sq ft", 1.0, "D", 100)]);
+        }
+        crate::measure::Units::Metric => {
+            md.set("X", vec![format("m", per * 0.0254, "D", 1000)]);
+            md.set("D", vec![format("m", 1.0, "D", 1000)]);
+            md.set("A", vec![format("sq m", 1.0, "D", 100)]);
+        }
+    }
+    md
+}
+
+/// Page `on`'s viewports (`/VP`) for its scales: the page's own over all of
+/// it, then each region's (a viewer takes the last that holds a point), so
+/// what's measured there in Revu or Acrobat is measured to Greenline's scale.
+/// `page` is the page as shown (view points); `units` as its measurements show.
+pub fn viewports(on: &On, page: usize, shown: egui::Rect, units: crate::measure::Units) -> Vec<Dictionary> {
+    let k = on.m.scale();
+    let mut ours: Vec<&Scale> = on.scales.iter().filter(|s| s.page == page).collect();
+    ours.sort_by(|a, b| b.region.map_or(f32::INFINITY, |r| r.area()).total_cmp(&a.region.map_or(f32::INFINITY, |r| r.area())));
+    ours.into_iter()
+        .map(|s| {
+            let mut vp = Dictionary::new();
+            vp.set("Type", name("Viewport"));
+            vp.set("BBox", on.m.rect(s.region.unwrap_or(shown)).into_iter().map(real).collect::<Vec<_>>());
+            vp.set("Name", string(&format!("{VIEWPORT}{}", s.label)));
+            vp.set("Measure", measure(s, k, units));
+            vp
+        })
+        .collect()
+}
+
+/// Greenline's viewports are named this, then their scale (an export of an export replaces them).
+const VIEWPORT: &str = "Greenline: ";
 
 /// A closed shape's fill (`/IC`), when it's opaque: Revu keeps a fill's
 /// opacity in no standard key (`/CA` fades the outline too), so a
@@ -213,8 +322,10 @@ fn cloudy(rect: egui::Rect) -> Dictionary {
 /// a copy of the PDF at `src` written to `out`: for each `(page, finishes)`,
 /// the page's last `finishes.len()` annotations, in order. Each becomes an
 /// object of its own (PDFium writes them into the page), with its page in
-/// `/P`. The changes are appended to the file as it is (an incremental update).
-pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow::Result<()> {
+/// `/P`. Each page in `viewports` gets those (`viewports`), in place of any
+/// an earlier export gave it. The changes are appended to the file as it is
+/// (an incremental update).
+pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports: &[(usize, Vec<Dictionary>)]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
     let prev = load_light(&bytes).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
     let page_ids = prev.get_pages();
@@ -266,6 +377,26 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)]) -> anyhow:
             *entry = Object::Reference(id);
         }
         *annots_in(&mut doc.new_document, holder_id, holder.is_none())? = entries;
+    }
+    for (pi, ours) in viewports {
+        let page_id = *page_ids.get(&(*pi as u32 + 1)).ok_or_else(|| anyhow::anyhow!("no page {}", pi + 1))?;
+        let prev = doc.get_prev_documents();
+        let theirs: Vec<Object> = match prev.get_dictionary(page_id)?.get(b"VP") {
+            Ok(Object::Reference(id)) => prev.get_object(*id)?.as_array()?.clone(),
+            Ok(Object::Array(v)) => v.clone(),
+            _ => Vec::new(),
+        };
+        let earlier = |o: &Object| {
+            let d = match o {
+                Object::Reference(id) => prev.get_dictionary(*id).ok(),
+                o => o.as_dict().ok(),
+            };
+            d.and_then(|d| lopdf::decode_text_string(d.get(b"Name").ok()?).ok()).is_some_and(|n| n.starts_with(VIEWPORT))
+        };
+        let mut vp: Vec<Object> = theirs.into_iter().filter(|o| !earlier(o)).collect();
+        vp.extend(ours.iter().cloned().map(Object::Dictionary));
+        doc.opt_clone_object_to_new_document(page_id)?;
+        doc.new_document.get_object_mut(page_id)?.as_dict_mut()?.set("VP", vp);
     }
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
     doc.save_to(&mut w)?;
@@ -365,10 +496,10 @@ impl Written {
 
 /// What `finish` wrote for markup `a` (its first part, of `parts`), with its
 /// `/Rect`: what its annotation said before any other app had it.
-pub fn exported(a: &Annot, m: &ViewToUser, rotate: u16) -> Option<Dictionary> {
+pub fn exported(a: &Annot, on: &On) -> Option<Dictionary> {
     let first = parts(a).swap_remove(0);
-    let at = stamp_rect(&first, m);
-    let mut d = describe(&first, m, rotate, at)?;
+    let at = stamp_rect(&first, on.m);
+    let mut d = describe(&first, on, at)?;
     d.set("Rect", at.into_iter().map(real).collect::<Vec<_>>());
     Some(d)
 }
@@ -576,6 +707,14 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                         *rect = first;
                     }
                     more = it.map(|r| Annot { kind: Kind::Highlight { rect: r }, ..a.clone() }).collect();
+                }
+            }
+        }
+        Kind::Measure { pts, .. } => {
+            let key = if now.has(b"L") { "L" } else { "Vertices" };
+            if changed(key) {
+                if let Some(v) = nums(now, key).map(|v| view(&v)).filter(|v| v.len() >= 2) {
+                    *pts = v;
                 }
             }
         }

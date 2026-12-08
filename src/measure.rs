@@ -47,6 +47,20 @@ pub enum Units {
     Metric,
 }
 
+impl Units {
+    /// The units a measurement's value text (`value_text`) is in, if it says.
+    pub fn of(value: &str) -> Option<Units> {
+        let v = value.trim_end();
+        if v.ends_with(" mm") || v.ends_with(" m") || v.ends_with(" m²") {
+            Some(Units::Metric)
+        } else if v.ends_with('"') || v.ends_with(" sf") {
+            Some(Units::Imperial)
+        } else {
+            None
+        }
+    }
+}
+
 /// Common drawing scales: label and real length per paper length.
 pub const PRESETS: &[(&str, f64)] = &[
     ("1/16\" = 1'-0\"", 192.0),
