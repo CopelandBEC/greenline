@@ -59,6 +59,16 @@ impl Units {
             None
         }
     }
+
+    /// The units a scale was set in, if its label says: a metric ratio
+    /// (`1:50`), or a calibration's length (`Calibrated: 3.200 m (≈ 1:50)`).
+    pub fn of_scale(label: &str) -> Option<Units> {
+        if label.starts_with("1:") {
+            return Some(Units::Metric);
+        }
+        let length = label.strip_prefix("Calibrated:")?;
+        Units::of(length.split(" (").next().unwrap_or(length))
+    }
 }
 
 /// Common drawing scales: label and real length per paper length.

@@ -201,7 +201,7 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
             d.set("C", color(a.color));
             d.set("BS", border_style(a, a.width * k, k));
         }
-        Kind::Measure { pts, area, value, .. } if pts.len() >= 2 => {
+        Kind::Measure { pts, area, value, size, .. } if pts.len() >= 2 => {
             // A length along two points is a dimension line, its ticks butt
             // ends; along more, a dimensioned polyline; an area, a polygon.
             let (subtype, it) = match (*area, pts.len()) {
@@ -232,6 +232,9 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
                 }
             }
             d.set("IT", name(it));
+            // Its value's text, as Greenline sets it.
+            let (r, g, b) = unit(a.color);
+            d.set("DA", string(&format!("/Helv {} Tf {} {} {} rg", num(size * k), num(r), num(g), num(b))));
             // Its scale, so Revu measures it again as it's edited (none: a plain line or shape).
             if let Some(s) = crate::measure::scale_for(on.scales, a.page, pts) {
                 d.set("Measure", measure(s, k, crate::measure::Units::of(value).unwrap_or_default()));
@@ -1488,6 +1491,16 @@ mod tests {
         // A viewer takes the last that holds a point; Greenline the smallest, the first of two alike.
         assert_eq!(names, ["Greenline: Page", "Greenline: B", "Greenline: A"]);
         assert_eq!(crate::measure::scale_at(&scales, 0, pos2(50.0, 50.0)).unwrap().label, "A");
+    }
+
+    #[test]
+    fn units_scales_were_set_in() {
+        use crate::measure::Units;
+        assert_eq!(Units::of_scale("Calibrated: 3.200 m (≈ 1:50)"), Some(Units::Metric));
+        assert_eq!(Units::of_scale("Calibrated: 850 mm"), Some(Units::Metric));
+        assert_eq!(Units::of_scale("Calibrated: 12'-0\" (≈ 1/4\" = 1'-0\")"), Some(Units::Imperial));
+        assert_eq!(Units::of_scale("1:100"), Some(Units::Metric));
+        assert_eq!(Units::of_scale("1/4\" = 1'-0\""), None);
     }
 
     #[test]

@@ -1163,7 +1163,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     let mut viewports = Vec::new();
     if mode == ExportMode::Editable {
         let units = annots.iter().find_map(|a| if let crate::annot::Kind::Measure { value, .. } = &a.kind { crate::measure::Units::of(value) } else { None });
-        let units = units.unwrap_or(if scales.iter().any(|s| s.label.starts_with("1:")) { crate::measure::Units::Metric } else { crate::measure::Units::Imperial });
+        let units = units.or_else(|| scales.iter().find_map(|s| crate::measure::Units::of_scale(&s.label))).unwrap_or_default();
         // The document's own pages, and any with scales: a page inserted from another export keeps that one's.
         let scaled: std::collections::HashSet<usize> = scales.iter().map(|s| s.page).collect();
         for pi in (0..n as usize).filter(|&p| from_source(p) || scaled.contains(&p)) {
@@ -2151,6 +2151,7 @@ pub(crate) mod tests {
         let dicts: Vec<&lopdf::Dictionary> = page.get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
         assert_eq!(dicts.iter().map(|d| (name(d, "Subtype"), name(d, "IT"))).collect::<Vec<_>>(), [("Line".into(), "LineDimension".into()), ("PolyLine".into(), "PolyLineDimension".into()), ("Polygon".into(), "PolygonDimension".into()), ("Line".into(), "LineDimension".into())]);
         assert_eq!(text(dicts[0], "Contents"), "8'-0\"");
+        assert_eq!(text(dicts[0], "DA"), "/Helv 10 Tf 1 0 0 rg", "its value's size and color");
         for d in &dicts[..2] {
             assert_eq!(d.get(b"LE").unwrap().as_array().unwrap().iter().map(|o| o.as_name().unwrap().to_vec()).collect::<Vec<_>>(), [b"Butt".to_vec(), b"Butt".to_vec()], "ticks at both ends");
         }
