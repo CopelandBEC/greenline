@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::proposals::{self, Proposals};
-use crate::quickbar::Action;
+use crate::quickbar::{Action, Dock};
 use crate::render::{ExportMode, Layer, Req, Resp, Worker};
 use crate::sidecar;
 use crate::stamps;
@@ -675,8 +675,14 @@ pub struct App {
     edit_needs_focus: bool,
     goto: Option<String>,
     show_help: bool,
-    /// The window for picking "My toolbar" buttons.
+    /// The window for picking the tool panel's buttons.
     customize_bar: bool,
+    /// The tool panel's grip is being dragged (to dock it or float it elsewhere).
+    tool_drag: bool,
+    /// The command finder (Ctrl+K), while open.
+    palette: Option<Palette>,
+    /// A paste asked for from a menu (in place?, where): the clipboard comes as an event.
+    paste_req: Option<(bool, Option<Pos2>)>,
     /// Pages' characters and their boxes (document generation, page), for highlighting text.
     page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
     chars_asked: HashSet<(u64, usize)>,
@@ -752,6 +758,16 @@ pub struct App {
     ask: Option<Pick>,
     /// The open dialog's answer (no paths if cancelled).
     dialog: Option<mpsc::Receiver<(Pick, Vec<PathBuf>)>>,
+}
+
+/// How near an edge of the window the tool panel's grip must be let go to dock there.
+const DOCK_REACH: f32 = 64.0;
+
+/// The command finder: what's typed, and the row picked.
+#[derive(Default)]
+struct Palette {
+    query: String,
+    pick: usize,
 }
 
 impl App {
@@ -881,6 +897,9 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            tool_drag: false,
+            palette: None,
+            paste_req: None,
             page_chars: HashMap::new(),
             chars_asked: HashSet::new(),
             text_hl: None,
@@ -3975,6 +3994,12 @@ impl App {
     /// Right-click on a markup: it's selected (unless it already is) and a menu
     /// of what can be done with the selection opens. Right-dragging still pans.
     fn markup_menu(&mut self, resp: &egui::Response) {
+        if resp.secondary_clicked() {
+            // Where the menu opened, for pasting there.
+            if let Some(p) = resp.interact_pointer_pos() {
+                resp.ctx.memory_mut(|m| m.data.insert_temp(egui::Id::new("greenline-menu-at"), p));
+            }
+        }
         if resp.secondary_clicked() && self.tool == Tool::Select && self.editing.is_none() {
             let hit = resp.interact_pointer_pos().and_then(|s| self.markup_page_at(s).and_then(|pg| self.hit(pg, self.screen_to_page(pg, s))));
             match hit {
@@ -3984,11 +4009,36 @@ impl App {
             }
         }
         egui::Popup::context_menu(resp).show(|ui| {
+            let ctx = ui.ctx().clone();
+            // On the sheet with nothing picked: paste, select, and the way to every command.
             if self.selected.is_empty() {
-                ui.close();
+                if self.tool != Tool::Select || self.pages.is_empty() {
+                    ui.close();
+                    return;
+                }
+                let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::new("greenline-menu-at")));
+                if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Markups copied (here, or in another tab), or text from another program as a note").clicked() {
+                    self.paste_req = Some((false, at));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Paste in place").shortcut_text("Ctrl+Shift+V")).on_hover_text("The markups copied, where they were copied from").clicked() {
+                    self.paste_req = Some((true, at));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Select all on this page").shortcut_text("Ctrl+A")).clicked() {
+                    let page = self.current_page();
+                    self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Find a command…").shortcut_text("Ctrl+K")).clicked() {
+                    self.palette = Some(Palette::default());
+                    ui.close();
+                }
                 return;
             }
-            let ctx = ui.ctx().clone();
             if ui.add(egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
                 self.copy_selection(&ctx, true);
                 ui.close();
@@ -4252,7 +4302,12 @@ impl App {
                     // Ctrl+Shift+V: in place, where they were copied from.
                     egui::Event::Paste(text) => {
                         self.v_key.1 = true;
-                        if ctx.input(|i| i.modifiers.shift) {
+                        // Asked for from the right-click menu: in place or not, where it was opened.
+                        let (in_place, at) = match self.paste_req.take() {
+                            Some((in_place, menu_at)) => (in_place, menu_at.or(at)),
+                            None => (ctx.input(|i| i.modifiers.shift), at),
+                        };
+                        if in_place {
                             self.paste_in_place(text, at);
                         } else {
                             self.paste(text, at);
@@ -4304,10 +4359,15 @@ impl App {
             if pressed(Key::J) && shift {
                 self.turn_selected(Turn::FlipVertical);
             }
-            if pressed(Key::D) && !self.selected.is_empty() {
-                let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
-                let copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
-                self.add_copies(copies, None, d);
+            if pressed(Key::D) {
+                self.duplicate_selected();
+            }
+            if pressed(Key::K) {
+                self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+            }
+            if pressed(Key::T) && shift {
+                let on = !self.tool_panel_on();
+                self.set_tool_panel(on);
             }
             if pressed(Key::A) && self.overview {
                 self.page_sel = (0..self.pages.len()).collect();
@@ -6046,6 +6106,7 @@ impl App {
             Action::Area => Tool::Area,
             Action::Erase => Tool::Erase,
             Action::Snapshot => Tool::Snapshot,
+            Action::Dimension => Tool::Dimension,
             _ => return None,
         })
     }
@@ -6058,6 +6119,12 @@ impl App {
             Action::Split => self.other.is_some(),
             Action::Overview => self.overview,
             Action::Find => self.find.open,
+            Action::Pages => self.show_sidebar,
+            Action::Markups => self.show_markups,
+            Action::Review => self.show_review,
+            Action::Help => self.show_help,
+            Action::Commands => self.palette.is_some(),
+            Action::MatchFormat => self.matching.is_some(),
             _ => Self::action_tool(a).is_some_and(|t| t == self.tool),
         }
     }
@@ -6070,6 +6137,10 @@ impl App {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
             Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete => sel,
+            Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
+            Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
+            Action::ExportEditable => self.path.is_some(),
             Action::InsertPage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
             Action::DeletePage => pages && self.pages.len() > 1,
             Action::Export => self.path.is_some(),
@@ -6123,46 +6194,311 @@ impl App {
                 self.find.focus = true;
             }
             Action::Export => self.export(ExportMode::Flatten, false),
+            Action::ExportEditable => self.export(ExportMode::Editable, false),
+            Action::MatchFormat => {
+                if self.matching.is_some() {
+                    self.matching = None;
+                } else {
+                    self.start_matching();
+                }
+            }
+            Action::TurnClockwise => self.turn_selected(Turn::Clockwise),
+            Action::TurnCounterclockwise => self.turn_selected(Turn::Counterclockwise),
+            Action::FlipHorizontal => self.turn_selected(Turn::FlipHorizontal),
+            Action::FlipVertical => self.turn_selected(Turn::FlipVertical),
+            Action::Duplicate => self.duplicate_selected(),
+            Action::Delete => self.delete_selected(),
+            Action::Pages => self.show_sidebar = !self.show_sidebar,
+            Action::Markups => self.toggle_right_panel(false),
+            Action::Review => self.show_review = !self.show_review,
+            Action::Open => self.ask = Some(Pick::Open),
+            Action::New => {
+                self.new_doc.get_or_insert_with(NewDoc::default);
+            }
+            Action::Commands => self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) },
+            Action::Help => self.show_help = !self.show_help,
             _ => {}
         }
     }
 
-    /// The row of buttons picked in "My toolbar…".
-    fn quick_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for a in self.prefs.toolbar.clone() {
-                if matches!(a, Action::Undo | Action::InsertPage | Action::Split | Action::Erase | Action::Flatten) {
-                    ui.separator();
-                }
-                let b = egui::Button::selectable(self.action_on(a), egui::RichText::new(a.icon()).size(16.0)).min_size(vec2(28.0, 26.0));
-                if ui.add_enabled(self.action_enabled(a), b).on_hover_text(a.name()).on_disabled_hover_text(a.name()).clicked() {
-                    self.run_action(a);
-                }
-            }
-            ui.separator();
-            if ui.small_button("✏").on_hover_text("Change this toolbar").clicked() {
-                self.customize_bar = true;
-            }
-        });
+    /// Copies of the selected markups, a little down and to the right (Ctrl+D).
+    fn duplicate_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
+        let copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
+        self.add_copies(copies, None, d);
     }
 
-    /// Picks and orders the buttons on "My toolbar".
+    // -----------------------------------------------------------------------
+    // Tool panel
+
+    fn tool_panel_on(&self) -> bool {
+        self.prefs.tool_panel == Some(true)
+    }
+
+    /// Shows or hides the tool panel (turned on with no buttons yet: the suggested set).
+    fn set_tool_panel(&mut self, on: bool) {
+        if on && self.prefs.toolbar.is_empty() {
+            self.prefs.toolbar = crate::quickbar::STARTER.to_vec();
+        }
+        self.prefs.tool_panel = Some(on);
+        self.prefs_dirty = true;
+    }
+
+    fn set_tool_dock(&mut self, dock: Dock) {
+        self.prefs.tool_dock = dock;
+        self.prefs_dirty = true;
+    }
+
+    /// The tool panel: its grip, the buttons picked for it and its options, down the
+    /// panel at a side or floating, across it at the top or bottom.
+    fn tool_panel(&mut self, ui: &mut Ui, room: f32) {
+        let upright = self.prefs.tool_dock.upright();
+        let names = self.prefs.tool_names;
+        let buttons = |app: &mut Self, ui: &mut Ui| {
+            let mut last = None;
+            for a in app.prefs.toolbar.clone() {
+                if last.is_some_and(|p| p != a.part()) {
+                    ui.separator();
+                }
+                last = Some(a.part());
+                let icon = egui::RichText::new(a.icon()).size(16.0);
+                let on = app.action_on(a);
+                let b = if names {
+                    let w = if upright { ui.available_width() } else { 0.0 };
+                    egui::Button::selectable(on, (icon, a.short(), egui::Atom::grow())).min_size(vec2(w, 26.0))
+                } else {
+                    egui::Button::selectable(on, icon).min_size(vec2(30.0, 26.0))
+                };
+                let r = ui.add_enabled(app.action_enabled(a), b);
+                let r = if names { r } else { r.on_hover_text(a.name()).on_disabled_hover_text(a.name()) };
+                if r.clicked() {
+                    app.run_action(a);
+                }
+            }
+        };
+        let options = |app: &mut Self, ui: &mut Ui| {
+            let face = if names { "⏷ Panel" } else { "⏷" };
+            ui.menu_button(face, |ui| app.tool_panel_menu(ui)).response.on_hover_text("Tool panel: where it docks, names, and which buttons it has");
+        };
+        // The grip and the options stay put; the buttons scroll between them when they don't fit.
+        if upright {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                self.tool_grip(ui, true);
+                let room = (room - 50.0).max(60.0);
+                egui::ScrollArea::vertical().id_salt("tool-panel").max_height(room).auto_shrink([false, true]).show(ui, |ui| buttons(self, ui));
+                ui.separator();
+                options(self, ui);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                self.tool_grip(ui, false);
+                buttons(self, ui);
+                ui.separator();
+                options(self, ui);
+            });
+        }
+    }
+
+    /// The handle the panel is dragged by: to an edge of the window to dock it there,
+    /// anywhere else to float it. Right-click for its options.
+    fn tool_grip(&mut self, ui: &mut Ui, upright: bool) {
+        let size = if upright { vec2(ui.available_width().max(30.0), 12.0) } else { vec2(12.0, 26.0) };
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let color = if resp.hovered() || resp.dragged() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+        let (cols, rows) = if upright { (3, 2) } else { (2, 3) };
+        let step = 4.0;
+        let origin = rect.center() - vec2((cols - 1) as f32, (rows - 1) as f32) * step / 2.0;
+        for i in 0..cols {
+            for j in 0..rows {
+                ui.painter().circle_filled(origin + vec2(i as f32, j as f32) * step, 1.2, color);
+            }
+        }
+        let resp = resp.on_hover_text("Drag to move the panel: to an edge of the window to dock it there, anywhere else to float it · right-click for options");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_started() {
+            self.tool_drag = true;
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            // Floating, it follows the pointer.
+            if self.prefs.tool_dock == Dock::Float {
+                if let Some([x, y]) = self.prefs.tool_float {
+                    let d = resp.drag_delta();
+                    self.prefs.tool_float = Some([x + d.x, y + d.y]);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            self.tool_drag = false;
+            if let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let window = ui.ctx().content_rect();
+                let dock = crate::quickbar::dock_at(window, p, DOCK_REACH);
+                if dock == Dock::Float && self.prefs.tool_dock != Dock::Float {
+                    self.prefs.tool_float = Some([p.x - 15.0, p.y - 6.0]);
+                }
+                self.set_tool_dock(dock);
+            }
+        }
+        resp.context_menu(|ui| self.tool_panel_menu(ui));
+    }
+
+    /// Where the tool panel docks, whether it shows names, and its buttons.
+    fn tool_panel_menu(&mut self, ui: &mut Ui) {
+        ui.label("Dock");
+        for d in Dock::ALL {
+            if ui.radio(self.prefs.tool_dock == d, d.name()).clicked() {
+                self.set_tool_dock(d);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.checkbox(&mut self.prefs.tool_names, "Show names").changed() {
+            self.prefs_dirty = true;
+        }
+        if ui.button("Customize buttons…").clicked() {
+            self.customize_bar = true;
+            ui.close();
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("Hide the tool panel").shortcut_text("Ctrl+Shift+T")).clicked() {
+            self.set_tool_panel(false);
+            ui.close();
+        }
+    }
+
+    /// Lays the tool panel out where it docks (called in turn with the other panels,
+    /// so it sits outside them on its edge).
+    fn tool_panel_at(&mut self, ui: &mut Ui, edge: Dock) {
+        if !self.tool_panel_on() || self.prefs.tool_dock != edge || self.prefs.toolbar.is_empty() {
+            return;
+        }
+        let frame = egui::Frame::side_top_panel(ui.style());
+        let side = if self.prefs.tool_names { 150.0 } else { 46.0 };
+        match edge {
+            Dock::Top => {
+                egui::Panel::top("tool-panel").frame(frame).show(ui, |ui| self.tool_panel(ui, 0.0));
+            }
+            Dock::Bottom => {
+                egui::Panel::bottom("tool-panel").frame(frame).show(ui, |ui| self.tool_panel(ui, 0.0));
+            }
+            Dock::Left => {
+                egui::Panel::left("tool-panel").resizable(false).exact_size(side).frame(frame).show(ui, |ui| {
+                    let room = ui.available_height();
+                    self.tool_panel(ui, room)
+                });
+            }
+            Dock::Right => {
+                egui::Panel::right("tool-panel").resizable(false).exact_size(side).frame(frame).show(ui, |ui| {
+                    let room = ui.available_height();
+                    self.tool_panel(ui, room)
+                });
+            }
+            Dock::Float => {}
+        }
+    }
+
+    /// The floating tool panel, and while the grip is dragged the edges it can dock on.
+    fn tool_panel_float(&mut self, ctx: &egui::Context) {
+        let window = ctx.content_rect();
+        if self.tool_panel_on() && self.prefs.tool_dock == Dock::Float && !self.prefs.toolbar.is_empty() {
+            let [x, y] = *self.prefs.tool_float.get_or_insert([window.min.x + 60.0, window.min.y + 110.0]);
+            let width = if self.prefs.tool_names { 150.0 } else { 34.0 };
+            egui::Window::new("Tools")
+                .id(egui::Id::new("greenline-tool-panel"))
+                .title_bar(false)
+                .resizable(false)
+                .fixed_pos(pos2(x, y))
+                .default_width(width)
+                .max_height((window.height() - 40.0).max(120.0))
+                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(6.0))
+                .show(ctx, |ui| {
+                    ui.set_width(width);
+                    // Down to the bottom of the window at most.
+                    self.tool_panel(ui, window.max.y - y - 30.0);
+                });
+        }
+        if !self.tool_drag {
+            return;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+        let target = crate::quickbar::dock_at(window, p, DOCK_REACH);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("greenline-dock-targets")));
+        let accent = crate::theme::accent(&ctx.global_style().visuals);
+        let thick = 46.0;
+        for d in [Dock::Left, Dock::Right, Dock::Top, Dock::Bottom] {
+            let r = match d {
+                Dock::Left => Rect::from_min_max(window.min, pos2(window.min.x + thick, window.max.y)),
+                Dock::Right => Rect::from_min_max(pos2(window.max.x - thick, window.min.y), window.max),
+                Dock::Top => Rect::from_min_max(window.min, pos2(window.max.x, window.min.y + thick)),
+                _ => Rect::from_min_max(pos2(window.min.x, window.max.y - thick), window.max),
+            };
+            if d == target {
+                painter.rect_filled(r, 4.0, accent.gamma_multiply(0.30));
+                painter.rect_stroke(r.shrink(1.0), 4.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            } else {
+                // A thin line where each edge is.
+                let line = match d {
+                    Dock::Left => Rect::from_min_max(r.min, pos2(r.min.x + 4.0, r.max.y)),
+                    Dock::Right => Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y), r.max),
+                    Dock::Top => Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 4.0)),
+                    _ => Rect::from_min_max(pos2(r.min.x, r.max.y - 4.0), r.max),
+                };
+                painter.rect_filled(line, 2.0, accent.gamma_multiply(0.45));
+            }
+        }
+        let what = match target {
+            Dock::Float => "Float here".to_string(),
+            d => format!("Dock {}", d.name().to_lowercase()),
+        };
+        let galley = painter.layout_no_wrap(what, FontId::proportional(13.0), ctx.global_style().visuals.strong_text_color());
+        let at = p + vec2(16.0, 14.0);
+        let bg = Rect::from_min_size(at, galley.size()).expand(5.0);
+        painter.rect_filled(bg, 4.0, ctx.global_style().visuals.window_fill);
+        painter.rect_stroke(bg, 4.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        painter.galley(at, galley, Color32::PLACEHOLDER);
+        ctx.request_repaint();
+    }
+
+    /// Picks and orders the tool panel's buttons, and where it sits.
     fn customize_bar_win(&mut self, ctx: &egui::Context) {
         if !self.customize_bar {
             return;
         }
         let mut open = true;
-        egui::Window::new("My toolbar").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
-            ui.label("Buttons for the tools and actions you use most, in a row under the main toolbar. Page buttons act on the page in view (or the pages picked in the overview).");
+        egui::Window::new("Tool panel").open(&mut open).collapsible(false).resizable(true).default_width(540.0).show(ctx, |ui| {
+            ui.label("Buttons for the tools and actions you use most. Drag the panel by its grip to any edge of the window, or leave it floating. Page buttons act on the page in view (or the pages picked in the overview).");
+            ui.horizontal(|ui| {
+                let mut on = self.tool_panel_on();
+                if ui.checkbox(&mut on, "Show the tool panel").on_hover_text("Ctrl+Shift+T").changed() {
+                    self.set_tool_panel(on);
+                }
+                ui.separator();
+                ui.label("Dock:");
+                for d in Dock::ALL {
+                    if ui.selectable_label(self.prefs.tool_dock == d, d.name()).clicked() {
+                        self.set_tool_dock(d);
+                    }
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.prefs.tool_names, "Names").changed() {
+                    self.prefs_dirty = true;
+                }
+            });
             ui.separator();
             let mut bar = self.prefs.toolbar.clone();
             ui.columns(2, |cols| {
-                cols[0].strong("On the bar");
+                cols[0].strong("On the panel");
                 if bar.is_empty() {
                     cols[0].weak("Nothing yet: add from the list, or start with a suggested set.");
-                    if cols[0].button("Use the suggested set").clicked() {
-                        bar = crate::quickbar::STARTER.to_vec();
-                    }
+                }
+                if cols[0].add_enabled(bar != crate::quickbar::STARTER, egui::Button::new("Use the suggested set").small()).clicked() {
+                    bar = crate::quickbar::STARTER.to_vec();
                 }
                 egui::ScrollArea::vertical().id_salt("bar-on").max_height(380.0).show(&mut cols[0], |ui| {
                     let mut change: Option<(usize, i32)> = None;
@@ -6175,7 +6511,7 @@ impl App {
                             if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Later").clicked() {
                                 change = Some((i, 1));
                             }
-                            if ui.small_button("✖").on_hover_text("Take off the bar").clicked() {
+                            if ui.small_button("✖").on_hover_text("Take off the panel").clicked() {
                                 change = Some((i, 0));
                             }
                             ui.label(format!("{}  {}", a.icon(), a.name()));
@@ -6190,8 +6526,13 @@ impl App {
                     }
                 });
                 cols[1].strong("Add");
-                egui::ScrollArea::vertical().id_salt("bar-all").max_height(380.0).show(&mut cols[1], |ui| {
+                egui::ScrollArea::vertical().id_salt("bar-all").max_height(400.0).show(&mut cols[1], |ui| {
+                    let mut last = None;
                     for a in Action::ALL {
+                        if last.is_some_and(|p| p != a.part()) {
+                            ui.separator();
+                        }
+                        last = Some(a.part());
                         if bar.contains(&a) {
                             continue;
                         }
@@ -6203,7 +6544,7 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off (the bar hides)").clicked() {
+                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off").clicked() {
                     bar.clear();
                 }
                 if ui.button("Done").clicked() {
@@ -6217,6 +6558,84 @@ impl App {
         });
         if !open {
             self.customize_bar = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Command finder
+
+    /// Ctrl+K: type a few letters of what you want; Enter (or a click) does it.
+    /// Every action the tool panel can hold, each with its shortcut, so it also teaches them.
+    fn palette_win(&mut self, ctx: &egui::Context) {
+        let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else { return };
+        // Those that can be done now first, keeping their order.
+        let (mut hits, later): (Vec<Action>, Vec<Action>) = crate::quickbar::find(&query).into_iter().partition(|a| self.action_enabled(*a));
+        hits.extend(later);
+        let Some(pal) = self.palette.as_mut() else { return };
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        });
+        if down {
+            pal.pick = (pal.pick + 1).min(hits.len().saturating_sub(1));
+        }
+        if up {
+            pal.pick = pal.pick.saturating_sub(1);
+        }
+        pal.pick = pal.pick.min(hits.len().saturating_sub(1));
+        let mut run = if enter { hits.get(pal.pick).copied() } else { None };
+        let mut close = esc;
+        let enabled: Vec<bool> = hits.iter().map(|a| self.action_enabled(*a)).collect();
+        let Some(pal) = self.palette.as_mut() else { return };
+        let shown = egui::Area::new(egui::Id::new("greenline-palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(460.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("Find a command: a tool, an action, a panel…").desired_width(f32::INFINITY));
+                edit.request_focus();
+                if edit.changed() {
+                    pal.pick = 0;
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    if hits.is_empty() {
+                        ui.weak("Nothing by that name. Try another word, or F1 for every shortcut.");
+                    }
+                    for (i, a) in hits.iter().enumerate() {
+                        let (name, key) = match a.name().rsplit_once(" (") {
+                            Some((n, k)) if k.ends_with(')') => (n, k.trim_end_matches(')')),
+                            _ => (a.name(), ""),
+                        };
+                        let b = egui::Button::selectable(i == pal.pick, (egui::RichText::new(a.icon()).size(15.0), name, egui::Atom::grow())).shortcut_text(key).min_size(vec2(ui.available_width(), 24.0));
+                        let r = ui.add_enabled(enabled[i], b);
+                        if i == pal.pick && (up || down) {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            run = Some(*a);
+                        }
+                        if r.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                            pal.pick = i;
+                        }
+                    }
+                });
+            });
+        });
+        // A click anywhere else closes it.
+        let outside = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| !shown.response.rect.contains(p));
+        if ctx.input(|i| i.pointer.any_pressed()) && outside {
+            close = true;
+        }
+        if let Some(a) = run {
+            self.palette = None;
+            if self.action_enabled(a) {
+                self.run_action(a);
+            }
+        } else if close {
+            self.palette = None;
         }
     }
 
@@ -6795,8 +7214,18 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.selectable_label(!self.prefs.toolbar.is_empty(), "My toolbar…").on_hover_text("A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page").clicked() {
+                if ui.selectable_label(self.tool_panel_on(), "Tool panel   (Ctrl+Shift+T)").on_hover_text("Buttons for tools and actions, for working by mouse: drag it by its grip to any edge, or leave it floating").clicked() {
+                    let on = !self.tool_panel_on();
+                    self.set_tool_panel(on);
+                    ui.close();
+                }
+                if ui.button("Customize tool panel…").on_hover_text("Pick its buttons and where it sits").clicked() {
                     self.customize_bar = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Find a command…   (Ctrl+K)").on_hover_text("Type what you want to do: every tool and action, with its shortcut").clicked() {
+                    self.palette = Some(Palette::default());
                     ui.close();
                 }
             });
@@ -7237,6 +7666,9 @@ impl App {
                     }
                     if now < self.status_until {
                         ui.label(&self.status);
+                    } else if let Some(hint) = self.hint() {
+                        // What the tool in hand does, and its modifiers: the help, where it's needed.
+                        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).truncate());
                     } else if let Some(p) = &self.path {
                         let shown = p.display().to_string();
                         ui.add(egui::Label::new(egui::RichText::new(&shown).weak()).truncate()).on_hover_text(shown);
@@ -7244,6 +7676,40 @@ impl App {
                 });
             });
         });
+    }
+
+    /// A line on how to use the tool in hand (none for selecting, with nothing selected:
+    /// the file's path shows instead).
+    fn hint(&self) -> Option<&'static str> {
+        if self.pages.is_empty() || self.overview {
+            return None;
+        }
+        if self.matching.is_some() {
+            return Some("Match format: click markups, or drag a box round them, to give them the look · Esc ends");
+        }
+        if self.building.is_some() {
+            return Some("Click the next point · double-click or Enter finishes · Backspace takes back a point · Esc cancels");
+        }
+        Some(match self.tool {
+            Tool::Select if self.selected.is_empty() => return None,
+            Tool::Select => "Drag to move · handles resize · Ctrl+R rotates · Q matches format · right-click for more",
+            Tool::Callout => "Callout: press on what it points at and drag to where the note goes · a click makes a quick note",
+            Tool::Text => "Text box: click and type, or drag for its width · Esc or Ctrl+Enter finishes",
+            Tool::Cloud | Tool::Rect => "Drag to draw · Shift: a square",
+            Tool::Ellipse => "Drag to draw · Shift: a circle",
+            Tool::Highlight => "Drag across text to highlight its lines · Alt+drag: a plain box",
+            Tool::Arrow | Tool::Line => "Drag to draw · Shift keeps it straight or at 45°",
+            Tool::Pen => "Drag to draw freehand",
+            Tool::Polyline => "Click the corners · double-click or Enter finishes · click the first point to close it",
+            Tool::Polygon => "Click the corners · click the first point or double-click to close it",
+            Tool::Dimension => "Dimension: drag or click its two ends, then type its value · Shift keeps it straight",
+            Tool::Length => "Click the points · double-click or Enter finishes · drag: one segment",
+            Tool::Area => "Click the corners · close on the first or double-click · drag: a rectangle",
+            Tool::Erase => "Erase: drag a box, or click out an outline · erases the sheet and its flattened markups",
+            Tool::Snapshot => "Snapshot: drag a box, or click out an outline · copies it to the clipboard",
+            Tool::Calibrate => "Calibrate: draw a line along a dimension you know",
+            Tool::ScaleRegion => "Drag a box round the detail that has its own scale",
+        })
     }
 
     /// Page-number entry after `G`: digits, Backspace, Enter to jump, Esc to cancel.
@@ -8552,7 +9018,8 @@ impl App {
                     ("Z", "Zoom to the selected markups"),
                     ("Ctrl+Tab / Ctrl+W", "Next tab (Shift: previous; also Ctrl+PgDn/PgUp) / close tab — opening another PDF opens it in a new tab; drag a tab to move it"),
                     ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there (or drag the tab onto a side); ⇄ swaps the sides"),
-                    ("Panels ⏷ ▸ My toolbar…", "A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page"),
+                    ("Ctrl+K", "Find a command: type a few letters of what you want (a tool, an action, a panel) and press Enter; each shows its shortcut"),
+                    ("Ctrl+Shift+T", "Tool panel: buttons you pick for tools and actions (Panels ⏷ ▸ Customize tool panel…); drag its grip to any edge of the window, or leave it floating; right-click the grip for names and docking"),
                     ("Ctrl+N", "New document: blank (pick the page size and count) or from a template (a copy of one of the PDFs in the templates folder set below), then mark up or drop images on it"),
                     ("Shift+I or drop an image", "Insert a PNG or JPEG photo or sketch as a markup: Shift+I picks one (also tool menu ▸ Insert image…); one dropped on a sheet is placed there"),
                     ("Ctrl+F", "Find text in the document: Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes"),
@@ -8675,9 +9142,7 @@ impl eframe::App for App {
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         self.relabel_proposals();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        if !self.prefs.toolbar.is_empty() {
-            egui::Panel::top("quickbar").show(ui, |ui| self.quick_bar(ui));
-        }
+        self.tool_panel_at(ui, Dock::Top);
         if self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         }
@@ -8686,6 +9151,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, now));
+        self.tool_panel_at(ui, Dock::Bottom);
+        self.tool_panel_at(ui, Dock::Left);
+        self.tool_panel_at(ui, Dock::Right);
         let has_doc = !self.pages.is_empty();
         let sheets = crate::theme::sheets(ui.visuals());
         if has_doc && self.show_sidebar && !self.overview {
@@ -8766,6 +9234,9 @@ impl eframe::App for App {
             self.paint(ui);
             if self.pages.is_empty() {
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.status, FontId::proportional(18.0), ui.visuals().text_color());
+                // Where to start, for someone new.
+                let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 shortcuts   ·   Panels ⏷ ▸ Tool panel for buttons";
+                ui.painter().text(rect.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, more, FontId::proportional(13.0), ui.visuals().weak_text_color());
             }
             if let Some(right) = right {
                 let other_rect = if self.active_left { right } else { left };
@@ -8790,6 +9261,8 @@ impl eframe::App for App {
         self.finish_page_drag(&ctx);
         self.help(&ctx);
         self.customize_bar_win(&ctx);
+        self.tool_panel_float(&ctx);
+        self.palette_win(&ctx);
         self.notice(&ctx, now);
         self.request_all_renders(&ctx, now);
         self.show_dialog(&ctx, frame);
@@ -9502,12 +9975,8 @@ fn text_of(a: &Annot) -> &str {
     }
 }
 
-/// A note's text for the editor, each stretch in its own face and underlined where it is.
-fn note_job(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32) -> egui::text::LayoutJob {
-    note_job_checked(text, fmts, size, color, wrap, &[])
-}
-
-/// `note_job`, with the words at `bad` (character ranges) underlined in red: misspelled.
+/// A note's text for the editor, each stretch in its own face and underlined where it is,
+/// with the words at `bad` (character ranges) underlined in red: misspelled.
 fn note_job_checked(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32, bad: &[std::ops::Range<usize>]) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
@@ -12338,6 +12807,45 @@ mod tests {
         app.set_tool(Tool::Rect);
         app.set_rgb([9, 9, 9]);
         assert_eq!(app.color(), [9, 9, 9]);
+    }
+
+    #[test]
+    fn the_tool_panel_starts_off_and_turns_on_with_the_suggested_set() {
+        let mut app = app();
+        assert!(!app.tool_panel_on());
+        app.set_tool_panel(true);
+        assert!(app.tool_panel_on());
+        assert_eq!(app.prefs.toolbar, crate::quickbar::STARTER.to_vec());
+        // Picked buttons stay when it's hidden and shown again.
+        app.prefs.toolbar = vec![Action::Pen];
+        app.set_tool_panel(false);
+        app.set_tool_panel(true);
+        assert_eq!(app.prefs.toolbar, vec![Action::Pen]);
+    }
+
+    #[test]
+    fn panel_buttons_act_on_the_selection() {
+        let mut app = app();
+        let id = app.add(0, Kind::Line { a: pos2(100.0, 100.0), b: pos2(200.0, 100.0) });
+        assert!(!app.action_enabled(Action::TurnClockwise));
+        app.selected = vec![id];
+        assert!(app.action_enabled(Action::TurnClockwise));
+        app.run_action(Action::TurnClockwise);
+        match &app.find(id).unwrap().kind {
+            Kind::Line { a, b, .. } => {
+                assert!((a.x - 150.0).abs() < 0.01 && (b.x - 150.0).abs() < 0.01, "{a:?} {b:?}");
+            }
+            _ => panic!(),
+        }
+        app.run_action(Action::Duplicate);
+        assert_eq!(app.annots.len(), 2);
+        app.run_action(Action::Delete);
+        assert_eq!(app.annots.len(), 1);
+        app.run_action(Action::Dimension);
+        assert_eq!(app.tool, Tool::Dimension);
+        assert!(app.action_on(Action::Dimension));
+        app.run_action(Action::Commands);
+        assert!(app.palette.is_some());
     }
 
     #[test]
