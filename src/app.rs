@@ -3147,6 +3147,8 @@ impl App {
         let r = ui.put(b, egui::Button::new("⇄").small()).on_hover_text("Swap the two sides (or drag a tab onto a side to show it there)");
         if r.clicked() {
             self.active_left = !self.active_left;
+            // Each document keeps the room it was given.
+            self.split = 1.0 - self.split;
         }
     }
 
@@ -11646,7 +11648,6 @@ mod tests {
         assert_eq!((app.path.clone(), app.annots.len()), (Some(PathBuf::from("/a.pdf")), 1));
     }
 
-    /// A page opened in split view: the other pane shows it, this one stays put.
     /// Carmen: scrolling the page thumbnails, then crossing the inactive pane on the
     /// way back, made that pane the active one. Only a press does now; the wheel
     /// turned over a pane scrolls that pane (the inactive one too) and no other.
@@ -11731,8 +11732,19 @@ mod tests {
             frame(&mut app, vec![press(pos2(x, 400.0), false)]);
         }
         assert_eq!(app.split, 0.5);
+        // ⇄ swaps the sides, and each keeps its room.
+        app.split = 0.3;
+        let x = app.split_x(Rect::from_min_max(pos2(150.0, 0.0), pos2(1350.0, 900.0)));
+        for _ in 0..60 {
+            frame(&mut app, vec![at(x, 11.0)]);
+        }
+        frame(&mut app, vec![press(pos2(x, 11.0), true)]);
+        frame(&mut app, vec![press(pos2(x, 11.0), false)]);
+        assert!(!app.active_left);
+        assert!((app.split - 0.7).abs() < 1e-6);
     }
 
+    /// A page opened in split view: the other pane shows it, this one stays put.
     #[test]
     fn a_page_opens_in_split_view() {
         let mut app = app();
