@@ -9553,13 +9553,11 @@ impl App {
                     crate::help::nav(ui, &mut self.help_page, &mut self.help_query);
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().id_salt(("help", self.help_page == crate::help::Page::Settings)).auto_shrink(false).max_height(height).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("help", self.help_page, self.help_query.clone())).auto_shrink(false).max_height(height).show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
-                        if crate::help::page(ui, &mut self.help_page, &self.help_query) {
+                        if crate::help::page(ui, &mut self.help_page, &mut self.help_query) {
                             self.settings(ui);
-                        } else if self.help_page == crate::help::Page::Settings && !self.help_query.is_empty() {
-                            self.help_query.clear();
                         }
                     });
                 });

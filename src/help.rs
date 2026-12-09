@@ -169,7 +169,7 @@ pub const SECTIONS: &[Section] = &[
 pub const SETTINGS_WORDS: &str = "settings name author appearance theme dark light pattern library folder line types hatches spelling templates data autosave";
 
 /// Which page the guide shows.
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Page {
     #[default]
     Start,
@@ -204,9 +204,10 @@ pub fn nav(ui: &mut Ui, page: &mut Page, query: &mut String) {
     }
 }
 
-/// The page shown (or what matches `query`). Returns whether the app should
-/// draw Settings below, as the page or as a search result.
-pub fn page(ui: &mut Ui, page: &mut Page, query: &str) -> bool {
+/// The page shown, or what matches `query` (whichever page is chosen; its
+/// link to Settings shows them, the search cleared). Returns whether the app
+/// should draw Settings below.
+pub fn page(ui: &mut Ui, page: &mut Page, query: &mut String) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         match page.section() {
@@ -237,7 +238,7 @@ pub fn page(ui: &mut Ui, page: &mut Page, query: &str) -> bool {
         heading(ui, "Settings");
         if ui.link("Show the settings").clicked() {
             *page = Page::Settings;
-            return false;
+            query.clear();
         }
     }
     false
@@ -271,6 +272,8 @@ fn section(ui: &mut Ui, s: &Section, show: impl Fn(&Row) -> bool, all_intro: boo
     for (n, r) in rows.into_iter().enumerate() {
         let fill = if n % 2 == 0 { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
         egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(6, 4)).corner_radius(4.0).show(ui, |ui| {
+            // (Inside its margins: the row is `width` across, those included.)
+            let width = width - 12.0;
             ui.set_width(width);
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(egui::vec2(keys_w, 0.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
