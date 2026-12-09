@@ -3785,6 +3785,10 @@ mod sample {
             }
         }
         label(&mut annots, &mut add, page, pos2(x0 + 780.0, y0 + 20.0 + 340.0 + 60.0), "Write your Revu version here: ________   Then save normally (don't flatten) and send the file back.");
+        // Whether another app reads a callout's insets as Revu does (they're alike both ways since format 2).
+        let green = [0x6B, 0x9A, 0x1E];
+        label(&mut annots, &mut add, page, pos2(x0 + 780.0, y0 + 520.0), "19. If you have Acrobat: change this callout's words there and save, then open the file in Revu. Is the box still around its words, in both?");
+        add(&mut annots, page, green, Kind::Callout { anchor: pos2(x0 + 1080.0, y0 + 700.0), pos: pos2(x0 + 800.0, y0 + 580.0), box_w: 170.0, text: "Edit me in Acrobat".into(), size: 12.0, leaders: vec![] });
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
         export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &scales).unwrap();
         let _ = std::fs::remove_file(&blank);

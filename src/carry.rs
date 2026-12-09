@@ -371,7 +371,12 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
             // Shown elsewhere now (moved, perhaps to another page): how far
             // its annotation's center is from the center of what it was made from.
-            let was = if c.parts { crate::native::bounds(&crate::native::parts(a, c.format)[0], c.format) } else { a.bounds_as_rc1() }.center();
+            let was = if c.parts {
+                let [l, b, r, t] = crate::native::rect(&crate::native::parts(a, c.format)[0], &then, c.format);
+                then.unmap(egui::pos2((l + r) / 2.0, (b + t) / 2.0))
+            } else {
+                a.bounds_as_rc1().center()
+            };
             let small = |d: egui::Vec2| if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
             let d = small(then.unmap(center(now)) - was);
             let reframed = small(m.unmap(then.map(was)) - was);
