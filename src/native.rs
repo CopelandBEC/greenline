@@ -45,8 +45,10 @@ use std::path::Path;
 /// leaders arrows of their own, highlights the PDF's, no fill opacity, hatch
 /// or vertical alignment); 1, Revu 21's, as it saves them (`/RD` as
 /// [left, bottom, right, top], leaders in `/CLEx`, highlights see-through
-/// squares, `/FillOpacity`, `/Pattern`, `text-valign`).
-pub const FORMAT: u32 = 1;
+/// squares, `/FillOpacity`, `/Pattern`, `text-valign`); 2, as 1 with a text
+/// box or callout's `/Rect` as far below its box as above it (`rect`), so
+/// its `/RD` reads the same in Revu's order and the standard's.
+pub const FORMAT: u32 = 2;
 
 /// What one of an editable export's stamps becomes once the file is saved.
 pub struct Finish {
@@ -683,7 +685,7 @@ impl Written {
 /// `/Rect`: what its annotation said before any other app had it.
 pub fn exported(a: &Annot, on: &On) -> Option<Dictionary> {
     let first = parts(a, on.format).swap_remove(0);
-    let at = on.m.rect(bounds(&first, on.format).expand(first.width + 2.0));
+    let at = rect(&first, on.m, on.format);
     let mut d = describe(&first, on, at)?;
     d.set("Rect", at.into_iter().map(real).collect::<Vec<_>>());
     Some(d)
@@ -692,7 +694,24 @@ pub fn exported(a: &Annot, on: &On) -> Option<Dictionary> {
 /// The rectangle (PDF user space: [left, bottom, right, top]) of `a`'s
 /// stamp: all it draws, with room for its line's ends.
 pub fn stamp_rect(a: &Annot, m: &ViewToUser) -> [f32; 4] {
-    m.rect(bounds(a, FORMAT).expand(a.width + 2.0))
+    rect(a, m, FORMAT)
+}
+
+/// The rectangle of `a`'s annotation in an export in `format` (PDF user
+/// space: [left, bottom, right, top]). From format 2 a text box or callout's
+/// reaches as far below its box as above it: then its `/RD` has its bottom
+/// and top alike, and reads the same in Revu's order ([left, bottom, right,
+/// top]) and the standard's ([left, top, right, bottom]); left and right
+/// are in the same places in both.
+pub fn rect(a: &Annot, m: &ViewToUser, format: u32) -> [f32; 4] {
+    let mut r = m.rect(bounds(a, format).expand(a.width + 2.0));
+    if let Some(b) = a.text_box().filter(|_| format >= 2) {
+        let b = m.rect(b);
+        let middle = (b[1] + b[3]) / 2.0;
+        let half = (middle - r[1]).max(r[3] - middle);
+        (r[1], r[3]) = (middle - half, middle + half);
+    }
+    r
 }
 
 /// What `a` draws, as an export in `format` placed its annotation by.
@@ -1994,6 +2013,37 @@ mod tests {
         let mut b = line.clone();
         revise(&mut b, &exported(&line, &on).unwrap(), &now, &m, egui::vec2(20.0, 0.0), 0);
         assert!(matches!(b.kind, Kind::Line { a, .. } if (a - pos2(120.0, 100.0)).length() < 0.01), "{:?}", b.kind);
+    }
+
+    /// A callout's `/RD` reads the same in Revu's order and the standard's:
+    /// its rectangle reaches as far below its box as above it, on a turned
+    /// page too. Read back untouched it stays; moved by its rectangle alone,
+    /// it goes along.
+    #[test]
+    fn callout_insets_read_alike_both_ways() {
+        // Upright, and turned (view across is up the page).
+        for m in [sheet(), ViewToUser::from_parts([0.0, 0.0, 0.0, 1.0, 1.0, 0.0])] {
+            let on = On { m: &m, rotate: 0, scales: &[], format: FORMAT };
+            let a = annot(Kind::Callout { anchor: pos2(400.0, 300.0), pos: pos2(100.0, 100.0), box_w: 120.0, text: "Lap".into(), size: 10.0, leaders: vec![] });
+            let was = exported(&a, &on).unwrap();
+            let rd = nums(&was, "RD").unwrap();
+            assert!((rd[1] - rd[3]).abs() < 0.01 && rd.iter().all(|x| *x >= 0.0), "{rd:?}");
+            // The box both orders give is the box drawn.
+            let at = nums(&was, "Rect").unwrap();
+            let boxed = m.rect(a.text_box().unwrap());
+            assert!(inner_rect(&was, &at, true).iter().zip(&boxed).all(|(p, q)| (p - q).abs() < 0.01));
+            assert!(inner_rect(&was, &at, false).iter().zip(&boxed).all(|(p, q)| (p - q).abs() < 0.01));
+            let mut b = a.clone();
+            revise(&mut b, &was, &was, &m, egui::Vec2::ZERO, FORMAT);
+            assert_eq!(format!("{:?}", b.kind), format!("{:?}", a.kind));
+            let mut now = was.clone();
+            let d = m.map(pos2(30.0, 20.0)) - m.map(pos2(0.0, 0.0));
+            let (dx, dy) = (d.x, d.y);
+            now.set("Rect", reals(&[at[0] + dx, at[1] + dy, at[2] + dx, at[3] + dy]));
+            let mut b = a.clone();
+            revise(&mut b, &was, &now, &m, egui::vec2(30.0, 20.0), FORMAT);
+            assert!(matches!(b.kind, Kind::Callout { pos, anchor, .. } if (pos - pos2(130.0, 120.0)).length() < 0.01 && (anchor - pos2(430.0, 320.0)).length() < 0.01), "{:?}", b.kind);
+        }
     }
 
     /// A callout whose box covers its own tip still shows its other leaders:
