@@ -178,7 +178,7 @@ impl Action {
             Action::New => "New document, blank or from a template (Ctrl+N)",
             Action::ExportEditable => "Export editable PDF (Ctrl+Alt+E)",
             Action::Commands => "Find a command (Ctrl+K)",
-            Action::Help => "Shortcuts and settings (F1)",
+            Action::Help => "Help and settings (F1)",
         }
     }
 
@@ -387,7 +387,7 @@ impl Action {
             New => "template blank sketch",
             Export | ExportEditable => "save pdf bluebeam revu acrobat",
             Commands => "palette search",
-            Help => "shortcuts keys settings preferences",
+            Help => "help guide manual how shortcuts keys settings preferences",
             _ => "",
         }
     }

@@ -1,5 +1,5 @@
 //! Document templates: PDFs a new document can start from (a firm's sketch
-//! pads and note sheets, say), read from a shared folder chosen in F1 and from
+//! pads and note sheets, say), read from a shared folder chosen in Help (F1) ▸ Settings and from
 //! `<data dir>/templates/`. A new document from one is a copy of it.
 
 use std::path::{Path, PathBuf};
