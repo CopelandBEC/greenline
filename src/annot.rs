@@ -1561,6 +1561,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_break_line_hides_the_side_clicked_as_far_as_the_click() {
+        let page = vec2(600.0, 800.0);
+        let (line, hidden) = breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 100.0), page).unwrap();
+        // Above the line, up to y = 100.
+        assert_eq!(hidden, vec![pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(400.0, 100.0), pos2(100.0, 100.0)]);
+        // Straight to the Z in its middle, which crosses the line.
+        assert_eq!((line[0], line[5]), (pos2(100.0, 300.0), pos2(400.0, 300.0)));
+        assert!(line[2].y < 300.0 && line[3].y > 300.0);
+        // Kept on the sheet.
+        let (_, hidden) = breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 900.0), page).unwrap();
+        assert_eq!(hidden[2], pos2(400.0, 800.0));
+        // On the line, or a line too short: nothing yet.
+        assert!(breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 300.2), page).is_none());
+        assert!(breakline(pos2(100.0, 300.0), pos2(101.0, 300.0), pos2(250.0, 100.0), page).is_none());
+    }
+
+    #[test]
     fn arrow_ends_stay_near_the_tip() {
         let tip = pos2(200.0, 100.0);
         for end in End::ALL {
@@ -1853,4 +1870,32 @@ mod tests {
             assert!(!r.shrink(1.0).contains(*p), "{p:?}");
         }
     }
+}
+
+/// A break line from `a` to `b` cutting a drawing short, the drawing hidden on the side
+/// `side` is on, as far from the line as `side` is: the line's points (straight, with the
+/// standard Z in its middle) and the outline of the part it hides, kept on a `page` that
+/// size. None while `side` is (nearly) on the line or the line is too short.
+pub fn breakline(a: Pos2, b: Pos2, side: Pos2, page: Vec2) -> Option<(Vec<Pos2>, Vec<Pos2>)> {
+    let len = (b - a).length();
+    if len < 4.0 {
+        return None;
+    }
+    let u = (b - a) / len;
+    let mut n = u.rot90();
+    let mut depth = (side - a).dot(n);
+    if depth < 0.0 {
+        n = -n;
+        depth = -depth;
+    }
+    if depth < 1.0 {
+        return None;
+    }
+    // The Z: a little more than a tenth of the line, kept readable on short and long ones.
+    let w = (len * 0.06).clamp(3.0, 12.0);
+    let mid = a + (b - a) / 2.0;
+    let line = vec![a, mid - u * w, mid - u * (w / 3.0) + n * (w * 1.6), mid + u * (w / 3.0) - n * (w * 1.6), mid + u * w, b];
+    let sheet = Rect::from_min_size(Pos2::ZERO, page);
+    let hidden = [a, b, b + n * depth, a + n * depth].into_iter().map(|p| sheet.clamp(p)).collect();
+    Some((line, hidden))
 }

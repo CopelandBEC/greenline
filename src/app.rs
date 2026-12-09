@@ -94,10 +94,13 @@ pub enum Tool {
     Erase,
     /// Copy part of the sheet to the clipboard as a picture: drag a box, or click out an outline.
     Snapshot,
+    /// Cut a drawing short: draw the break line (drag, or click its two ends), then click on
+    /// the side to hide, as far out as it goes. The sheet there is erased, the line grouped with it.
+    Breakline,
 }
 
-/// Polygon shares N with Polyline, and Dimension D with Length, taken with Shift.
-const TOOLS: [(Tool, &str, Key); 15] = [
+/// Polygon shares N with Polyline, Dimension D with Length and Break line L with Line, taken with Shift.
+const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Callout, "Callout", Key::C),
     (Tool::Text, "Text", Key::T),
@@ -113,11 +116,12 @@ const TOOLS: [(Tool, &str, Key); 15] = [
     (Tool::Length, "Length", Key::D),
     (Tool::Area, "Area", Key::E),
     (Tool::Dimension, "Dimension", Key::D),
+    (Tool::Breakline, "Break line", Key::L),
 ];
 
 /// The tools on a key another tool has too, taken with Shift.
 fn shifted(t: Tool) -> bool {
-    matches!(t, Tool::Polygon | Tool::Dimension)
+    matches!(t, Tool::Polygon | Tool::Dimension | Tool::Breakline)
 }
 
 /// Resolution snapshots are taken at.
@@ -3427,7 +3431,8 @@ impl App {
     fn with_group(&self, id: u64, single: bool) -> Vec<u64> {
         match self.find(id) {
             Some(a) if !single && a.group.is_some() => {
-                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && b.style.flat == a.style.flat).map(|b| b.id).collect()
+                // A break line's erased area comes with it (the one flattened thing grouped with a markup).
+                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && (b.style.flat == a.style.flat || (b.style.erase && !a.style.flat))).map(|b| b.id).collect()
             }
             Some(_) => vec![id],
             None => vec![],
@@ -4278,6 +4283,16 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Read with the key's own modifiers, so a quick Ctrl+K isn't taken for K.
+        if take(Key::K, cmd) {
+            self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+            return;
+        }
+        if take(Key::T, cmd_shift) {
+            let on = !self.tool_panel_on();
+            self.set_tool_panel(on);
+            return;
+        }
         if self.goto.is_some() {
             self.goto_keys(ctx);
             return;
@@ -4362,13 +4377,7 @@ impl App {
             if pressed(Key::D) {
                 self.duplicate_selected();
             }
-            if pressed(Key::K) {
-                self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
-            }
-            if pressed(Key::T) && shift {
-                let on = !self.tool_panel_on();
-                self.set_tool_panel(on);
-            }
+
             if pressed(Key::A) && self.overview {
                 self.page_sel = (0..self.pages.len()).collect();
             }
@@ -4437,7 +4446,13 @@ impl App {
                 self.finish_measure();
             } else if pressed(Key::Escape) {
                 self.building = None;
-                let what = if self.outlining() { "Outline" } else { "Measurement" };
+                let what = if self.outlining() {
+                    "Outline"
+                } else if self.tool == Tool::Breakline {
+                    "Break line"
+                } else {
+                    "Measurement"
+                };
                 self.toast(format!("{what} cancelled"));
             } else if pressed(Key::Backspace) || pressed(Key::Delete) {
                 if let Some((_, pts)) = &mut self.building {
@@ -4903,7 +4918,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) && !was_editing {
             self.measure_point(page, p, double, mods.shift);
             return;
         }
@@ -5059,7 +5074,7 @@ impl App {
         }
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
         // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
-        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
+        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Breakline) && self.building.is_none();
         let end = if self.shift && straightened {
             straight_on(self.pages[page], start, end)
         } else if self.shift && squares(self.tool) && self.building.is_none() {
@@ -5067,7 +5082,7 @@ impl App {
         } else {
             bounds.clamp(end)
         };
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) {
             self.create_measure(page, start, end);
             return;
         }
@@ -5112,7 +5127,7 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -5147,6 +5162,8 @@ impl App {
             self.building = Some((page, vec![p]));
             if self.tool == Tool::Dimension {
                 self.toast("Click the dimension's other end · Shift keeps it straight · Esc drops it".into());
+            } else if self.tool == Tool::Breakline {
+                self.toast("Click the break line's other end · Shift keeps it straight · Esc drops it".into());
             } else if !calibrating {
                 let finish = if area { "click the first point or double-click to close" } else { "double-click or Enter to finish" };
                 self.toast(format!("Click the next point · {finish} · Shift squares it · Backspace takes one back · Esc drops it"));
@@ -5160,6 +5177,21 @@ impl App {
             return;
         }
         let last = *pts.last().unwrap();
+        // A break line's side is anywhere off it: no straightening, no double-click to finish.
+        if self.tool == Tool::Breakline {
+            if pts.len() == 1 {
+                let p = if shift { straight_on(self.pages[page], last, p) } else { p };
+                if (p - last).length() * self.zoom >= 3.0 {
+                    pts.push(p);
+                    self.toast("Now click on the side to hide, as far out as it should go · Esc drops it".into());
+                }
+            } else {
+                let (a, b) = (pts[0], pts[1]);
+                self.building = None;
+                self.add_breakline(page, a, b, p);
+            }
+            return;
+        }
         let p = if shift { straight_on(self.pages[page], last, p) } else { p };
         // egui counts any two clicks within 0.3 s as a double-click, wherever they
         // land: clicking corners out quickly would finish the line and start
@@ -5261,6 +5293,11 @@ impl App {
                 }
             }
             Tool::Calibrate => self.set_calibration(page, start, squared),
+            // Drawn: the side to hide comes next.
+            Tool::Breakline => {
+                self.building = Some((page, vec![start, squared]));
+                self.toast("Now click on the side to hide, as far out as it should go · Esc drops it".into());
+            }
             Tool::ScaleRegion => {
                 // A calibration line drawn before belongs to the whole page it's on, not this region.
                 self.scale_win.calib = None;
@@ -5315,6 +5352,33 @@ impl App {
             }
             Err(e) => self.toast(format!("Couldn't take the snapshot: {e}")),
         }
+    }
+
+    /// A break line from `a` to `b`, erasing the sheet on `side`'s side as far out as `side`
+    /// (and the flattened markups there; other markups stay): the line and the erased area
+    /// are grouped, so they move, turn and delete together. One undo step.
+    fn add_breakline(&mut self, page: usize, a: Pos2, b: Pos2, side: Pos2) {
+        let Some((line, hidden)) = annot::breakline(a, b, side, self.pages[page]) else {
+            self.toast("Click a little way off the break line, on the side to hide".into());
+            return;
+        };
+        self.snapshot();
+        let group = self.next_group();
+        let erase = self.add(page, Kind::Poly { pts: hidden, closed: true });
+        let id = self.add(page, Kind::Poly { pts: line, closed: false });
+        for (i, x) in [(erase, true), (id, false)] {
+            if let Some(m) = self.find_mut(i) {
+                m.group = Some(group);
+                if x {
+                    m.style = Style { erase: true, flat: true, ..Style::default() };
+                } else {
+                    // A break line is drawn plain, whatever line type or ends are in use.
+                    m.style.line = None;
+                }
+            }
+        }
+        self.selected = vec![id, erase];
+        self.toast("Break line drawn: the drawing past it is hidden · drag the line to move both · Ctrl+Z to undo".into());
     }
 
     fn add_poly(&mut self, page: usize, pts: Vec<Pos2>, closed: bool) {
@@ -6107,6 +6171,7 @@ impl App {
             Action::Erase => Tool::Erase,
             Action::Snapshot => Tool::Snapshot,
             Action::Dimension => Tool::Dimension,
+            Action::Breakline => Tool::Breakline,
             _ => return None,
         })
     }
@@ -6855,7 +6920,28 @@ impl App {
                 }
                 let calibrating = self.tool == Tool::Calibrate;
                 let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
-                let kind = if self.outlining() {
+                // A break line: drawn to the pointer, then the part it would hide, washed over.
+                let broken = (self.tool == Tool::Breakline && pts.len() == 3).then(|| annot::breakline(pts[0], pts[1], pts[2], self.pages[i])).flatten();
+                if self.tool == Tool::Breakline {
+                    let origin = self.page_to_screen(i, Pos2::ZERO);
+                    let line = match &broken {
+                        Some((line, hidden)) => {
+                            let outline: Vec<Pos2> = hidden.iter().map(|p| self.page_to_screen(i, *p)).collect();
+                            pp.add(Shape::convex_polygon(outline.clone(), Color32::WHITE.gamma_multiply(0.85), Stroke::NONE));
+                            pp.add(Shape::closed_line(outline, Stroke::new(1.0, Color32::from_rgb(0, 150, 255))));
+                            line.clone()
+                        }
+                        None => pts[..pts.len().min(2)].to_vec(),
+                    };
+                    let a = self.sketch(i, self.color(), Kind::Poly { pts: line, closed: false });
+                    paint_prims(&pp, origin, self.zoom, &a.prims(), k, 0.9, &self.textures);
+                    for p in &pts[..pts.len().min(2)] {
+                        pp.circle_stroke(self.page_to_screen(i, *p), 3.0, Stroke::new(1.0, SEL));
+                    }
+                }
+                let kind = if self.tool == Tool::Breakline {
+                    Kind::Poly { pts: Vec::new(), closed: false }
+                } else if self.outlining() {
                     Kind::Poly { pts: pts.clone(), closed: (self.tool == Tool::Polygon || closing) && pts.len() >= 3 }
                 } else {
                     let typed = (self.tool == Tool::Dimension).then(String::new);
@@ -6979,7 +7065,7 @@ impl App {
             Tool::Length => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: None, size },
             Tool::Dimension => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: Some(String::new()), size },
             Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), typed: None, size },
-            Tool::Calibrate => Kind::Line { a: start, b: cur },
+            Tool::Calibrate | Tool::Breakline => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
             Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
             Tool::ScaleRegion => Kind::Rect { rect },
@@ -7703,6 +7789,7 @@ impl App {
             Tool::Polyline => "Click the corners · double-click or Enter finishes · click the first point to close it",
             Tool::Polygon => "Click the corners · click the first point or double-click to close it",
             Tool::Dimension => "Dimension: drag or click its two ends, then type its value · Shift keeps it straight",
+            Tool::Breakline => "Break line: drag across the drawing (or click its two ends), then click on the side to hide",
             Tool::Length => "Click the points · double-click or Enter finishes · drag: one segment",
             Tool::Area => "Click the corners · close on the first or double-click · drag: a rectangle",
             Tool::Erase => "Erase: drag a box, or click out an outline · erases the sheet and its flattened markups",
@@ -8976,6 +9063,7 @@ impl App {
                     ("H on text", "The highlighter follows the text: drag from a word to another and each line between is highlighted (Alt+drag: a plain box)"),
                     ("A / L / P", "Arrow / line / pen"),
                     ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
+                    ("Shift+L", "Break line: drag across a drawing (or click the line's two ends), then click on the side to hide, as far out as it should go; the sheet there is erased and grouped with the line, so moving or deleting the line takes it along"),
                     ("Shift+D", "Dimension (not to scale): drag or click its two ends, then type its value (double-click or Enter on it to change the value)"),
                     ("D / E", "Measure length / area: click the points, double-click or Enter to finish (drag: one segment / a rectangle)"),
                     ("Y", "Review: markups proposed by agents (greenline-cli); accept or reject each, or a whole batch"),
@@ -12873,6 +12961,40 @@ mod tests {
         assert!(app.matching.is_none());
         app.undo();
         assert_eq!(app.find(line).unwrap().color, COLORS[0].0);
+    }
+
+    #[test]
+    fn a_break_line_hides_the_drawing_past_it_and_moves_with_it() {
+        let mut app = app();
+        app.set_tool(Tool::Breakline);
+        // Across the sheet at y = 300, then a click below it, 200 out.
+        let (a, b) = (app.page_to_screen(0, pos2(100.0, 300.0)), app.page_to_screen(0, pos2(400.0, 300.0)));
+        drag(&mut app, a, b, PLAIN);
+        assert!(app.annots.is_empty(), "the side comes next");
+        let side = app.page_to_screen(0, pos2(250.0, 500.0));
+        app.click(side, false, PLAIN);
+        assert_eq!(app.annots.len(), 2);
+        let erase = app.annots.iter().find(|a| a.style.erase).unwrap().clone();
+        let line = app.annots.iter().find(|a| !a.style.erase).unwrap().clone();
+        assert!(erase.style.flat && erase.group.is_some() && erase.group == line.group);
+        let r = erase.extent();
+        assert!((r.min.y - 300.0).abs() < 1.0 && (r.max.y - 500.0).abs() < 1.0 && (r.min.x - 100.0).abs() < 1.0 && (r.max.x - 400.0).abs() < 1.0, "{r:?}");
+        // One undo step takes both.
+        app.undo();
+        assert!(app.annots.is_empty());
+        app.redo();
+        // Picking the line picks the erased area with it: moved together, deleted together.
+        app.set_tool(Tool::Select);
+        app.selected.clear();
+        let on = app.page_to_screen(0, pos2(120.0, 300.0));
+        app.click(on, false, PLAIN);
+        assert_eq!(app.selected.len(), 2);
+        let to = on + vec2(0.0, 50.0) * app.zoom;
+        drag(&mut app, on, to, PLAIN);
+        let moved = app.annots.iter().find(|a| a.style.erase).unwrap().extent();
+        assert!((moved.min.y - 350.0).abs() < 1.0, "{moved:?}");
+        app.delete_selected();
+        assert!(app.annots.is_empty());
     }
 
     #[test]

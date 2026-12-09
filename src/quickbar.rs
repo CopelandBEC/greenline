@@ -45,6 +45,7 @@ pub enum Action {
     Find,
     Export,
     Dimension,
+    Breakline,
     MatchFormat,
     TurnClockwise,
     TurnCounterclockwise,
@@ -64,7 +65,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 53] = [
+    pub const ALL: [Action; 54] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -78,6 +79,7 @@ impl Action {
         Action::Polyline,
         Action::Polygon,
         Action::Dimension,
+        Action::Breakline,
         Action::Length,
         Action::Area,
         Action::Erase,
@@ -161,6 +163,7 @@ impl Action {
             Action::Find => "Find text (Ctrl+F)",
             Action::Export => "Export flattened PDF (Ctrl+E)",
             Action::Dimension => "Dimension, not to scale (Shift+D)",
+            Action::Breakline => "Break line: hides the drawing past it (Shift+L)",
             Action::MatchFormat => "Match format: give other markups the selected one's look (Q)",
             Action::TurnClockwise => "Rotate the selected markups 90° clockwise (Ctrl+R)",
             Action::TurnCounterclockwise => "Rotate the selected markups 90° counterclockwise (Ctrl+Shift+R)",
@@ -220,6 +223,7 @@ impl Action {
             Action::Find => "🔍",
             Action::Export => "📤",
             Action::Dimension => "⟷",
+            Action::Breakline => "↯",
             Action::MatchFormat => "⎘",
             Action::TurnClockwise => "↷",
             Action::TurnCounterclockwise => "↶",
@@ -244,6 +248,7 @@ impl Action {
             Action::InsertImage => "Insert image",
             Action::Snapshot => "Snapshot",
             Action::Erase => "Erase",
+            Action::Breakline => "Break line",
             Action::Flatten => "Flatten",
             Action::InsertPage => "Insert page",
             Action::DeletePage => "Delete page",
@@ -337,7 +342,7 @@ impl Action {
     pub fn part(self) -> u8 {
         use Action::*;
         match self {
-            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
+            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
             Undo | Redo | Flatten | BringToFront | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | Delete => 1,
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
@@ -359,6 +364,7 @@ impl Action {
             Polyline => "lines path",
             Polygon => "shape outline",
             Dimension => "nts not to scale typed",
+            Breakline => "break cut short hide crop detail continues",
             Length => "distance measure",
             Area => "square feet measure",
             Erase => "white out remove sheet",
@@ -452,6 +458,16 @@ mod tests {
         assert_eq!(Action::Dimension.short(), "Dimension");
         assert_eq!(Action::InsertPage.short(), "Insert page");
         assert!(Action::ALL.iter().all(|a| a.short().len() <= 20), "names fit a narrow panel");
+    }
+
+    #[test]
+    fn every_icon_is_in_a_bundled_font() {
+        use skrifa::MetadataProvider;
+        let mut faces: Vec<Vec<u8>> = egui::FontDefinitions::default().font_data.values().map(|d| d.font.to_vec()).collect();
+        faces.push(include_bytes!("../assets/fonts/Montserrat-Regular.ttf").to_vec());
+        let has = |c: char| faces.iter().any(|f| skrifa::FontRef::new(f).is_ok_and(|f| f.charmap().map(c).is_some()));
+        let missing: Vec<(Action, char)> = Action::ALL.iter().flat_map(|a| a.icon().chars().filter(|c| !has(*c)).map(move |c| (*a, c))).collect();
+        assert!(missing.is_empty(), "drawn as boxes: {missing:?}");
     }
 
     #[test]
