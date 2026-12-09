@@ -697,7 +697,13 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
     let changed = |key: &str| differs(nums(was, key), nums(now, key), 0.05);
     // `/RD` in the order it was written: format 0's where Greenline wrote it,
     // else as Revu writes it.
-    let rd = Rd { was: format == 0, now: format == 0 && legacy_rd(now, !changed("RD")) };
+    // (A leader left as it was on a callout moved by its rectangle alone went along with it.)
+    let center = |d: &Dictionary| nums(d, "Rect").filter(|r| r.len() == 4).map(|r| egui::vec2((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0));
+    let shift = match (changed("CL"), center(was), center(now)) {
+        (false, Some(c0), Some(c1)) => c1 - c0,
+        _ => egui::Vec2::ZERO,
+    };
+    let rd = Rd { was: format == 0, now: format == 0 && legacy_rd(now, !changed("RD"), shift) };
     let inner_rect = |d: &Dictionary, at: &[f32]| inner_rect(d, at, if std::ptr::eq(d, was) { rd.was } else { rd.now });
     let strokes = |d: &Dictionary| d.get(b"InkList").and_then(Object::as_array).ok().map(|l| l.iter().filter_map(floats).collect::<Vec<_>>());
     let ink_changed = || {
@@ -720,7 +726,7 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
                 let i = inner_rect(d, &r);
                 vec![i[2] - i[0], i[3] - i[1]]
             });
-            changed("CL") || differs(size(was), size(now), 0.05)
+            changed("CL") || differs(extra_tips(was), extra_tips(now), 0.05) || differs(size(was), size(now), 0.05)
         }
         // Placed by its rectangle less `/RD`: as written, it goes along with
         // its annotation (on a page cropped there since, say).
@@ -1051,14 +1057,7 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
         a.style.end = end_from(&le(now), now.has(b"IC"));
     }
     let middle = a.text_box().map(|r| r.center());
-    // Its other leaders' tips, from the same bend (`/CLEx`; whole leaders in Revu's
-    // `/BsiCLAux`, the first `/CL`, when one was bent on its own there).
-    let extra = |d: &Dictionary| -> Option<Vec<f32>> {
-        nums(d, "CLEx").or_else(|| {
-            let aux = d.get(b"BsiCLAux").ok()?.as_array().ok()?;
-            Some(aux.iter().skip(1).filter_map(floats).filter(|v| v.len() >= 2).flat_map(|v| [v[0], v[1]]).collect())
-        })
-    };
+    let extra = extra_tips;
     if let Kind::Callout { leaders, .. } = &mut a.kind {
         if differs(extra(was), extra(now), 0.05) {
             let first = leaders.first().copied().filter(|_| hidden);
@@ -1138,15 +1137,28 @@ fn inner_rect(d: &Dictionary, at: &[f32], legacy: bool) -> [f32; 4] {
 /// side of its box, where Greenline and Revu both start it (format 0's, when
 /// both do: then the two boxes are one); for others, `unchanged` (theirs are
 /// alike on all sides but for a note whose box is set taller).
-fn legacy_rd(d: &Dictionary, unchanged: bool) -> bool {
+///
+/// `shift`: how far its rectangle went with its leader left as it was (moved
+/// by its rectangle alone, as PDFium moves one), its leader taken along.
+fn legacy_rd(d: &Dictionary, unchanged: bool, shift: egui::Vec2) -> bool {
     let (Some(cl), Some(at)) = (nums(d, "CL").filter(|cl| cl.len() >= 6), nums(d, "Rect").filter(|r| r.len() == 4)) else { return unchanged };
-    let p = egui::pos2(cl[cl.len() - 2], cl[cl.len() - 1]);
+    let p = egui::pos2(cl[cl.len() - 2], cl[cl.len() - 1]) + shift;
     // How far the point is from the nearest middle of a side of the box.
     let off = |r: [f32; 4]| {
         let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
         [(r[0], cy), (r[2], cy), (cx, r[1]), (cx, r[3])].into_iter().map(|(x, y)| (p - egui::pos2(x, y)).length()).fold(f32::INFINITY, f32::min)
     };
     off(inner_rect(d, &at, true)) <= off(inner_rect(d, &at, false)) + 0.05
+}
+
+/// A callout's other leaders' tips, from the same bend (`/CLEx`; whole
+/// leaders in Revu's `/BsiCLAux`, the first `/CL`, when one was bent on its
+/// own there), as [x, y, …].
+fn extra_tips(d: &Dictionary) -> Option<Vec<f32>> {
+    nums(d, "CLEx").or_else(|| {
+        let aux = d.get(b"BsiCLAux").ok()?.as_array().ok()?;
+        Some(aux.iter().skip(1).filter_map(floats).filter(|v| v.len() >= 2).flat_map(|v| [v[0], v[1]]).collect())
+    })
 }
 
 /// Whether two hatches read back (`hatch_back`) draw alike: tile, width, lines and dots.
@@ -1909,6 +1921,17 @@ mod tests {
         revise(&mut b, &was, &was, &m, egui::Vec2::ZERO, 0);
         assert!(matches!(b.kind, Kind::Callout { pos, .. } if (pos - pos2(100.0, 100.0)).length() < 0.01), "{:?}", b.kind);
 
+        // Moved 40 down by its rectangle alone (its leader left as it was): all of it goes along.
+        let mut a = annot(Kind::Callout { anchor: pos2(300.0, 140.0), pos: pos2(100.0, 100.0), box_w: 100.0, text: "Lap\nand seal".into(), size: 10.0, leaders: vec![] });
+        a.style.box_h = Some(60.0);
+        let was = exported(&a, &on).unwrap();
+        let mut now = was.clone();
+        let r = nums(&was, "Rect").unwrap();
+        now.set("Rect", reals(&[r[0], r[1] - 40.0, r[2], r[3] - 40.0]));
+        let mut b = a.clone();
+        revise(&mut b, &was, &now, &m, egui::vec2(0.0, 40.0), 0);
+        assert!(matches!(b.kind, Kind::Callout { pos, anchor, .. } if (pos - pos2(100.0, 140.0)).length() < 0.01 && (anchor - pos2(300.0, 180.0)).length() < 0.01), "{:?}", b.kind);
+
         let line = annot(Kind::Line { a: pos2(100.0, 100.0), b: pos2(200.0, 100.0) });
         let r = nums(&exported(&line, &on).unwrap(), "Rect").unwrap();
         assert_eq!((r[2] - r[0], r[3] - r[1]), (138.0, 38.0));
@@ -1996,6 +2019,17 @@ mod tests {
         assert_eq!(nums(&was, "CLEx").unwrap(), [1070.0, 572.0, 1150.0, 602.0]);
         let Kind::Callout { leaders, .. } = &b.kind else { unreachable!() };
         assert_eq!(leaders, &[pos2(1070.0, 220.0), pos2(1100.0, 292.0)]);
+        // An extra leader taken round to the other side, its rectangle as big as before but elsewhere
+        // (its center 20 left, as `carry` passes on): the box stays.
+        let was = exported(&callout, &on).unwrap();
+        let mut now = was.clone();
+        let (at, rd) = (nums(&was, "Rect").unwrap(), nums(&was, "RD").unwrap());
+        now.set("Rect", reals(&[at[0] - 20.0, at[1], at[2] - 20.0, at[3]]));
+        now.set("RD", reals(&[rd[0] + 20.0, rd[1], rd[2] - 20.0, rd[3]]));
+        now.set("CLEx", reals(&[1070.0, 572.0, 890.0, 602.0]));
+        let mut b = callout.clone();
+        revise(&mut b, &was, &now, &m, egui::vec2(-20.0, 0.0), FORMAT);
+        assert!(matches!(&b.kind, Kind::Callout { pos, anchor, leaders, .. } if *pos == pos2(910.0, 70.0) && *anchor == pos2(970.0, 210.0) && leaders[1] == pos2(890.0, 190.0)), "{:?}", b.kind);
         // Revu's own way for a leader bent on its own: whole leaders, the first `/CL`.
         let (_, b) = edit(&callout, &|d| {
             d.remove(b"CLEx");
