@@ -7,6 +7,7 @@ pub mod carry;
 pub mod cli;
 pub mod fonts;
 pub mod forms;
+pub mod help;
 pub mod instance;
 pub mod mcp;
 pub mod measure;

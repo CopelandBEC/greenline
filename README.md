@@ -25,7 +25,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `Ctrl+Shift+V` | Paste in place: markups where they were copied from. `Ctrl+V` with a picture on the clipboard pastes it as an image markup |
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the whole of the selected notes (also the **B I U** buttons) |
 | `1`–`6`, `[` `]`, `{` `}` | Color (CopelandBEC medium green by default, then red, blue, black, orange, yellow), line width, text size; the swatch beside the colors sets a fill, its opacity and a hatch; the sample beside the width picks a line type (dashed, dotted, or from the pattern library) |
-| Pattern library | Bluebeam line type (`.blx`) and hatch (`.bhx`) files: import your own from the line type and hatch lists, or point `F1` at a shared folder (your firm's standards); markups keep their pattern, so they draw the same elsewhere |
+| Pattern library | Bluebeam line type (`.blx`) and hatch (`.bhx`) files: import your own from the line type and hatch lists, or point Settings (`F1`) at a shared folder (your firm's standards); markups keep their pattern, so they draw the same elsewhere |
 | `S` `O` `M` `G` | Thumbnails, overview, markup list, go to page |
 | `W` / `F` / `Z` | Fit width / fit page / zoom to the selected markups — or click the zoom % in the status bar for fit, actual size and presets |
 | `Ctrl+F` | Find text in the document: matches are highlighted on the sheets; `Enter` / `F3` next, `Shift` for previous, `Esc` closes |
@@ -39,7 +39,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `Ctrl+G` / `Ctrl+Shift+G` | Group / ungroup the selection (Alt+click picks one piece of a group) |
 | Arrows | With a selection: nudge it (`Shift` for bigger steps); otherwise previous/next page and scroll |
 | `Ctrl+E` / `Ctrl+Alt+E` | Export flattened / editable PDF next to the original (placed photos go in as compact JPEGs; an editable PDF's notes, callouts, arrows, shapes and measurements are native annotations that can be edited in Bluebeam Revu (measurements keep their scale there), and it carries its markups, so opened in Greenline again, anywhere, they come back as markups, with the edits made in Revu); **Export → Measurements (CSV)** lists every measurement's length, area, width and height for a takeoff; **Export → Smaller copy** writes `<name>_smaller.pdf` with big scans and photos brought down to 200 dpi and recompressed, and names any page worth a second look |
-| `F1` | All shortcuts, your name for exported comments, the pattern library folder, and appearance (light, dark — soft cool grays — or follow the system) |
+| `F1` | Help: a short guide by topic with each one's keys, and a search across them. Its Settings page has your name for exported comments, appearance (light, dark — soft cool grays — or follow the system), spell check, and the pattern library and templates folders |
 
 Markups autosave (`%APPDATA%\Greenline` on Windows, `~/.local/share/greenline` on Linux; an old Redline folder is moved there on first launch); the source PDF is never modified (moved, inserted and deleted pages are kept with the markups, and exports come out in that order). Stamp images are copied into `images/` there, so placed stamps keep working if the original file moves.
 

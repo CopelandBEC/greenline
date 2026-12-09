@@ -703,6 +703,9 @@ pub struct App {
     edit_needs_focus: bool,
     goto: Option<String>,
     show_help: bool,
+    /// The help guide's page, and what's searched for there.
+    help_page: crate::help::Page,
+    help_query: String,
     /// The window for picking the tool panel's buttons.
     customize_bar: bool,
     /// The tool panel's grip is being dragged (to dock it or float it elsewhere).
@@ -934,6 +937,8 @@ impl App {
             edit_needs_focus: false,
             goto: None,
             show_help: false,
+            help_page: Default::default(),
+            help_query: String::new(),
             customize_bar: false,
             tool_drag: false,
             palette: None,
@@ -2653,7 +2658,7 @@ impl App {
                     });
                 }
                 ui.horizontal(|ui| {
-                    choose_dir = ui.button("Templates folder…").on_hover_text("A folder of PDFs to start from, such as the firm's shared templates (also in F1)").clicked();
+                    choose_dir = ui.button("Templates folder…").on_hover_text("A folder of PDFs to start from, such as the firm's shared templates (also in Help (F1) ▸ Settings)").clicked();
                     add = ui.button("Add a PDF…").on_hover_text("Keep a PDF of your own as a template").clicked();
                 });
                 ui.add_space(4.0);
@@ -3091,7 +3096,7 @@ impl App {
         if self.pages.is_empty() {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.status, FontId::proportional(18.0), ui.visuals().text_color());
             // Where to start, for someone new.
-            let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 shortcuts   ·   Panels ⏷ ▸ Tool panel for buttons";
+            let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 help   ·   Panels ⏷ ▸ Tool panel for buttons";
             ui.painter().text(rect.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, more, FontId::proportional(13.0), ui.visuals().weak_text_color());
         }
         if let Some(right) = right {
@@ -7143,7 +7148,7 @@ impl App {
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     if hits.is_empty() {
-                        ui.weak("Nothing by that name. Try another word, or F1 for every shortcut.");
+                        ui.weak("Nothing by that name. Try another word, or F1 for help.");
                     }
                     for (i, a) in hits.iter().enumerate() {
                         let (name, key) = match a.name().rsplit_once(" (") {
@@ -8109,7 +8114,7 @@ impl App {
                 }
             }
         });
-        if ui.button("Import hatches (.bhx)…").on_hover_text("Add Bluebeam hatch files to your own library. A shared folder can be set in F1.").clicked() {
+        if ui.button("Import hatches (.bhx)…").on_hover_text("Add Bluebeam hatch files to your own library. A shared folder can be set in Help (F1) ▸ Settings.").clicked() {
             self.ask = Some(Pick::Patterns);
         }
         if let Some(p) = pick {
@@ -8154,7 +8159,7 @@ impl App {
                     }
                 }
             });
-            if ui.button("Import line types (.blx)…").on_hover_text("Add Bluebeam line type files to your own library. A shared folder can be set in F1.").clicked() {
+            if ui.button("Import line types (.blx)…").on_hover_text("Add Bluebeam line type files to your own library. A shared folder can be set in Help (F1) ▸ Settings.").clicked() {
                 self.ask = Some(Pick::Patterns);
                 ui.close();
             }
@@ -8172,7 +8177,7 @@ impl App {
         ui.horizontal(|ui| {
             // The help button holds the right edge; the path truncates before it.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("?").on_hover_text("Shortcuts (F1)").clicked() {
+                if ui.button("?").on_hover_text("Help and settings (F1)").clicked() {
                     self.show_help = !self.show_help;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -9531,137 +9536,121 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new(format!("Greenline {} — shortcuts", env!("CARGO_PKG_VERSION"))).open(&mut open).resizable(false).show(ctx, |ui| {
-            egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                let rows = [
-                    ("C", "Callout: press on the target, drag to where the note goes (click = quick note)"),
-                    ("T", "Text box (click, or drag for width)"),
-                    ("K / R / B / H", "Revision cloud / rectangle / ellipse / highlight (drag; Shift: square or circle)"),
-                    ("H on text", "The highlighter follows the text: drag from a word to another and each line between is highlighted (Alt+drag: a plain box)"),
-                    ("A / L / P", "Arrow / line / pen"),
-                    ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
-                    ("Shift+L", "Break line: drag across a drawing (or click the line's two ends), then click on the side to hide, as far out as it should go; the sheet there is erased and grouped with the line, so moving or deleting the line takes it along"),
-                    ("Shift+D", "Dimension (not to scale): drag or click its two ends, then type its value (double-click or Enter on it to change the value)"),
-                    ("D / E", "Measure length / area: click the points, double-click or Enter to finish (drag: one segment / a rectangle)"),
-                    ("Y", "Review: markups proposed by agents (greenline-cli); accept or reject each, or a whole batch"),
-                    ("U", "Scale: pick the drawing scale, use one written on the sheet, calibrate, or add a region for a detail"),
-                    ("V or Esc", "Select: drag to move, handles to resize, double-click or Enter to edit text"),
-                    ("Ctrl/Shift+click", "Add to or remove from selection (also in the markup list)"),
-                    ("Ctrl+click, callout selected", "Add another leader, arrowhead at the click; its tail meets the first leader's bend"),
-                    ("Drag on empty page", "Select every markup the box crosses (Ctrl/Shift adds)   ·   Ctrl+A all on page"),
-                    ("Esc / Ctrl+Enter", "Finish typing"),
-                    ("Ctrl+B / I / U", "Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the selected notes (also the B I U buttons)"),
-                    ("1–6", "Color (applies to all selected)   ·   fill swatch beside the colors: fill, opacity and hatch"),
-                    ("Line sample beside the width", "Line type: dashed, dotted, or one from the pattern library (set its folder below)"),
-                    ("[ ]", "Line width   ·   { } text size (4–72 pt; type any size in the toolbar, or ⏷ ▸ Fit text to box)"),
-                    ("Note box edges", "Drag a note's right edge for its width, its bottom edge or corner for its height (or draw the box with T); Left ⏷ aligns its text left, center or right and top, middle or bottom"),
-                    ("Shift while drawing or dragging", "Keeps lines, arrows, measurements, line ends and moves straight: across, up and down, or at 45°"),
-                    ("Arrange ⏷ (toolbar)", "Align the selected markups' left, center, right, top, middle or bottom edges (one on its own, or one group: to the page), or center them on the page"),
-                    ("Del", "Delete selection   ·   Ctrl+D duplicate"),
-                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / cut / paste markups (pasted where the pointer is, also into another tab); text copied from another program pastes as a note"),
-                    ("Ctrl+Shift+V", "Paste in place: the markups where they were copied from, on the page under the pointer"),
-                    ("Ctrl+V with a picture copied", "Pastes it on the sheet as an image markup (a Snapshot, or a picture from another program)"),
-                    ("Ctrl+click, polyline or polygon selected", "Add a corner on a side (Ctrl+click a corner to take it away)"),
-                    ("Right-click a markup", "Cut, copy, delete, stack order, flatten or unflatten, group"),
-                    ("Flatten (right-click)", "Makes markups part of the sheet: drawn under the others, not picked, and erasable with the Erase tool (tool menu); Snapshot copies part of the sheet to the clipboard"),
-                    ("Arrow sample beside the line type", "End of the selected callouts and arrows: arrow, open arrow, dot, open dot, dash, slash or none"),
-                    ("Q", "Match format: select a markup, press Q, then click (or drag a box round) markups to give them its color, line, fill, ends and text style; Esc ends"),
-                    ("Ctrl+R / Ctrl+Shift+R", "Rotate the selected markups 90° clockwise / counterclockwise about their middle   ·   Ctrl+Shift+H / Ctrl+Shift+J flip them horizontally / vertically (Arrange ⏷ and right-click too)"),
-                    ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
-                    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
-                    ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
-                    ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
-                    ("S / O / M / I", "Page thumbnails / overview of all pages / markup list / stamps"),
-                    ("Shift+E / Shift+S", "Erase part of the sheet / snapshot part of it to the clipboard: drag a box, or click out an outline"),
-                    ("Ctrl+G / Ctrl+Shift+G", "Group / ungroup the selection   ·   Alt+click one piece of a group"),
-                    ("In overview", "Arrows move, Enter opens, Ctrl+wheel resizes, O or Esc closes"),
-                    ("Pages", "Drag a thumbnail (sidebar or overview) to move the page; right-click to open it in a new tab (another view of the same document) or split view, insert blank pages or pages from another PDF, rotate, or delete"),
-                    ("In overview", "Ctrl+click / Shift+click pick pages (Ctrl+A all) to drag or delete (Del) together"),
-                    ("Wheel / Ctrl+wheel", "Scroll / zoom at cursor"),
-                    ("Middle or right drag, Space+drag", "Pan"),
-                    ("W / F / G", "Fit width / fit page / go to page"),
-                    ("Z", "Zoom to the selected markups"),
-                    ("Ctrl+Tab / Ctrl+W", "Next tab (Shift: previous; also Ctrl+PgDn/PgUp) / close tab — opening another PDF opens it in a new tab; drag a tab to move it"),
-                    ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there (or drag the tab onto a side); ⇄ swaps the sides"),
-                    ("Ctrl+K", "Find a command: type a few letters of what you want (a tool, an action, a panel) and press Enter; each shows its shortcut"),
-                    ("Ctrl+Shift+T", "Tool panel: buttons you pick for tools and actions (Panels ⏷ ▸ Customize tool panel…); drag its grip to any edge of the window, or leave it floating; right-click the grip for names and docking"),
-                    ("Ctrl+N", "New document: blank (pick the page size and count) or from a template (a copy of one of the PDFs in the templates folder set below), then mark up or drop images on it"),
-                    ("Shift+I or drop an image", "Insert a PNG or JPEG photo or sketch as a markup: Shift+I picks one (also tool menu ▸ Insert image…); one dropped on a sheet is placed there"),
-                    ("Ctrl+F", "Find text in the document: Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes"),
-                    ("Zoom % (status bar)", "Click for fit width, fit page, actual size and preset zooms"),
-                    ("PgUp PgDn ← →  Home End", "Previous / next page"),
-                    ("Arrows with a selection", "Nudge it 1 pixel at the current zoom (Shift: 10)"),
-                ];
-                for (k, d) in rows {
-                    ui.strong(k);
-                    ui.label(d);
-                    ui.end_row();
+        let title = format!("Greenline {} — help", env!("CARGO_PKG_VERSION"));
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(true).default_size([860.0, 580.0]).min_size([560.0, 320.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.help_query).hint_text("🔍 Search the help").desired_width(240.0));
+                if !self.help_query.is_empty() && ui.small_button("Clear").clicked() {
+                    self.help_query.clear();
                 }
             });
+            ui.add_space(4.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Your name on editable-export comments:");
-                let hint = default_author();
-                if ui.add(egui::TextEdit::singleline(&mut self.prefs.author).hint_text(hint).desired_width(180.0)).changed() {
-                    self.prefs_dirty = true;
-                }
+            let height = ui.available_height();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    crate::help::nav(ui, &mut self.help_page, &mut self.help_query);
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_salt(("help", self.help_page, self.help_query.clone())).auto_shrink(false).max_height(height).show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
+                        if crate::help::page(ui, &mut self.help_page, &mut self.help_query) {
+                            self.settings(ui);
+                        }
+                    });
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label("Appearance:");
-                for (t, name) in [(egui::ThemePreference::System, "System"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")] {
-                    if ui.selectable_value(&mut self.prefs.theme, t, name).changed() {
-                        ctx.set_theme(t);
-                        self.prefs_dirty = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Pattern library folder:");
-                match &self.prefs.pattern_dir {
-                    Some(d) => ui.monospace(d.display().to_string()),
-                    None => ui.weak("none"),
-                };
-                if ui.button("Choose…").on_hover_text("A folder of Bluebeam line type (.blx) and hatch (.bhx) files, such as your firm's shared standards").clicked() {
-                    self.ask = Some(Pick::PatternDir);
-                }
-                if self.prefs.pattern_dir.is_some() && ui.button("Clear").clicked() {
-                    self.prefs.pattern_dir = None;
-                    self.prefs_dirty = true;
-                    self.reload_patterns();
-                }
-                if ui.button("Reload").on_hover_text("Read the library again after its files change").clicked() {
-                    self.reload_patterns();
-                }
-            });
-            if ui.checkbox(&mut self.prefs.spellcheck, "Check spelling while typing notes (right-click a word for suggestions)").changed() {
-                self.prefs_dirty = true;
-                crate::spell::warm();
-            }
-            ui.horizontal(|ui| {
-                ui.label("Templates folder:");
-                match &self.prefs.template_dir {
-                    Some(d) => ui.monospace(d.display().to_string()),
-                    None => ui.weak("none"),
-                };
-                if ui.button("Choose…").on_hover_text("A folder of PDFs a new document can start from (New ▸ From a template), such as the firm's shared sketch pads").clicked() {
-                    self.ask = Some(Pick::TemplateDir);
-                }
-                if self.prefs.template_dir.is_some() && ui.button("Clear").clicked() {
-                    self.prefs.template_dir = None;
-                    self.prefs_dirty = true;
-                }
-            });
-            let (nl, nh) = (self.patterns.line_types.len(), self.patterns.hatches.len());
-            ui.weak(format!("{nl} line types and {nh} hatches; your own imports are kept in {}.", patterns::own_dir().display()));
-            for p in self.patterns.problems.iter().take(3) {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("Couldn't read {p}"));
-            }
-            ui.weak(format!("Markups autosave to {} as you go; the original PDF is never modified.", sidecar::dir().display()));
-            ui.weak(format!("Greenline {}", env!("CARGO_PKG_VERSION")));
         });
         if !open {
             self.show_help = false;
         }
+    }
+
+    /// The help guide's Settings page.
+    fn settings(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let group = |ui: &mut Ui, title: &str| {
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new(title).strong().size(15.0));
+            ui.add_space(2.0);
+        };
+        ui.label(egui::RichText::new("Settings").size(20.0).strong().color(crate::theme::accent(ui.visuals())));
+
+        group(ui, "You");
+        ui.horizontal(|ui| {
+            ui.label("Your name on editable-export comments:");
+            let hint = default_author();
+            if ui.add(egui::TextEdit::singleline(&mut self.prefs.author).hint_text(hint).desired_width(180.0)).changed() {
+                self.prefs_dirty = true;
+            }
+        });
+
+        group(ui, "Appearance");
+        ui.horizontal(|ui| {
+            for (t, name) in [(egui::ThemePreference::System, "Follow the system"), (egui::ThemePreference::Light, "Light"), (egui::ThemePreference::Dark, "Dark")] {
+                if ui.selectable_value(&mut self.prefs.theme, t, name).changed() {
+                    ctx.set_theme(t);
+                    self.prefs_dirty = true;
+                }
+            }
+        });
+
+        group(ui, "Spelling");
+        if ui.checkbox(&mut self.prefs.spellcheck, "Check spelling while typing notes (right-click a word for suggestions)").changed() {
+            self.prefs_dirty = true;
+            crate::spell::warm();
+        }
+
+        group(ui, "Line types and hatches");
+        ui.horizontal(|ui| {
+            ui.label("Shared library folder:");
+            match &self.prefs.pattern_dir {
+                Some(d) => ui.monospace(d.display().to_string()),
+                None => ui.weak("none"),
+            };
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Choose…").on_hover_text("A folder of Bluebeam line type (.blx) and hatch (.bhx) files, such as your firm's shared standards").clicked() {
+                self.ask = Some(Pick::PatternDir);
+            }
+            if self.prefs.pattern_dir.is_some() && ui.button("Clear").clicked() {
+                self.prefs.pattern_dir = None;
+                self.prefs_dirty = true;
+                self.reload_patterns();
+            }
+            if ui.button("Reload").on_hover_text("Read the library again after its files change").clicked() {
+                self.reload_patterns();
+            }
+        });
+        let (nl, nh) = (self.patterns.line_types.len(), self.patterns.hatches.len());
+        ui.weak(format!("{nl} line types and {nh} hatches. Your own imports are kept in {}.", patterns::own_dir().display()));
+        for p in self.patterns.problems.iter().take(3) {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("Couldn't read {p}"));
+        }
+
+        group(ui, "Templates");
+        ui.horizontal(|ui| {
+            ui.label("Templates folder:");
+            match &self.prefs.template_dir {
+                Some(d) => ui.monospace(d.display().to_string()),
+                None => ui.weak("none"),
+            };
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Choose…").on_hover_text("A folder of PDFs a new document can start from (New ▸ From a template), such as the firm's shared sketch pads").clicked() {
+                self.ask = Some(Pick::TemplateDir);
+            }
+            if self.prefs.template_dir.is_some() && ui.button("Clear").clicked() {
+                self.prefs.template_dir = None;
+                self.prefs_dirty = true;
+            }
+        });
+
+        group(ui, "Where your work is kept");
+        ui.weak(format!("Markups save as you go to {}. The original PDF is never changed.", sidecar::dir().display()));
+        ui.add_space(8.0);
     }
 }
 
