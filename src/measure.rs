@@ -265,8 +265,12 @@ pub fn relabel(annots: &mut [Annot], scales: &[Scale], units: Units) -> bool {
             continue;
         }
         let (m, why) = (measured(a, scales), problem(a, scales));
-        if let Kind::Measure { name, value, .. } = &mut a.kind {
-            let v = value_text(name, m.as_ref(), why, units);
+        if let Kind::Measure { name, value, typed, .. } = &mut a.kind {
+            // A dimension written in reads as written.
+            let v = match typed {
+                Some(t) => t.clone(),
+                None => value_text(name, m.as_ref(), why, units),
+            };
             if *value != v {
                 *value = v;
                 changed = true;
@@ -577,7 +581,7 @@ mod tests {
         let scales = vec![Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\"")];
         let mk = |pts: Vec<Pos2>, area| Annot {
             id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(),
-            kind: Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 10.0 },
+            kind: Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 10.0 },
         };
         let line = mk(vec![pos2(0.0, 0.0), pos2(18.0 * 3.0, 0.0), pos2(18.0 * 3.0, 18.0 * 4.0)], false);
         let m = measured(&line, &scales).unwrap();
@@ -615,7 +619,7 @@ mod tests {
         let touching = [pos2(100.0, 100.0), pos2(100.0, 250.0), pos2(200.0, 200.0), pos2(300.0, 100.0), pos2(300.0, 300.0), pos2(200.0, 200.0)];
         assert!(not_simple(&touching), "but it touches");
         assert!(!not_simple(&[pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 10.0), pos2(0.0, 10.0)]));
-        let mut a = vec![Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Measure { pts: bowtie, area: true, name: String::new(), value: String::new(), size: 10.0 } }];
+        let mut a = vec![Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Measure { pts: bowtie, area: true, name: String::new(), value: String::new(), typed: None, size: 10.0 } }];
         relabel(&mut a, &scales, Units::Imperial);
         assert_eq!(a[0].label(), "outline crosses itself");
         assert!(measured(&a[0], &scales).is_none());

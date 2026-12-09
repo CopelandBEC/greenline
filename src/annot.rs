@@ -81,6 +81,10 @@ pub struct Style {
     /// over the sheet and the flattened markups under it.
     #[serde(skip_serializing_if = "is_false")]
     pub erase: bool,
+    /// A break line's symbol: the line that owns the erased area grouped with
+    /// it (an editable export fixes the two in the page together).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub breakline: bool,
 }
 
 /// The end of a callout leader or an arrow, at its tip.
@@ -247,7 +251,20 @@ pub enum Kind {
     /// Measurement: a length along open `pts`, or the area inside them when
     /// `area`. `value` is the text drawn on the sheet (`name: 12'-6"`), kept up
     /// to date from the page's scale by `measure::relabel`.
-    Measure { pts: Vec<Pos2>, area: bool, #[serde(default)] name: String, #[serde(default)] value: String, size: f32 },
+    ///
+    /// `typed`: a dimension written in rather than measured (drawings not to
+    /// scale): drawn as it is, whatever the page's scale.
+    Measure {
+        pts: Vec<Pos2>,
+        area: bool,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<String>,
+        size: f32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +309,27 @@ pub const COLORS: [(Rgb, &str); 6] = [
     ([240, 120, 0], "Orange"),
     ([255, 214, 0], "Yellow"),
 ];
+
+/// More markup colors, in the color menu beside the six above (which keep keys 1–6).
+pub const MORE_COLORS: [(Rgb, &str); 12] = [
+    ([0x44, 0x69, 0x04], "Dark green"),
+    ([0, 150, 136], "Teal"),
+    ([0, 170, 230], "Cyan"),
+    ([20, 40, 120], "Navy"),
+    ([120, 60, 200], "Purple"),
+    ([220, 0, 150], "Magenta"),
+    ([255, 120, 170], "Pink"),
+    ([140, 0, 20], "Dark red"),
+    ([130, 80, 30], "Brown"),
+    ([120, 120, 120], "Gray"),
+    ([190, 190, 190], "Light gray"),
+    ([255, 255, 255], "White"),
+];
+
+/// A color's name if it's one of the named ones.
+pub fn color_name(c: Rgb) -> Option<&'static str> {
+    COLORS.iter().chain(MORE_COLORS.iter()).find(|x| x.0 == c).map(|x| x.1)
+}
 
 // ---------------------------------------------------------------------------
 // Text layout (Helvetica metrics; Liberation Sans on screen is metric-compatible)
@@ -393,8 +431,9 @@ pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range
     out
 }
 
+/// The margin between a note's box and its text (kept tight, as on a drawing).
 pub fn pad(size: f32) -> f32 {
-    0.45 * size
+    0.25 * size
 }
 pub fn line_h(size: f32) -> f32 {
     1.2 * size
@@ -612,6 +651,7 @@ impl Annot {
             Kind::Poly { closed: false, .. } => "Polyline",
             Kind::Poly { closed: true, .. } => "Polygon",
             Kind::Image { .. } => "Stamp",
+            Kind::Measure { typed: Some(_), .. } => "Dimension",
             Kind::Measure { area: false, .. } => "Length",
             Kind::Measure { area: true, .. } => "Area",
         }
@@ -722,11 +762,12 @@ impl Annot {
                 image.hash(&mut h);
                 name.hash(&mut h);
             }
-            Kind::Measure { pts: v, area, name, value, size } => {
+            Kind::Measure { pts: v, area, name, value, typed, size } => {
                 pts(&mut h, v);
                 area.hash(&mut h);
                 name.hash(&mut h);
                 value.hash(&mut h);
+                typed.hash(&mut h);
                 f(&mut h, *size);
             }
         }
@@ -820,7 +861,61 @@ impl Annot {
     /// page `size` before turning): its points go where they are on the
     /// turned page. Notes and images stay upright, centered where they were.
     pub fn turn(&mut self, degrees: i32, size: Vec2) {
-        let f = |p: Pos2| turn_point(p, degrees, size);
+        self.map_points(|p| turn_point(p, degrees, size));
+    }
+
+    /// The box round the markup's own points (no line width or arrowheads):
+    /// what turning and mirroring go round, so a turn and its undo agree.
+    pub fn extent(&self) -> Rect {
+        let pts = |v: &[Pos2]| v.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
+        match &self.kind {
+            Kind::Callout { anchor, leaders, .. } => {
+                let mut r = self.text_box().unwrap_or(Rect::NOTHING).union(Rect::from_min_max(*anchor, *anchor));
+                for t in leaders {
+                    r = r.union(Rect::from_min_max(*t, *t));
+                }
+                r
+            }
+            Kind::Text { .. } => self.text_box().unwrap_or(Rect::NOTHING),
+            Kind::Cloud { rect } | Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => *rect,
+            Kind::Arrow { a, b } | Kind::Line { a, b } => pts(&[*a, *b]),
+            Kind::Pen { pts: v } | Kind::Poly { pts: v, .. } | Kind::Measure { pts: v, .. } => pts(v),
+        }
+    }
+
+    /// The box turning and mirroring go round: `extent`, but with notes and
+    /// images (which stay upright) as their centers, the points that do turn.
+    /// A quarter turn about its center turns it into itself, so a turn one way
+    /// and then the other goes round the same center and puts everything back.
+    pub fn turn_extent(&self) -> Rect {
+        let at = |p: Pos2| Rect::from_min_max(p, p);
+        let note = self.text_box().map(|r| at(r.center()));
+        match &self.kind {
+            Kind::Callout { anchor, leaders, .. } => leaders.iter().fold(note.unwrap_or(Rect::NOTHING).union(at(*anchor)), |r, t| r.union(at(*t))),
+            Kind::Text { .. } => note.unwrap_or(Rect::NOTHING),
+            Kind::Image { rect, .. } => at(rect.center()),
+            _ => self.extent(),
+        }
+    }
+
+    /// Turns the markup a quarter about `c`, clockwise on the sheet (or
+    /// counterclockwise). Notes and images stay upright, centered where they go.
+    pub fn rotate_about(&mut self, c: Pos2, clockwise: bool) {
+        self.map_points(|p| {
+            let d = p - c;
+            if clockwise { c + vec2(-d.y, d.x) } else { c + vec2(d.y, -d.x) }
+        });
+    }
+
+    /// Mirrors the markup across the vertical line through `c` (`horizontal`:
+    /// left and right swap) or the horizontal one. Text and images stay readable.
+    pub fn mirror_about(&mut self, c: Pos2, horizontal: bool) {
+        self.map_points(|p| if horizontal { pos2(2.0 * c.x - p.x, p.y) } else { pos2(p.x, 2.0 * c.y - p.y) });
+    }
+
+    /// Moves each point through `f`, a quarter turn or a mirror (rectangles stay
+    /// rectangles); notes and images move so their centers follow.
+    fn map_points(&mut self, f: impl Fn(Pos2) -> Pos2) {
         let fr = |r: Rect| Rect::from_two_pos(f(r.min), f(r.max));
         let note = self.text_box();
         match &mut self.kind {
@@ -1480,9 +1575,63 @@ pub fn simplify(pts: &[Pos2], eps: f32) -> Vec<Pos2> {
     }
 }
 
+/// The break-line symbols (by index) that go into the sheet with the erased
+/// area grouped with them: an editable export burns them in too, as a line
+/// movable elsewhere would leave its erasure behind. Other markups in the
+/// group stay markups.
+pub fn burned_with_erasure(annots: &[Annot]) -> std::collections::HashSet<usize> {
+    let erased: std::collections::HashSet<(usize, u64)> = annots.iter().filter(|a| a.style.erase && a.style.flat).filter_map(|a| a.group.map(|g| (a.page, g))).collect();
+    (0..annots.len()).filter(|&i| annots[i].style.breakline && !annots[i].style.flat && annots[i].group.is_some_and(|g| erased.contains(&(annots[i].page, g)))).collect()
+}
+
+/// A break line from `a` to `b` cutting a drawing short, the drawing hidden on the side
+/// `side` is on, as far from the line as `side` is: the line's points (straight, with the
+/// standard Z in its middle) and the outline of the part it hides, kept on a `page` that
+/// size. None while `side` is (nearly) on the line or the line is too short.
+pub fn breakline(a: Pos2, b: Pos2, side: Pos2, page: Vec2) -> Option<(Vec<Pos2>, Vec<Pos2>)> {
+    let len = (b - a).length();
+    if len < 4.0 {
+        return None;
+    }
+    let u = (b - a) / len;
+    let mut n = u.rot90();
+    let mut depth = (side - a).dot(n);
+    if depth < 0.0 {
+        n = -n;
+        depth = -depth;
+    }
+    if depth < 1.0 {
+        return None;
+    }
+    // The Z: a little more than a tenth of the line, kept readable on short and long ones.
+    let w = (len * 0.06).clamp(3.0, 12.0);
+    let mid = a + (b - a) / 2.0;
+    let line = vec![a, mid - u * w, mid - u * (w / 3.0) + n * (w * 1.6), mid + u * (w / 3.0) - n * (w * 1.6), mid + u * w, b];
+    let sheet = Rect::from_min_size(Pos2::ZERO, page);
+    let hidden = [a, b, b + n * depth, a + n * depth].into_iter().map(|p| sheet.clamp(p)).collect();
+    Some((line, hidden))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_break_line_hides_the_side_clicked_as_far_as_the_click() {
+        let page = vec2(600.0, 800.0);
+        let (line, hidden) = breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 100.0), page).unwrap();
+        // Above the line, up to y = 100.
+        assert_eq!(hidden, vec![pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(400.0, 100.0), pos2(100.0, 100.0)]);
+        // Straight to the Z in its middle, which crosses the line.
+        assert_eq!((line[0], line[5]), (pos2(100.0, 300.0), pos2(400.0, 300.0)));
+        assert!(line[2].y < 300.0 && line[3].y > 300.0);
+        // Kept on the sheet.
+        let (_, hidden) = breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 900.0), page).unwrap();
+        assert_eq!(hidden[2], pos2(400.0, 800.0));
+        // On the line, or a line too short: nothing yet.
+        assert!(breakline(pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 300.2), page).is_none());
+        assert!(breakline(pos2(100.0, 300.0), pos2(101.0, 300.0), pos2(250.0, 100.0), page).is_none());
+    }
 
     #[test]
     fn arrow_ends_stay_near_the_tip() {

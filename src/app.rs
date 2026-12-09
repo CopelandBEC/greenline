@@ -5,8 +5,9 @@ use std::sync::Arc;
 use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::proposals::{self, Proposals};
-use crate::quickbar::Action;
-use crate::render::{ExportMode, Layer, Req, Resp, Worker};
+use crate::quickbar::{Action, Dock};
+use crate::forms;
+use crate::render::{ExportMode, FormField, Layer, Req, Resp, Worker};
 use crate::sidecar;
 use crate::stamps;
 use egui::emath::GuiRounding;
@@ -49,6 +50,12 @@ enum Pick {
     Patterns,
     /// Where to save a new blank document: page size (points) and count.
     NewDoc(Vec2, usize),
+    /// Where to save a new document copied from this template.
+    NewFrom(PathBuf),
+    /// The shared templates folder.
+    TemplateDir,
+    /// A PDF to keep as a template of one's own.
+    AddTemplate,
     /// A photo or sketch to place as a markup.
     Picture,
     /// The shared pattern library folder.
@@ -78,6 +85,8 @@ pub enum Tool {
     Length,
     /// Area measurement: click its corners, close on the first or double-click (or drag a rectangle).
     Area,
+    /// A dimension line whose value is typed in (drawings not to scale): drag, or click its two ends.
+    Dimension,
     /// Draw a line along a known dimension to calibrate the scale (from the scale window).
     Calibrate,
     /// Drag a box round a detail that has its own scale (from the scale window).
@@ -86,10 +95,13 @@ pub enum Tool {
     Erase,
     /// Copy part of the sheet to the clipboard as a picture: drag a box, or click out an outline.
     Snapshot,
+    /// Cut a drawing short: draw the break line (drag, or click its two ends), then click on
+    /// the side to hide, as far out as it goes. The sheet there is erased, the line grouped with it.
+    Breakline,
 }
 
-/// Polygon shares N with Polyline, taken with Shift.
-const TOOLS: [(Tool, &str, Key); 14] = [
+/// Polygon shares N with Polyline, Dimension D with Length and Break line L with Line, taken with Shift.
+const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Select, "Select", Key::V),
     (Tool::Callout, "Callout", Key::C),
     (Tool::Text, "Text", Key::T),
@@ -104,7 +116,14 @@ const TOOLS: [(Tool, &str, Key); 14] = [
     (Tool::Polygon, "Polygon", Key::N),
     (Tool::Length, "Length", Key::D),
     (Tool::Area, "Area", Key::E),
+    (Tool::Dimension, "Dimension", Key::D),
+    (Tool::Breakline, "Break line", Key::L),
 ];
+
+/// The tools on a key another tool has too, taken with Shift.
+fn shifted(t: Tool) -> bool {
+    matches!(t, Tool::Polygon | Tool::Dimension | Tool::Breakline)
+}
 
 /// Resolution snapshots are taken at.
 const SNAPSHOT_DPI: f32 = 200.0;
@@ -133,6 +152,14 @@ struct PageTex {
     size: [usize; 2],
     /// The page's flattened markups drawn into it (`App::flat_key`; 0: none).
     flat: u64,
+}
+
+/// A text or list field of the PDF's form being filled in on the sheet:
+/// which (index into `App::form`) and what's typed so far.
+struct FieldEdit {
+    at: usize,
+    text: String,
+    focus: bool,
 }
 
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
@@ -247,6 +274,8 @@ struct Parked {
     annots: Vec<Annot>,
     scales: Vec<Scale>,
     layout: Option<Layout>,
+    fields: crate::forms::Values,
+    form: Vec<FormField>,
     scale_found: HashMap<usize, Vec<(String, f64)>>,
     scale_found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     scale_asked: HashSet<usize>,
@@ -373,7 +402,8 @@ struct InsertWin {
 
 /// An undo step: the markups and scales before a change, and the pages'
 /// arrangement and sizes when it rearranged them.
-type Step = (Vec<Annot>, Vec<Scale>, Option<PageStep>);
+/// Markups, scales, the arrangement if it changed, and the form values if they did.
+type Step = (Vec<Annot>, Vec<Scale>, Option<PageStep>, Option<crate::forms::Values>);
 
 /// What an undo step that rearranged pages puts back: the arrangement and page
 /// sizes, and the proposed markups and scales the change took out of the
@@ -453,11 +483,18 @@ struct NewDoc {
     size: usize,
     landscape: bool,
     pages: usize,
+    /// From a template rather than blank.
+    from_template: bool,
+    /// The templates to pick from (read when the window opens), and the one picked.
+    templates: Vec<crate::templates::Template>,
+    template: Option<PathBuf>,
+    /// The folders `templates` was read from (read again when they change).
+    scanned: Option<Vec<PathBuf>>,
 }
 
 impl Default for NewDoc {
     fn default() -> Self {
-        Self { size: 0, landscape: false, pages: 1 }
+        Self { size: 0, landscape: false, pages: 1, from_template: false, templates: Vec::new(), template: None, scanned: None }
     }
 }
 
@@ -560,6 +597,14 @@ pub struct App {
     scales: Vec<Scale>,
     /// Its pages as arranged (moved, deleted, added); none for the PDF's own order.
     layout: Option<Layout>,
+    /// Values typed into the PDF's own form fields (`Sidecar::fields`).
+    fields: crate::forms::Values,
+    /// A line to add to the next export's report (break lines fixed in the page).
+    export_note: Option<String>,
+    /// The PDF's form fields where they sit on the arranged pages (from the worker).
+    form: Vec<FormField>,
+    /// The text or list field being filled in: its name and widget (index into `form`).
+    field_edit: Option<FieldEdit>,
     /// Pages picked in the overview (Ctrl/Shift+click), to move or delete together.
     page_sel: BTreeSet<usize>,
     /// Pages being dragged to a new place in the sidebar or overview.
@@ -608,10 +653,11 @@ pub struct App {
     dirty: bool,
 
     tool: Tool,
-    tool_color: HashMap<Tool, usize>,
-    /// Fill chosen per tool: a color index (`COLORS`, then white) or none.
+    /// Color chosen per tool (absent: the first of `COLORS`).
+    tool_color: HashMap<Tool, Rgb>,
+    /// Fill color chosen per tool, or none.
     /// Absent: the markup's own default (callouts white, areas a tint, others none).
-    tool_fill: HashMap<Tool, Option<usize>>,
+    tool_fill: HashMap<Tool, Option<Rgb>>,
     /// Opacity of new fills, 0..=255.
     fill_alpha: u8,
     /// The opacity slider's value during a drag (percent), applied on release.
@@ -653,8 +699,26 @@ pub struct App {
     edit_needs_focus: bool,
     goto: Option<String>,
     show_help: bool,
-    /// The window for picking "My toolbar" buttons.
+    /// The window for picking the tool panel's buttons.
     customize_bar: bool,
+    /// The tool panel's grip is being dragged (to dock it or float it elsewhere).
+    tool_drag: bool,
+    /// The command finder (Ctrl+K), while open.
+    palette: Option<Palette>,
+    /// A paste asked for from a menu (in place?, where): the clipboard comes as an event.
+    paste_req: Option<(bool, Option<Pos2>)>,
+    /// Pages' characters and their boxes (document generation, page), for highlighting text.
+    page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
+    /// Pages whose characters are on their way (`Req::Chars`).
+    chars_asked: HashSet<(u64, usize)>,
+    /// A highlight being dragged along text: the character it started on.
+    text_hl: Option<usize>,
+    /// The dimension whose value is being typed, and the text so far.
+    dim_edit: Option<(u64, String)>,
+    /// Match format: the look picked up, given to each markup clicked (Esc ends).
+    matching: Option<Annot>,
+    /// The color menu's custom picker, before it's used.
+    custom_color: Color32,
     notice: Option<Notice>,
     /// Markups copied (Ctrl+C), with the text put on the clipboard for them.
     clip: Option<(String, Vec<Annot>)>,
@@ -721,6 +785,16 @@ pub struct App {
     dialog: Option<mpsc::Receiver<(Pick, Vec<PathBuf>)>>,
 }
 
+/// How near an edge of the window the tool panel's grip must be let go to dock there.
+const DOCK_REACH: f32 = 64.0;
+
+/// The command finder: what's typed, and the row picked.
+#[derive(Default)]
+struct Palette {
+    query: String,
+    pick: usize,
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext, path: Option<PathBuf>) -> Self {
         install_fonts(&cc.egui_ctx);
@@ -731,6 +805,9 @@ impl App {
             Ok(w) => (Some(w), String::from("Ctrl+O to open a PDF (or drop one here)")),
             Err(e) => (None, format!("PDFium failed to load: {e}")),
         };
+        if prefs.spellcheck {
+            crate::spell::warm();
+        }
         let mut app = Self::with(worker, status, prefs);
         let ctx = cc.egui_ctx.clone();
         app.saver = sidecar::Saver::spawn(move || ctx.request_repaint());
@@ -791,6 +868,10 @@ impl App {
             annots: Vec::new(),
             scales: Vec::new(),
             layout: None,
+            fields: Default::default(),
+            export_note: None,
+            form: Vec::new(),
+            field_edit: None,
             page_sel: BTreeSet::new(),
             page_drag: None,
             page_op: None,
@@ -818,7 +899,7 @@ impl App {
             redo: Vec::new(),
             dirty: false,
             tool: Tool::Callout,
-            tool_color: HashMap::from([(Tool::Highlight, 5)]),
+            tool_color: HashMap::from([(Tool::Highlight, COLORS[5].0)]),
             tool_fill: HashMap::new(),
             fill_alpha: 128,
             fill_pending: None,
@@ -845,6 +926,15 @@ impl App {
             goto: None,
             show_help: false,
             customize_bar: false,
+            tool_drag: false,
+            palette: None,
+            paste_req: None,
+            page_chars: HashMap::new(),
+            chars_asked: HashSet::new(),
+            text_hl: None,
+            dim_edit: None,
+            matching: None,
+            custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
             clip: None,
             clip_steps: 0,
@@ -950,6 +1040,8 @@ impl App {
         swap(&mut self.annots, &mut p.annots);
         swap(&mut self.scales, &mut p.scales);
         swap(&mut self.layout, &mut p.layout);
+        swap(&mut self.fields, &mut p.fields);
+        swap(&mut self.form, &mut p.form);
         swap(&mut self.scale_win.found, &mut p.scale_found);
         swap(&mut self.scale_win.found_at, &mut p.scale_found_at);
         swap(&mut self.scale_win.asked, &mut p.scale_asked);
@@ -1286,7 +1378,7 @@ impl App {
                 continue;
             };
             self.saver.flush();
-            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref()) {
+            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref(), &p.fields) {
                 Ok(()) => p.dirty = false,
                 Err(e) => failed = Some(format!("AUTOSAVE FAILED for {}: {e}", pdf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             }
@@ -1523,6 +1615,9 @@ impl App {
         self.annots = Vec::new();
         self.scales = Vec::new();
         self.layout = None;
+        self.fields = Default::default();
+        self.form = Vec::new();
+        self.field_edit = None;
         self.accepted = Vec::new();
         self.building = None;
         self.find.hits.clear();
@@ -1547,6 +1642,7 @@ impl App {
                 self.scales = s.scales;
                 self.accepted = s.accepted;
                 self.layout = s.pages;
+                self.fields = s.fields;
             }
             Ok(None) => restore = true,
             // Never autosave over a markups file we couldn't read (but an editable
@@ -1560,7 +1656,7 @@ impl App {
         self.read_only_why = why.unwrap_or_default();
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
-        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), restore });
+        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone(), restore });
         self.props = Proposals::default();
         self.props_path = Some(proposals::file_for(&path));
         self.markups_file = Some(sidecar::file_for(&path));
@@ -1596,7 +1692,13 @@ impl App {
             self.toast(format!("{name}: {} pages", self.pages.len()));
             return;
         }
-        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) });
+        let said = if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) };
+        let fields = self.form.iter().filter(|f| !f.read_only).map(|f| &f.name).collect::<HashSet<_>>().len();
+        if fields > 0 {
+            // Clicks fill it in (a drawing tool would put a markup there).
+            self.set_tool(Tool::Select);
+        }
+        self.toast(if fields > 0 { format!("{said} · a form: click a field to fill it in") } else { said });
     }
 
     fn file_name(&self) -> String {
@@ -1647,7 +1749,7 @@ impl App {
             self.status = "Making a smaller copy… (carry on meanwhile)".into();
             self.status_until = f64::INFINITY;
         } else if let Some(w) = &self.worker {
-            w.send(Req::Shrink { src, layout: self.layout.clone(), out, dpi });
+            w.send(Req::Shrink { src, layout: self.layout.clone(), fields: self.fields.clone(), out, dpi });
             self.status = "Making a smaller copy…".into();
             self.status_until = f64::INFINITY;
         }
@@ -1725,6 +1827,9 @@ impl App {
                 if missing > 0 {
                     body += &format!("\n{missing} character(s) had no font and became '?'");
                 }
+                if let Some(note) = self.export_note.take() {
+                    body += &format!("\n{note}");
+                }
                 self.notify("Export complete", body, Some(p), true);
             }
             Err(e) => self.notify("Export failed", e, None, false),
@@ -1755,6 +1860,10 @@ impl App {
             return;
         }
         let Some(src) = self.path.clone() else { return };
+        // Break lines go into the sheet with what they hide (`annot::burned_with_erasure`): say so.
+        let lines = crate::annot::burned_with_erasure(&self.annots).len();
+        self.export_note = (mode == ExportMode::Editable && lines > 0)
+            .then(|| format!("{} fixed in the page (moving one in another program would leave the drawing hidden where it was)", if lines == 1 { "The break line is".to_string() } else { format!("{lines} break lines are") }));
         let author = if self.prefs.author.trim().is_empty() { default_author() } else { self.prefs.author.trim().to_string() };
         // In a process of its own, so the sheets keep rendering meanwhile; it reads the
         // markups from their file, so they're saved first.
@@ -1772,7 +1881,7 @@ impl App {
         }
         let (Some(w), Some(src)) = (&self.worker, &self.path) else { return };
         let annots: Vec<Annot> = self.annots.iter().filter(|a| a.text_size().is_none() || !text_of(a).trim().is_empty()).cloned().collect();
-        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), out, annots, mode, author, scales: self.scales.clone() });
+        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), fields: self.fields.clone(), out, annots, mode, author, scales: self.scales.clone() });
         self.status = "Exporting…".into();
         self.status_until = f64::INFINITY;
     }
@@ -1797,15 +1906,15 @@ impl App {
             Pick::Images(_) => d.add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"]),
             Pick::Patterns => d.add_filter("Bluebeam line types and hatches", &["blx", "bhx"]),
             Pick::Picture => d.add_filter("PNG or JPEG image", &["png", "jpg", "jpeg"]),
-            Pick::NewDoc(..) => {
+            Pick::NewDoc(..) | Pick::NewFrom(_) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name("Untitled.pdf");
                 match self.path.as_ref().and_then(|p| p.parent()) {
                     Some(dir) => d.set_directory(dir),
                     None => d,
                 }
             }
-            Pick::PatternDir => d,
-            Pick::InsertPages(_) => d.add_filter("PDF", &["pdf"]),
+            Pick::PatternDir | Pick::TemplateDir => d,
+            Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
         };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -1815,9 +1924,10 @@ impl App {
                 Pick::Export(..) => d.save_file().into_iter().collect(),
                 Pick::Images(_) | Pick::Patterns => d.pick_files().unwrap_or_default(),
                 Pick::Picture => d.pick_file().into_iter().collect(),
-                Pick::NewDoc(..) => d.save_file().into_iter().collect(),
-                Pick::PatternDir => d.pick_folder().into_iter().collect(),
+                Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
+                Pick::PatternDir | Pick::TemplateDir => d.pick_folder().into_iter().collect(),
                 Pick::InsertPages(_) => d.pick_file().into_iter().collect(),
+                Pick::AddTemplate => d.pick_files().unwrap_or_default(),
             };
             tx.send((pick, paths)).ok();
             ctx.request_repaint();
@@ -1862,19 +1972,45 @@ impl App {
                 }
             }
             Pick::NewDoc(size, pages) => {
-                if let Some(chosen) = paths.into_iter().next() {
-                    // The dialog may leave off the extension; a name it didn't confirm mustn't replace a file.
-                    let has_ext = chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-                    let path = if has_ext { chosen } else { chosen.with_extension("pdf") };
-                    let real = path.parent().and_then(|d| dunce::canonicalize(d).ok()).zip(path.file_name()).map(|(d, f)| d.join(f)).unwrap_or_else(|| path.clone());
-                    if self.path.as_ref().is_some_and(|p| *p == real || dunce::canonicalize(&path).is_ok_and(|o| o == *p)) {
-                        self.toast("Refusing to overwrite the open PDF: choose another name".into());
-                    } else if path.exists() || sidecar::file_for(&real).exists() || proposals::file_for(&real).exists() {
-                        // New makes a new file: never one over a document (or its saved markups).
-                        self.toast(format!("{} already exists or has saved markups: New needs a new name", path.display()));
-                    } else {
-                        self.create_blank(path, real, size, pages);
+                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
+                    self.create_blank(path, real, size, pages);
+                }
+            }
+            Pick::NewFrom(template) => {
+                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
+                    self.create_from(path, real, &template);
+                }
+            }
+            Pick::TemplateDir => {
+                if let Some(dir) = paths.into_iter().next() {
+                    self.prefs.template_dir = Some(dir);
+                    self.prefs_dirty = true;
+                }
+            }
+            Pick::AddTemplate => {
+                let own = crate::templates::own_dir();
+                let (mut n, mut renamed, mut failed) = (0, Vec::new(), Vec::new());
+                for p in paths {
+                    match crate::templates::add(&p, &own) {
+                        Ok(to) => {
+                            n += 1;
+                            if to.file_name() != p.file_name() {
+                                renamed.push(to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+                            }
+                        }
+                        Err(e) => failed.push(format!("{} ({e})", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())),
                     }
+                }
+                let mut said = format!("Added {n} template{} (kept in {})", if n == 1 { "" } else { "s" }, own.display());
+                if !renamed.is_empty() {
+                    said += &format!(" · another of the same name was there, so it's “{}”", renamed.join("”, “"));
+                }
+                if !failed.is_empty() {
+                    said += &format!(" · couldn't add {}", failed.join(", "));
+                }
+                self.toast(said);
+                if let Some(nd) = &mut self.new_doc {
+                    nd.scanned = None;
                 }
             }
             Pick::Picture => {
@@ -1905,6 +2041,38 @@ impl App {
     /// a sheet, otherwise with the next click (or drag to size).
     /// Writes a new blank PDF at `path` (`real`: its canonical form; nothing is
     /// there yet). The path's markups lock is taken first and held until it opens.
+    /// The file a new document is saved as, from the name chosen: with `.pdf`,
+    /// and never the open PDF or a file (or saved markups) already there.
+    fn new_target(&mut self, chosen: PathBuf) -> Option<(PathBuf, PathBuf)> {
+        // The dialog may leave off the extension; a name it didn't confirm mustn't replace a file.
+        let has_ext = chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let path = if has_ext { chosen } else { chosen.with_extension("pdf") };
+        let real = path.parent().and_then(|d| dunce::canonicalize(d).ok()).zip(path.file_name()).map(|(d, f)| d.join(f)).unwrap_or_else(|| path.clone());
+        if self.path.as_ref().is_some_and(|p| *p == real || dunce::canonicalize(&path).is_ok_and(|o| o == *p)) {
+            self.toast("Refusing to overwrite the open PDF: choose another name".into());
+            None
+        } else if path.exists() || sidecar::file_for(&real).exists() || proposals::file_for(&real).exists() {
+            // New makes a new file: never one over a document (or its saved markups).
+            self.toast(format!("{} already exists or has saved markups: New needs a new name", path.display()));
+            None
+        } else {
+            Some((path, real))
+        }
+    }
+
+    /// A new document that's a copy of `template` (the template itself never changes), opened.
+    fn create_from(&mut self, path: PathBuf, real: PathBuf, template: &std::path::Path) {
+        let lock = match sidecar::lock(&real) {
+            Ok(Some(l)) => l,
+            Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
+            Err(e) => return self.toast(format!("Could not lock that path's markups: {e}")),
+        };
+        match std::fs::copy(template, &path) {
+            Ok(_) => self.open_with(path, Some(lock)),
+            Err(e) => self.toast(format!("Could not create the document: {e}")),
+        }
+    }
+
     fn create_blank(&mut self, path: PathBuf, real: PathBuf, size: Vec2, pages: usize) {
         if self.creating.is_some() || self.worker.is_none() {
             return;
@@ -2000,7 +2168,7 @@ impl App {
     /// The shown document's markups as they are now, to write to `markups_file`.
     fn sidecar_now(&self) -> Option<(PathBuf, sidecar::Sidecar)> {
         let (Some(p), Some(f)) = (&self.path, &self.markups_file) else { return None };
-        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone() }))
+        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone(), fields: self.fields.clone() }))
     }
 
     /// Autosave: hands the markups to the saver thread and carries on. A failure
@@ -2084,10 +2252,14 @@ impl App {
         let msgs: Vec<Resp> = w.rx.try_iter().collect();
         for m in msgs {
             match m {
-                Resp::Opened { generation, pages, source, carried } if generation == self.generation => self.on_opened(ctx, pages, source, carried),
+                Resp::Opened { generation, pages, source, carried, form } if generation == self.generation => {
+                    self.form = form;
+                    self.on_opened(ctx, pages, source, carried)
+                }
                 // A document that finished loading after its tab went to the background.
-                Resp::Opened { generation, pages, source, carried } => {
+                Resp::Opened { generation, pages, source, carried, form } => {
                     if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
+                        p.form = form;
                         if let Some(l) = &mut p.layout {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
@@ -2122,7 +2294,15 @@ impl App {
                         });
                     }
                 }
-                Resp::Relaid { generation, pages } if generation == self.generation => self.relaid(pages),
+                Resp::Relaid { generation, pages, form } if generation == self.generation => {
+                    self.form = form;
+                    self.relaid(pages)
+                }
+                Resp::Relaid { generation, form, .. } => {
+                    if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
+                        p.form = form;
+                    }
+                }
                 Resp::RelayoutFailed { generation, error } => self.relayout_failed(generation, error),
                 Resp::Probed(file, r) => self.probed(file, r),
                 Resp::Exported(r) => self.exported(r),
@@ -2140,6 +2320,7 @@ impl App {
                     self.find.more |= more;
                     self.on_found(page, hits);
                 }
+                Resp::Chars { generation, page, chars } => self.took_chars(generation, page, chars),
                 Resp::PageText { generation, page, text, runs } if generation == self.generation => {
                     self.scale_win.found.insert(page, measure::find_scales(&text));
                     self.scale_win.found_at.insert(page, measure::find_scales_at(&runs));
@@ -2354,6 +2535,15 @@ impl App {
         self.offset = c.to_vec2() - self.canvas.size() / (2.0 * self.zoom);
     }
 
+    /// Brings box `r` on `page` into view if it's off the canvas, the zoom kept.
+    fn goto_rect(&mut self, page: usize, r: Rect) {
+        let d = r.translate(self.page_doc_rect(page).min.to_vec2());
+        let seen = Rect::from_min_size(self.offset.to_pos2(), self.canvas.size() / self.zoom);
+        if !seen.contains_rect(d) {
+            self.offset = d.center().to_vec2() - self.canvas.size() / (2.0 * self.zoom);
+        }
+    }
+
     /// One page's matches for the current search.
     fn on_found(&mut self, page: usize, hits: Vec<Vec<Rect>>) {
         self.find.pending = self.find.pending.saturating_sub(1);
@@ -2412,11 +2602,60 @@ impl App {
 
     /// The New document window: page size, orientation and count, then where to save it.
     fn new_doc_window(&mut self, ctx: &egui::Context) {
+        let dirs: Vec<PathBuf> = self.prefs.template_dir.iter().cloned().chain([crate::templates::own_dir()]).collect();
         let Some(nd) = &mut self.new_doc else { return };
+        if nd.from_template && nd.scanned.as_ref() != Some(&dirs) {
+            nd.templates = crate::templates::list(&dirs);
+            nd.scanned = Some(dirs);
+        }
         let mut open = true;
         let mut create = None;
+        let mut create_from = None;
         let mut cancel = false;
+        let mut choose_dir = false;
+        let mut add = false;
         egui::Window::new("New document").open(&mut open).resizable(false).collapsible(false).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut nd.from_template, false, "Blank");
+                ui.selectable_value(&mut nd.from_template, true, "From a template");
+            });
+            ui.separator();
+            if nd.from_template {
+                if nd.templates.is_empty() {
+                    ui.weak("No templates yet. Choose your firm's templates folder (a shared drive folder of PDFs works), or add PDFs of your own.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let mut group = None;
+                        for t in &nd.templates {
+                            if group != Some(&t.group) {
+                                group = Some(&t.group);
+                                if !t.group.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.strong(&t.group);
+                                }
+                            }
+                            let on = nd.template.as_ref() == Some(&t.path);
+                            if ui.selectable_label(on, &t.name).on_hover_text(t.path.display().to_string()).clicked() {
+                                nd.template = Some(t.path.clone());
+                            }
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    choose_dir = ui.button("Templates folder…").on_hover_text("A folder of PDFs to start from, such as the firm's shared templates (also in F1)").clicked();
+                    add = ui.button("Add a PDF…").on_hover_text("Keep a PDF of your own as a template").clicked();
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(nd.template.is_some(), egui::Button::new("Create…")).on_hover_text("Choose where to save the copy; the template stays as it is").clicked() {
+                        create_from = nd.template.clone();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                return;
+            }
             egui::Grid::new("newdoc").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("Page size");
                 egui::ComboBox::from_id_salt("newsize").width(180.0).selected_text(PAGE_SIZES[nd.size].0).show_ui(ui, |ui| {
@@ -2449,8 +2688,15 @@ impl App {
         if let Some((size, pages)) = create {
             self.ask = Some(Pick::NewDoc(size, pages));
             self.new_doc = None;
+        } else if let Some(t) = create_from {
+            self.ask = Some(Pick::NewFrom(t));
+            self.new_doc = None;
         } else if !open || cancel {
             self.new_doc = None;
+        } else if choose_dir {
+            self.ask = Some(Pick::TemplateDir);
+        } else if add {
+            self.ask = Some(Pick::AddTemplate);
         }
     }
 
@@ -2945,8 +3191,224 @@ impl App {
     // -----------------------------------------------------------------------
     // Annotation editing
 
+    /// The value form field `f` shows: typed here, or the file's own.
+    fn field_value(&self, f: &FormField) -> String {
+        self.fields.get(&f.name).cloned().unwrap_or_else(|| f.value.clone())
+    }
+
+    /// The form field that can be filled in under `p` on `page` (the smallest, if they overlap).
+    fn field_at(&self, page: usize, p: Pos2) -> Option<usize> {
+        let area = |r: Rect| r.width() * r.height();
+        (0..self.form.len()).filter(|&i| self.form[i].page == page && !self.form[i].read_only && self.form[i].rect.contains(p)).min_by(|&a, &b| area(self.form[a].rect).total_cmp(&area(self.form[b].rect)))
+    }
+
+    /// Form field `i` clicked: a box ticks or clears, a button is chosen, text
+    /// and lists open to be filled in.
+    fn use_field(&mut self, i: usize) {
+        let Some(f) = self.form.get(i).cloned() else { return };
+        match &f.kind {
+            forms::Kind::Check => {
+                let on = f.on.clone().unwrap_or_else(|| "Yes".into());
+                let v = if self.field_value(&f) == on { forms::OFF.to_string() } else { on };
+                self.set_field(&f.name, v);
+            }
+            forms::Kind::Radio => {
+                if let Some(on) = f.on.clone() {
+                    self.set_field(&f.name, on);
+                }
+            }
+            forms::Kind::Text { .. } | forms::Kind::Choice { .. } => {
+                if self.read_only {
+                    self.toast(format!("Not filled in: {}", self.read_only_why));
+                    return;
+                }
+                self.field_edit = Some(FieldEdit { at: i, text: self.field_value(&f), focus: true });
+            }
+        }
+    }
+
+    /// Keeps what's typed into the form field being filled in.
+    fn commit_field_edit(&mut self) {
+        let Some(e) = self.field_edit.take() else { return };
+        if let Some(name) = self.form.get(e.at).map(|f| f.name.clone()) {
+            self.set_field(&name, e.text);
+        }
+    }
+
+    /// Gives form field `name` value `v` (one undo step) and shows the pages with it.
+    fn set_field(&mut self, name: &str, v: String) {
+        if self.read_only {
+            self.toast(format!("Not filled in: {}", self.read_only_why));
+            return;
+        }
+        let Some(own) = self.form.iter().find(|f| f.name == name && !f.read_only).map(|f| f.value.clone()) else { return };
+        if self.fields.get(name).unwrap_or(&own) == &v {
+            return;
+        }
+        self.undo.push((self.annots.clone(), self.scales.clone(), None, Some(self.fields.clone())));
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        // The file's own value needs no keeping.
+        if v == own {
+            self.fields.remove(name);
+        } else {
+            self.fields.insert(name.to_string(), v);
+        }
+        self.changed();
+        self.refill();
+    }
+
+    /// Opens the document again with the form values as they are now (a new
+    /// generation, as for pages arranged anew); the pages showing fields are
+    /// rendered again, shown as they were until then.
+    fn refill(&mut self) {
+        if self.path.is_none() || self.pages.is_empty() {
+            return;
+        }
+        let (layout, sizes) = (self.layout_now(), self.pages.clone());
+        let taken = self.set_layout(layout, sizes);
+        self.put_back_proposals(taken);
+        let pages: HashSet<usize> = self.form.iter().map(|f| f.page).collect();
+        // Never a `flat_key` (0 or odd): these are rendered again.
+        const STALE: u64 = 2;
+        for (p, t) in self.base.iter_mut() {
+            if pages.contains(p) {
+                t.flat = STALE;
+            }
+        }
+        for (k, t) in self.patch.iter_mut() {
+            if pages.contains(&k.0) {
+                t.flat = STALE;
+            }
+        }
+        if let Some(o) = self.other.as_mut().filter(|o| o.doc.is_none()) {
+            for (p, t) in o.view.base.iter_mut() {
+                if pages.contains(p) {
+                    t.flat = STALE;
+                }
+            }
+            for (k, t) in o.view.patch.iter_mut() {
+                if pages.contains(&k.0) {
+                    t.flat = STALE;
+                }
+            }
+        }
+    }
+
+    /// The text or list field being filled in, over its place on the sheet.
+    /// Enter, Tab or a click elsewhere keeps what's typed (Tab goes on to the
+    /// next field); Esc leaves it as it was.
+    fn field_editor(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.field_edit.as_mut() else { return };
+        let Some(f) = self.form.get(e.at).cloned() else {
+            self.field_edit = None;
+            return;
+        };
+        let focus = std::mem::take(&mut e.focus);
+        let mut text = e.text.clone();
+        let at = e.at;
+        let r = Rect::from_two_pos(self.page_to_screen(f.page, f.rect.min), self.page_to_screen(f.page, f.rect.max));
+        let single = !matches!(f.kind, forms::Kind::Text { multiline: true, .. });
+        let fs = if single { (r.height() * 0.6).clamp(10.0, 16.0) } else { 13.0 };
+        let accent = SEL;
+        // Some(true): keep it; Some(false): as it was. And whether to go on to the next.
+        let mut done: Option<bool> = None;
+        let mut next = false;
+        let area = egui::Area::new(egui::Id::new("greenline-field"))
+            .fixed_pos(r.left_top())
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).stroke(Stroke::new(1.5, accent)).corner_radius(2.0).inner_margin(egui::Margin::symmetric(3, 2)).show(ui, |ui| {
+                    let w = (r.width() - 6.0).max(80.0);
+                    ui.set_min_width(w);
+                    ui.set_max_width(w.max(160.0));
+                    let edit = |ui: &mut Ui, text: &mut String, max_len: Option<usize>, password: bool, multiline: bool| {
+                        let te = if multiline { egui::TextEdit::multiline(text).desired_rows(((r.height() / 18.0) as usize).clamp(2, 8)) } else { egui::TextEdit::singleline(text) };
+                        te.id(egui::Id::new(("greenline-field", at)))
+                            .desired_width(w)
+                            .password(password)
+                            .char_limit(max_len.unwrap_or(usize::MAX))
+                            .font(FontId::proportional(fs))
+                            .frame(egui::Frame::NONE)
+                            .show(ui)
+                            .response
+                    };
+                    match &f.kind {
+                        forms::Kind::Text { multiline, max_len, password } => {
+                            let resp = edit(ui, &mut text, *max_len, *password, *multiline);
+                            if focus {
+                                resp.request_focus();
+                            }
+                            if resp.lost_focus() {
+                                let (tab, esc) = ui.input(|i| (i.key_pressed(Key::Tab), i.key_pressed(Key::Escape)));
+                                done = Some(!esc);
+                                next = tab && !esc;
+                            }
+                        }
+                        forms::Kind::Choice { options, editable, .. } => {
+                            if *editable {
+                                let resp = edit(ui, &mut text, None, false, false);
+                                if focus {
+                                    resp.request_focus();
+                                }
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
+                                    done = Some(true);
+                                    next = ui.input(|i| i.key_pressed(Key::Tab));
+                                }
+                                ui.separator();
+                            }
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                for (value, label) in options {
+                                    let label = if label.is_empty() { value } else { label };
+                                    if ui.selectable_label(text == *value, label.as_str()).clicked() {
+                                        text = value.clone();
+                                        done = Some(true);
+                                    }
+                                }
+                            });
+                        }
+                        _ => done = Some(false),
+                    }
+                });
+            });
+        if done.is_none() {
+            // Esc on a list (nothing has the keyboard), or a click elsewhere.
+            let (esc, pressed, at_pointer) = ctx.input(|i| (i.key_pressed(Key::Escape), i.pointer.any_pressed(), i.pointer.interact_pos()));
+            if esc {
+                done = Some(false);
+            } else if pressed && at_pointer.is_some_and(|p| !area.response.rect.contains(p)) {
+                done = Some(true);
+            }
+        }
+        match done {
+            None => {
+                if let Some(e) = self.field_edit.as_mut() {
+                    e.text = text;
+                }
+            }
+            Some(keep) => {
+                self.field_edit = None;
+                if keep {
+                    self.set_field(&f.name, text);
+                }
+                if next {
+                    // The next field in the file's order that takes typing.
+                    let n = self.form.len();
+                    let typed = |g: &FormField| !g.read_only && matches!(g.kind, forms::Kind::Text { .. } | forms::Kind::Choice { .. });
+                    if let Some(j) = (1..n).map(|k| (at + k) % n).find(|&j| typed(&self.form[j]) && self.form[j].name != f.name) {
+                        let g = self.form[j].clone();
+                        self.goto_rect(g.page, g.rect);
+                        self.field_edit = Some(FieldEdit { at: j, text: self.field_value(&g), focus: true });
+                    }
+                }
+            }
+        }
+    }
+
     fn snapshot(&mut self) {
-        self.undo.push((self.annots.clone(), self.scales.clone(), None));
+        self.undo.push((self.annots.clone(), self.scales.clone(), None, None));
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -2958,16 +3420,12 @@ impl App {
     }
 
     fn color(&self) -> Rgb {
-        COLORS[self.color_idx(self.tool)].0
-    }
-
-    fn color_idx(&self, tool: Tool) -> usize {
-        *self.tool_color.get(&tool).unwrap_or(&0)
+        *self.tool_color.get(&self.tool).unwrap_or(&COLORS[0].0)
     }
 
     /// The fill chosen for the current tool, if one was (`Some(None)`: none).
     fn tool_fill(&self) -> Option<Option<Fill>> {
-        self.tool_fill.get(&self.tool).map(|i| i.map(|i| Fill { color: fill_color(i), alpha: self.fill_alpha }))
+        self.tool_fill.get(&self.tool).map(|c| c.map(|color| Fill { color, alpha: self.fill_alpha }))
     }
 
     /// Gives a new markup the current tool's look.
@@ -3197,7 +3655,9 @@ impl App {
     }
 
     fn start_edit(&mut self, id: u64) {
-        if let Some(a) = self.find_mut(id) {
+        // A new note gets room to type in; one with text keeps its box as it is
+        // (clicking into it mustn't make it jump wider), and wraps in it.
+        if let Some(a) = self.find_mut(id).filter(|a| a.text().is_empty()) {
             a.widen_for_edit();
         }
         self.edit_sel = None;
@@ -3207,7 +3667,11 @@ impl App {
         self.selected = vec![id];
     }
 
+    /// Ends any typing under way: a note, a dimension's value, a form field.
+    /// (Called before the document is saved, parked or closed, and before undo.)
     fn commit_edit(&mut self) {
+        self.commit_dim_edit();
+        self.commit_field_edit();
         if let Some(id) = self.editing.take() {
             if self.find(id).is_some_and(|a| text_of(a).trim().is_empty()) {
                 self.annots.retain(|a| a.id != id);
@@ -3257,11 +3721,40 @@ impl App {
     fn with_group(&self, id: u64, single: bool) -> Vec<u64> {
         match self.find(id) {
             Some(a) if !single && a.group.is_some() => {
-                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && b.style.flat == a.style.flat).map(|b| b.id).collect()
+                // A break line's erased area comes with it (the one flattened thing grouped with a markup).
+                self.annots.iter().filter(|b| b.page == a.page && b.group == a.group && (b.style.flat == a.style.flat || (b.style.erase && !a.style.flat))).map(|b| b.id).collect()
             }
             Some(_) => vec![id],
             None => vec![],
         }
+    }
+
+    /// A page's characters, in: kept (a few pages' worth), and no longer on their way.
+    fn took_chars(&mut self, generation: u64, page: usize, chars: Arc<Vec<(char, Rect)>>) {
+        if self.page_chars.len() > 64 {
+            self.page_chars.clear();
+        }
+        self.chars_asked.remove(&(generation, page));
+        self.page_chars.insert((generation, page), chars);
+    }
+
+    /// Whether to ask for a page's characters: not kept, nor on their way (then marked so).
+    fn ask_chars(&mut self, key: (u64, usize)) -> bool {
+        !self.page_chars.contains_key(&key) && self.chars_asked.insert(key)
+    }
+
+    /// Every markup on `page` to select, with what's grouped with it (a break
+    /// line's erased area, which can't be picked on its own).
+    fn all_on(&self, page: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        for a in self.annots.iter().filter(|a| a.page == page && !a.style.flat) {
+            for id in self.with_group(a.id, false) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
     fn select_more(&mut self, ids: Vec<u64>) {
@@ -3385,6 +3878,62 @@ impl App {
         }
     }
 
+    /// Match format: picks up the lead selected markup's look, to give to the
+    /// markups clicked next (or boxed by a drag) until Esc. Again: ends it.
+    fn start_matching(&mut self) {
+        if self.matching.take().is_some() {
+            self.toast("Match format ended".into());
+            return;
+        }
+        let Some(a) = self.lead().cloned() else {
+            self.toast("Select the markup whose look to copy, then Match format (Q)".into());
+            return;
+        };
+        self.commit_edit();
+        self.set_tool(Tool::Select);
+        self.toast(format!("Match format: click markups to give them this {}'s look · Esc ends", a.kind_name().to_lowercase()));
+        self.selected = vec![a.id];
+        self.matching = Some(a);
+    }
+
+    /// Gives the markups `ids` the look picked up for Match format, as far as
+    /// each takes it (a line gets no fill, a shape no text size), as one undo step.
+    fn give_format(&mut self, ids: &[u64]) {
+        let Some(src) = self.matching.clone() else { return };
+        let ids: Vec<u64> = ids.iter().copied().filter(|&id| id != src.id && self.find(id).is_some_and(|a| !a.style.erase)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.snapshot();
+        for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
+            match_format(&src, a);
+        }
+        self.selected = ids;
+        self.changed();
+    }
+
+    /// Turns or mirrors the selection about its middle (on each page it's on,
+    /// separately), as one undo step.
+    fn turn_selected(&mut self, how: Turn) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let mut mids: HashMap<usize, Rect> = HashMap::new();
+        for a in self.annots.iter().filter(|a| self.selected.contains(&a.id)) {
+            let r = mids.entry(a.page).or_insert(Rect::NOTHING);
+            *r = r.union(a.turn_extent());
+        }
+        self.edit_selected(|a| {
+            let c = mids[&a.page].center();
+            match how {
+                Turn::Clockwise => a.rotate_about(c, true),
+                Turn::Counterclockwise => a.rotate_about(c, false),
+                Turn::FlipHorizontal => a.mirror_about(c, true),
+                Turn::FlipVertical => a.mirror_about(c, false),
+            }
+        });
+    }
+
     /// Applies `f` to every selected markup as one undo step.
     fn edit_selected(&mut self, mut f: impl FnMut(&mut Annot)) {
         if self.selected.is_empty() {
@@ -3415,7 +3964,7 @@ impl App {
 
     /// Puts back the markups, scales (and arrangement) of an undo or redo step;
     /// the step that takes them back again.
-    fn restore(&mut self, (annots, scales, pages): Step) -> Step {
+    fn restore(&mut self, (annots, scales, pages, fields): Step) -> Step {
         // A gesture under way holds pages by their number: cancel it before they change.
         if pages.is_some() {
             if !matches!(self.drag, Drag::None | Drag::Ignore) {
@@ -3435,7 +3984,12 @@ impl App {
             self.put_back_proposals(step.proposals);
             PageStep { layout, sizes, proposals: taken }
         });
-        (annots, scales, pages)
+        let fields = fields.map(|f| {
+            let old = std::mem::replace(&mut self.fields, f);
+            self.refill();
+            old
+        });
+        (annots, scales, pages, fields)
     }
 
     fn set_tool(&mut self, t: Tool) {
@@ -3447,6 +4001,8 @@ impl App {
             self.toast(format!("Unfinished {what} dropped: its outline crossed itself"));
         }
         self.placing = None;
+        self.matching = None;
+        self.commit_dim_edit();
         self.queued_pictures.clear();
         self.picture_epoch += 1;
         self.tool = t;
@@ -3456,22 +4012,31 @@ impl App {
     }
 
     fn set_color(&mut self, idx: usize) {
-        self.tool_color.insert(self.tool, idx);
-        self.edit_selected(|a| a.color = COLORS[idx].0);
+        self.set_rgb(COLORS[idx].0);
+    }
+
+    /// The color for the tool and the selected markups.
+    fn set_rgb(&mut self, c: Rgb) {
+        self.tool_color.insert(self.tool, c);
+        self.edit_selected(|a| a.color = c);
     }
 
     /// Fill for the tool and the selected markups that take one: a color
     /// index (`COLORS`, then white) or none.
     fn set_fill(&mut self, idx: Option<usize>) {
+        self.set_fill_rgb(idx.map(fill_color));
+    }
+
+    fn set_fill_rgb(&mut self, c: Option<Rgb>) {
         // With Select it's an edit of the selection, not a default for what's placed next.
         if self.tool != Tool::Select {
-            self.tool_fill.insert(self.tool, idx);
+            self.tool_fill.insert(self.tool, c);
         }
         let alpha = self.fill_alpha;
         // A recolored fill keeps its opacity.
         self.edit_fills(|a| {
             let keep = a.effective_fill().map_or(alpha, |f| f.alpha);
-            a.set_fill(idx.map(|i| Fill { color: fill_color(i), alpha: keep }));
+            a.set_fill(c.map(|color| Fill { color, alpha: keep }));
         });
     }
 
@@ -3481,15 +4046,8 @@ impl App {
         self.fill_alpha = alpha;
         // A callout's or area's default fill becomes a chosen one, so new ones get this opacity.
         if self.tool != Tool::Select && !self.tool_fill.contains_key(&self.tool) {
-            match self.shown_fill() {
-                Some(f) if f.color == WHITE => {
-                    self.tool_fill.insert(self.tool, Some(COLORS.len()));
-                }
-                Some(f) => {
-                    let i = COLORS.iter().position(|c| c.0 == f.color).unwrap_or(0);
-                    self.tool_fill.insert(self.tool, Some(i));
-                }
-                None => {}
+            if let Some(f) = self.shown_fill() {
+                self.tool_fill.insert(self.tool, Some(f.color));
             }
         }
         self.edit_fills(|a| {
@@ -3764,6 +4322,12 @@ impl App {
     /// Right-click on a markup: it's selected (unless it already is) and a menu
     /// of what can be done with the selection opens. Right-dragging still pans.
     fn markup_menu(&mut self, resp: &egui::Response) {
+        if resp.secondary_clicked() {
+            // Where the menu opened, for pasting there.
+            if let Some(p) = resp.interact_pointer_pos() {
+                resp.ctx.memory_mut(|m| m.data.insert_temp(egui::Id::new("greenline-menu-at"), p));
+            }
+        }
         if resp.secondary_clicked() && self.tool == Tool::Select && self.editing.is_none() {
             let hit = resp.interact_pointer_pos().and_then(|s| self.markup_page_at(s).and_then(|pg| self.hit(pg, self.screen_to_page(pg, s))));
             match hit {
@@ -3773,11 +4337,37 @@ impl App {
             }
         }
         egui::Popup::context_menu(resp).show(|ui| {
+            let ctx = ui.ctx().clone();
+            // On the sheet with nothing picked: paste, select, and the way to every command.
             if self.selected.is_empty() {
-                ui.close();
+                if self.tool != Tool::Select || self.pages.is_empty() {
+                    ui.close();
+                    return;
+                }
+                let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::new("greenline-menu-at")));
+                if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Markups copied (here, or in another tab), or text from another program as a note").clicked() {
+                    self.paste_req = Some((false, at));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Paste in place").shortcut_text("Ctrl+Shift+V")).on_hover_text("The markups copied, where they were copied from").clicked() {
+                    self.paste_req = Some((true, at));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Select all on this page").shortcut_text("Ctrl+A")).clicked() {
+                    // The page clicked on, not the one in the middle of the view.
+                    let page = at.and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
+                    self.selected = self.all_on(page);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Find a command…").shortcut_text("Ctrl+K")).clicked() {
+                    self.palette = Some(Palette::default());
+                    ui.close();
+                }
                 return;
             }
-            let ctx = ui.ctx().clone();
             if ui.add(egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
                 self.copy_selection(&ctx, true);
                 ui.close();
@@ -3792,6 +4382,13 @@ impl App {
             }
             ui.separator();
             self.stack_buttons(ui);
+            ui.separator();
+            ui.menu_button("Align", |ui| self.align_buttons(ui));
+            ui.menu_button("Rotate and flip", |ui| self.turn_buttons(ui));
+            if ui.add(egui::Button::new("Match format").shortcut_text("Q")).on_hover_text("Then click other markups to give them this one's look").clicked() {
+                self.start_matching();
+                ui.close();
+            }
             ui.separator();
             let (flat, live) = self.selected.iter().filter_map(|&id| self.find(id)).fold((0, 0), |(f, l), a| if a.style.flat { (f + 1, l) } else { (f, l + 1) });
             if live > 0 && ui.button("Flatten").on_hover_text("Make it part of the sheet: drawn under the other markups, no longer picked on the sheet, erasable, and in snapshots (the PDF itself is still untouched)").clicked() {
@@ -3839,6 +4436,38 @@ impl App {
             // Part of the sheet now: not picked there.
             self.selected.clear();
             self.toast(format!("Flattened {n} markup{} into the sheet · Ctrl+Z to undo", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    /// Align and center on the page: for the Arrange and right-click menus.
+    fn align_buttons(&mut self, ui: &mut Ui) {
+        let several = self.arrange_units().len() > 1;
+        ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
+        for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
+            if ui.button(name).clicked() {
+                self.arrange_markups(how);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
+            self.arrange_markups(Arrange::PageCenter);
+            ui.close();
+        }
+    }
+
+    /// Rotate and flip: for the Arrange and right-click menus.
+    fn turn_buttons(&mut self, ui: &mut Ui) {
+        for (how, name, keys) in [
+            (Turn::Clockwise, "Rotate 90° clockwise", "Ctrl+R"),
+            (Turn::Counterclockwise, "Rotate 90° counterclockwise", "Ctrl+Shift+R"),
+            (Turn::FlipHorizontal, "Flip horizontal", "Ctrl+Shift+H"),
+            (Turn::FlipVertical, "Flip vertical", "Ctrl+Shift+J"),
+        ] {
+            if ui.add(egui::Button::new(name).shortcut_text(keys)).on_hover_text("About the middle of the selection; text and images stay upright").clicked() {
+                self.turn_selected(how);
+                ui.close();
+            }
         }
     }
 
@@ -3978,6 +4607,16 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Read with the key's own modifiers, so a quick Ctrl+K isn't taken for K.
+        if take(Key::K, cmd) {
+            self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) };
+            return;
+        }
+        if take(Key::T, cmd_shift) {
+            let on = !self.tool_panel_on();
+            self.set_tool_panel(on);
+            return;
+        }
         if self.goto.is_some() {
             self.goto_keys(ctx);
             return;
@@ -4002,7 +4641,12 @@ impl App {
                     // Ctrl+Shift+V: in place, where they were copied from.
                     egui::Event::Paste(text) => {
                         self.v_key.1 = true;
-                        if ctx.input(|i| i.modifiers.shift) {
+                        // Asked for from the right-click menu: in place or not, where it was opened.
+                        let (in_place, at) = match self.paste_req.take() {
+                            Some((in_place, menu_at)) => (in_place, menu_at.or(at)),
+                            None => (ctx.input(|i| i.modifiers.shift), at),
+                        };
+                        if in_place {
                             self.paste_in_place(text, at);
                         } else {
                             self.paste(text, at);
@@ -4045,18 +4689,26 @@ impl App {
                     (false, true) => Stack::Back,
                 });
             }
-            if pressed(Key::D) && !self.selected.is_empty() {
-                let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
-                let copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
-                self.add_copies(copies, None, d);
+            if pressed(Key::R) {
+                self.turn_selected(if shift { Turn::Counterclockwise } else { Turn::Clockwise });
             }
+            if pressed(Key::H) && shift {
+                self.turn_selected(Turn::FlipHorizontal);
+            }
+            if pressed(Key::J) && shift {
+                self.turn_selected(Turn::FlipVertical);
+            }
+            if pressed(Key::D) {
+                self.duplicate_selected();
+            }
+
             if pressed(Key::A) && self.overview {
                 self.page_sel = (0..self.pages.len()).collect();
             }
             if pressed(Key::A) && !self.pages.is_empty() && !self.overview {
                 let page = self.current_page();
                 self.set_tool(Tool::Select);
-                self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
+                self.selected = self.all_on(page);
             }
             if pressed(Key::Num0) {
                 self.fit_width();
@@ -4088,7 +4740,10 @@ impl App {
             self.overview_keys(ctx);
             return;
         }
-        if pressed(Key::S) {
+        // Shift+S: snapshot; S alone: the page thumbnails.
+        if pressed(Key::S) && shift && !self.pages.is_empty() {
+            self.set_tool(Tool::Snapshot);
+        } else if pressed(Key::S) {
             self.show_sidebar = !self.show_sidebar;
         }
         if pressed(Key::Backslash) && !self.pages.is_empty() {
@@ -4115,7 +4770,13 @@ impl App {
                 self.finish_measure();
             } else if pressed(Key::Escape) {
                 self.building = None;
-                let what = if self.outlining() { "Outline" } else { "Measurement" };
+                let what = if self.outlining() {
+                    "Outline"
+                } else if self.tool == Tool::Breakline {
+                    "Break line"
+                } else {
+                    "Measurement"
+                };
                 self.toast(format!("{what} cancelled"));
             } else if pressed(Key::Backspace) || pressed(Key::Delete) {
                 if let Some((_, pts)) = &mut self.building {
@@ -4128,9 +4789,14 @@ impl App {
             return;
         }
         for (t, _, k) in TOOLS {
-            if pressed(k) && (k != Key::N || shift == (t == Tool::Polygon)) {
+            let twin = TOOLS.iter().any(|(o, _, ok)| *ok == k && *o != t);
+            if pressed(k) && (!twin || shift == shifted(t)) && !(k == Key::E && shift) {
                 self.set_tool(t);
             }
+        }
+        // Shift+E: erase part of the sheet (E alone measures an area).
+        if pressed(Key::E) && shift {
+            self.set_tool(Tool::Erase);
         }
         if pressed(Key::Escape) {
             self.escape();
@@ -4153,7 +4819,12 @@ impl App {
             if let Some(id) = self.sole().filter(|a| a.text_size().is_some()).map(|a| a.id) {
                 self.snapshot();
                 self.start_edit(id);
+            } else if let Some(id) = self.sole().filter(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. })).map(|a| a.id) {
+                self.start_dim_edit(id);
             }
+        }
+        if pressed(Key::Q) {
+            self.start_matching();
         }
         if pressed(Key::W) {
             self.fit_width();
@@ -4215,6 +4886,9 @@ impl App {
     /// Esc: cancels a gesture, then closes the find bar, drops a placement or a
     /// scale tool, clears the selection, and finally returns to Select.
     fn escape(&mut self) {
+        if self.field_edit.take().is_some() {
+            return;
+        }
         // Pages being dragged stay where they are.
         if self.page_drag.take().is_some() {
             return;
@@ -4225,7 +4899,9 @@ impl App {
             self.annots = before;
             cancelled = true;
         }
-        if self.find.open && !cancelled && self.placing.is_none() {
+        if !cancelled && self.matching.take().is_some() {
+            self.toast("Match format ended".into());
+        } else if self.find.open && !cancelled && self.placing.is_none() {
             // An open find bar goes first: its highlights are what's on top.
             self.close_find();
         } else if self.placing.take().is_some() {
@@ -4267,6 +4943,17 @@ impl App {
         });
         self.shift = mods.shift;
         self.hover = hover.filter(|_| resp.hovered());
+        // The highlighter follows text: the page under it has its characters read.
+        if self.tool == Tool::Highlight {
+            if let Some(pg) = self.hover.and_then(|h| self.page_at(h)) {
+                let key = (self.generation, pg);
+                if self.ask_chars(key) {
+                    if let Some(w) = &self.worker {
+                        w.send(Req::Chars { generation: self.generation, page: pg });
+                    }
+                }
+            }
+        }
 
         if resp.hovered() {
             if zoom_delta != 1.0 {
@@ -4330,6 +5017,8 @@ impl App {
             ctx.set_cursor_icon(if matches!(self.drag, Drag::Pan) { CursorIcon::Grabbing } else { CursorIcon::Grab });
         } else if resp.hovered() && self.placing.is_some() {
             ctx.set_cursor_icon(CursorIcon::Crosshair);
+        } else if resp.hovered() && self.matching.is_some() {
+            ctx.set_cursor_icon(CursorIcon::Copy);
         } else if resp.hovered() {
             let icon = match self.tool {
                 Tool::Select => {
@@ -4337,12 +5026,27 @@ impl App {
                     match over {
                         Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
+                        Some((pg, p)) if !mods.ctrl && self.field_at(pg, p).is_some() => {
+                            if let Some(f) = self.field_at(pg, p).map(|i| &self.form[i]) {
+                                let r = Rect::from_two_pos(self.page_to_screen(pg, f.rect.min), self.page_to_screen(pg, f.rect.max));
+                                ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(1.5, SEL), egui::StrokeKind::Outside);
+                            }
+                            CursorIcon::PointingHand
+                        }
                         // Ctrl+click on empty space drops a leader on the selected callout.
                         Some((pg, _)) if mods.ctrl && (self.sole_callout(pg).is_some() || self.sole_outline(pg).is_some()) => CursorIcon::Crosshair,
                         _ => CursorIcon::Default,
                     }
                 }
                 Tool::Text => CursorIcon::Text,
+                // Over text the highlighter follows it.
+                Tool::Highlight
+                    if hover.and_then(|h| self.page_at(h).map(|pg| (pg, self.screen_to_page(pg, h)))).is_some_and(|(pg, p)| {
+                        self.page_chars.get(&(self.generation, pg)).is_some_and(|c| crate::pdf::char_at(c, p, 1.0 / self.zoom).is_some())
+                    }) && !mods.single =>
+                {
+                    CursorIcon::Text
+                }
                 _ => CursorIcon::Crosshair,
             };
             ctx.set_cursor_icon(icon);
@@ -4366,6 +5070,10 @@ impl App {
         let p = self.screen_to_page(page, start);
         if self.placing.is_some() {
             self.drag = Drag::Place { page, start: p, cur: p };
+            return;
+        }
+        if self.matching.is_some() {
+            self.drag = Drag::Marquee { page, start: p, cur: p };
             return;
         }
         self.drag = match self.tool {
@@ -4393,8 +5101,43 @@ impl App {
                 }
             }
             Tool::Pen => Drag::Pen { page, pts: vec![p] },
-            _ => Drag::Create { page, start: p, cur: p },
+            _ => {
+                // A highlight started on text follows the text (Alt: a plain box).
+                self.text_hl = None;
+                if self.tool == Tool::Highlight && !mods.single {
+                    if let Some(chars) = self.page_chars.get(&(self.generation, page)) {
+                        self.text_hl = crate::pdf::char_at(chars, p, 1.0 / self.zoom);
+                    }
+                }
+                Drag::Create { page, start: p, cur: p }
+            }
         };
+    }
+
+    /// The lines of text a highlight dragged from its start character to `cur` covers.
+    fn text_hl_lines(&self, page: usize, cur: Pos2) -> Option<Vec<Rect>> {
+        let start = self.text_hl?;
+        let chars = self.page_chars.get(&(self.generation, page))?;
+        let end = crate::pdf::char_at(chars, cur, f32::INFINITY)?;
+        Some(crate::pdf::text_lines(chars, start, end))
+    }
+
+    /// A highlight along text: one per line, grouped, as one undo step.
+    fn add_text_highlight(&mut self, page: usize, lines: Vec<Rect>) {
+        if lines.is_empty() {
+            return;
+        }
+        self.snapshot();
+        let group = (lines.len() > 1).then(|| self.next_group());
+        let mut ids = Vec::new();
+        for r in lines {
+            let id = self.add(page, Kind::Highlight { rect: r });
+            if let Some(a) = self.find_mut(id) {
+                a.group = group;
+            }
+            ids.push(id);
+        }
+        self.changed();
     }
 
     fn update_drag(&mut self, screen: Pos2, delta: Vec2) {
@@ -4455,7 +5198,7 @@ impl App {
             }
             Drag::Move { before, moved, .. } => {
                 if moved {
-                    self.undo.push((before, self.scales.clone(), None));
+                    self.undo.push((before, self.scales.clone(), None, None));
                     self.redo.clear();
                     self.changed();
                 }
@@ -4467,7 +5210,7 @@ impl App {
                     self.toast("That would make the polygon's outline cross itself".into());
                     return;
                 }
-                self.undo.push((before, self.scales.clone(), None));
+                self.undo.push((before, self.scales.clone(), None, None));
                 self.redo.clear();
                 self.changed();
                 // The next placement of this stamp uses the size just chosen.
@@ -4478,6 +5221,10 @@ impl App {
             Drag::Marquee { page, start, cur } => {
                 let r = Rect::from_two_pos(start, cur);
                 let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && a.touches(r)).map(|a| a.id).collect();
+                if self.matching.is_some() {
+                    self.give_format(&hits);
+                    return;
+                }
                 for id in hits {
                     self.select_more(self.with_group(id, false));
                 }
@@ -4505,7 +5252,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) && !was_editing {
             self.measure_point(page, p, double, mods.shift);
             return;
         }
@@ -4530,6 +5277,13 @@ impl App {
         if was_editing {
             return;
         }
+        if self.matching.is_some() {
+            if let Some(id) = self.hit(page, p) {
+                let ids = self.with_group(id, mods.single);
+                self.give_format(&ids);
+            }
+            return;
+        }
         match self.tool {
             Tool::Select if mods.add => {
                 if let Some(id) = self.hit(page, p) {
@@ -4541,6 +5295,12 @@ impl App {
                     }
                 }
             }
+            Tool::Select if self.hit(page, p).is_none() && self.field_at(page, p).is_some() => {
+                self.selected.clear();
+                if let Some(i) = self.field_at(page, p) {
+                    self.use_field(i);
+                }
+            }
             Tool::Select => {
                 let hit = self.hit(page, p);
                 self.selected = hit.map(|id| self.with_group(id, mods.single)).unwrap_or_default();
@@ -4548,6 +5308,8 @@ impl App {
                 if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| a.text_size().is_some())) {
                     self.snapshot();
                     self.start_edit(id);
+                } else if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. }))) {
+                    self.start_dim_edit(id);
                 }
             }
             Tool::Callout | Tool::Text => self.create(page, p, p, false),
@@ -4642,9 +5404,17 @@ impl App {
     }
 
     fn create(&mut self, page: usize, start: Pos2, end: Pos2, dragged: bool) {
+        if self.tool == Tool::Highlight && self.text_hl.is_some() {
+            let lines = self.text_hl_lines(page, end);
+            self.text_hl = None;
+            if let Some(lines) = lines {
+                self.add_text_highlight(page, lines);
+                return;
+            }
+        }
         let bounds = Rect::from_min_size(Pos2::ZERO, self.pages[page]);
         // Kept straight, a line stopped at the page's edge stays straight: cut short along itself.
-        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Calibrate | Tool::Polyline) && self.building.is_none();
+        let straightened = matches!(self.tool, Tool::Line | Tool::Arrow | Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Breakline) && self.building.is_none();
         let end = if self.shift && straightened {
             straight_on(self.pages[page], start, end)
         } else if self.shift && squares(self.tool) && self.building.is_none() {
@@ -4652,7 +5422,7 @@ impl App {
         } else {
             bounds.clamp(end)
         };
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot) {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) {
             self.create_measure(page, start, end);
             return;
         }
@@ -4697,7 +5467,7 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -4727,10 +5497,14 @@ impl App {
     fn measure_point(&mut self, page: usize, p: Pos2, double: bool, shift: bool) {
         let p = Rect::from_min_size(Pos2::ZERO, self.pages[page]).clamp(p);
         let tol = HIT_PX / self.zoom;
-        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), self.tool == Tool::Calibrate);
+        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), matches!(self.tool, Tool::Calibrate | Tool::Dimension));
         let Some((pg, pts)) = &mut self.building else {
             self.building = Some((page, vec![p]));
-            if !calibrating {
+            if self.tool == Tool::Dimension {
+                self.toast("Click the dimension's other end · Shift keeps it straight · Esc drops it".into());
+            } else if self.tool == Tool::Breakline {
+                self.toast("Click the break line's other end · Shift keeps it straight · Esc drops it".into());
+            } else if !calibrating {
                 let finish = if area { "click the first point or double-click to close" } else { "double-click or Enter to finish" };
                 self.toast(format!("Click the next point · {finish} · Shift squares it · Backspace takes one back · Esc drops it"));
             }
@@ -4743,6 +5517,21 @@ impl App {
             return;
         }
         let last = *pts.last().unwrap();
+        // A break line's side is anywhere off it: no straightening, no double-click to finish.
+        if self.tool == Tool::Breakline {
+            if pts.len() == 1 {
+                let p = if shift { straight_on(self.pages[page], last, p) } else { p };
+                if (p - last).length() * self.zoom >= 3.0 {
+                    pts.push(p);
+                    self.toast("Now click on the side to hide, as far out as it should go · Esc drops it".into());
+                }
+            } else {
+                let (a, b) = (pts[0], pts[1]);
+                self.building = None;
+                self.add_breakline(page, a, b, p);
+            }
+            return;
+        }
         let p = if shift { straight_on(self.pages[page], last, p) } else { p };
         // egui counts any two clicks within 0.3 s as a double-click, wherever they
         // land: clicking corners out quickly would finish the line and start
@@ -4777,6 +5566,7 @@ impl App {
         match self.tool {
             Tool::Calibrate if pts.len() >= 2 => self.set_calibration(page, pts[0], pts[pts.len() - 1]),
             Tool::Length if pts.len() >= 2 => self.add_measure(page, pts, false),
+            Tool::Dimension if pts.len() >= 2 => self.add_dimension(page, pts[0], pts[pts.len() - 1]),
             Tool::Area if pts.len() >= 3 && measure::crosses_itself(&pts) => {
                 // Keep it going, so Backspace can take back the point that crossed.
                 self.building = Some((page, pts));
@@ -4818,6 +5608,7 @@ impl App {
         let squared = if self.shift { straight_on(self.pages[page], start, end) } else { end };
         match self.tool {
             Tool::Length => self.add_measure(page, vec![start, squared], false),
+            Tool::Dimension => self.add_dimension(page, start, squared),
             Tool::Area => {
                 let r = Rect::from_two_pos(start, end);
                 if r.width().min(r.height()) * self.zoom >= 3.0 {
@@ -4842,6 +5633,11 @@ impl App {
                 }
             }
             Tool::Calibrate => self.set_calibration(page, start, squared),
+            // Drawn: the side to hide comes next.
+            Tool::Breakline => {
+                self.building = Some((page, vec![start, squared]));
+                self.toast("Now click on the side to hide, as far out as it should go · Esc drops it".into());
+            }
             Tool::ScaleRegion => {
                 // A calibration line drawn before belongs to the whole page it's on, not this region.
                 self.scale_win.calib = None;
@@ -4898,14 +5694,124 @@ impl App {
         }
     }
 
+    /// A break line from `a` to `b`, erasing the sheet on `side`'s side as far out as `side`
+    /// (and the flattened markups there; other markups stay): the line and the erased area
+    /// are grouped, so they move, turn and delete together. One undo step.
+    fn add_breakline(&mut self, page: usize, a: Pos2, b: Pos2, side: Pos2) {
+        let Some((line, hidden)) = annot::breakline(a, b, side, self.pages[page]) else {
+            self.toast("Click a little way off the break line, on the side to hide".into());
+            return;
+        };
+        self.snapshot();
+        let group = self.next_group();
+        let erase = self.add(page, Kind::Poly { pts: hidden, closed: true });
+        let id = self.add(page, Kind::Poly { pts: line, closed: false });
+        for (i, x) in [(erase, true), (id, false)] {
+            if let Some(m) = self.find_mut(i) {
+                m.group = Some(group);
+                if x {
+                    m.style = Style { erase: true, flat: true, ..Style::default() };
+                } else {
+                    // A break line is drawn plain, whatever line type or ends are in use.
+                    m.style.line = None;
+                    m.style.breakline = true;
+                }
+            }
+        }
+        self.selected = vec![id, erase];
+        self.toast("Break line drawn: the drawing past it is hidden · drag the line to move both · Ctrl+Z to undo".into());
+    }
+
     fn add_poly(&mut self, page: usize, pts: Vec<Pos2>, closed: bool) {
         self.snapshot();
         self.add(page, Kind::Poly { pts, closed });
     }
 
+    /// A dimension line from `a` to `b` whose value is typed in: placed, then
+    /// its value edited.
+    fn add_dimension(&mut self, page: usize, a: Pos2, b: Pos2) {
+        if (b - a).length() * self.zoom < 3.0 {
+            return;
+        }
+        self.snapshot();
+        let id = self.add(page, Kind::Measure { pts: vec![a, b], area: false, name: String::new(), value: String::new(), typed: Some(String::new()), size: self.text_size });
+        self.start_dim_edit(id);
+    }
+
+    /// Starts typing a dimension's value.
+    fn start_dim_edit(&mut self, id: u64) {
+        let Some(Kind::Measure { typed: Some(t), .. }) = self.find(id).map(|a| &a.kind) else { return };
+        self.dim_edit = Some((id, t.clone()));
+        self.selected = vec![id];
+    }
+
+    /// Ends typing a dimension's value: an empty new one is dropped.
+    fn commit_dim_edit(&mut self) {
+        let Some((id, text)) = self.dim_edit.take() else { return };
+        let text = text.trim().to_string();
+        let Some(a) = self.find(id) else { return };
+        let Kind::Measure { typed: Some(old), .. } = &a.kind else { return };
+        if text.is_empty() && old.is_empty() {
+            self.annots.retain(|a| a.id != id);
+            self.selected.retain(|&s| s != id);
+            self.changed();
+            return;
+        }
+        if text.is_empty() || &text == old {
+            return;
+        }
+        if !old.is_empty() {
+            self.snapshot();
+        }
+        if let Some(Kind::Measure { typed, .. }) = self.find_mut(id).map(|a| &mut a.kind) {
+            *typed = Some(text);
+        }
+        measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
+        self.changed();
+    }
+
+    /// The box a dimension's value is typed in, over where it's drawn.
+    fn dim_editor(&mut self, ctx: &egui::Context) {
+        let Some((id, mut text)) = self.dim_edit.clone() else { return };
+        let Some(a) = self.find(id) else {
+            self.dim_edit = None;
+            return;
+        };
+        let Kind::Measure { pts, size, .. } = &a.kind else { return };
+        let mid = pts[0] + (pts[pts.len() - 1] - pts[0]) * 0.5;
+        let fs = (size * self.zoom).max(9.0);
+        let at = self.page_to_screen(a.page, mid);
+        let w = (fs * 8.0).max(90.0);
+        let out = egui::Area::new(egui::Id::new("greenline-dim-edit"))
+            .fixed_pos(at - vec2(w / 2.0, fs * 0.9))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
+                    egui::TextEdit::singleline(&mut text)
+                        .id(egui::Id::new(("greenline-dim-edit", id)))
+                        .hint_text("e.g. 12'-6\"")
+                        .desired_width(w)
+                        .font(FontId::new(fs.min(28.0), helv()))
+                        .show(ui)
+                        .response
+                })
+                .inner
+            })
+            .inner;
+        if !out.has_focus() && !out.lost_focus() {
+            out.request_focus();
+        }
+        if let Some(e) = self.dim_edit.as_mut() {
+            e.1 = text;
+        }
+        if out.lost_focus() || ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter)) {
+            self.commit_dim_edit();
+        }
+    }
+
     fn add_measure(&mut self, page: usize, pts: Vec<Pos2>, area: bool) {
         self.snapshot();
-        let id = self.add(page, Kind::Measure { pts, area, name: String::new(), value: String::new(), size: self.text_size });
+        let id = self.add(page, Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: self.text_size });
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         let Some(a) = self.find(id) else { return };
         let msg = if let Kind::Measure { pts, .. } = &a.kind {
@@ -5241,6 +6147,7 @@ impl App {
         let whole = annot.is_none() && scale.is_none();
         let markups_file = self.markups_file.clone();
         let (mut annots_now, mut scales_now, mut accepted_now) = (self.annots.clone(), self.scales.clone(), self.accepted.clone());
+        let fields_now = self.fields.clone();
         let mut next_id = self.next_id;
         let mut next_group = self.next_group();
         // Set once the markups file has the accepted work, whatever happens to the proposals write.
@@ -5304,7 +6211,7 @@ impl App {
                 if let Some(f) = &markups_file {
                     // After any autosave still on its way, so it can't land on top.
                     self.saver.flush();
-                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref())?;
+                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref(), &fields_now)?;
                     saved = true;
                 }
             }
@@ -5605,6 +6512,8 @@ impl App {
             Action::Area => Tool::Area,
             Action::Erase => Tool::Erase,
             Action::Snapshot => Tool::Snapshot,
+            Action::Dimension => Tool::Dimension,
+            Action::Breakline => Tool::Breakline,
             _ => return None,
         })
     }
@@ -5617,6 +6526,12 @@ impl App {
             Action::Split => self.other.is_some(),
             Action::Overview => self.overview,
             Action::Find => self.find.open,
+            Action::Pages => self.show_sidebar,
+            Action::Markups => self.show_markups,
+            Action::Review => self.show_review,
+            Action::Help => self.show_help,
+            Action::Commands => self.palette.is_some(),
+            Action::MatchFormat => self.matching.is_some(),
             _ => Self::action_tool(a).is_some_and(|t| t == self.tool),
         }
     }
@@ -5629,6 +6544,10 @@ impl App {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
             Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete => sel,
+            Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
+            Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
+            Action::ExportEditable => self.path.is_some(),
             Action::InsertPage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
             Action::DeletePage => pages && self.pages.len() > 1,
             Action::Export => self.path.is_some(),
@@ -5682,46 +6601,311 @@ impl App {
                 self.find.focus = true;
             }
             Action::Export => self.export(ExportMode::Flatten, false),
+            Action::ExportEditable => self.export(ExportMode::Editable, false),
+            Action::MatchFormat => {
+                if self.matching.is_some() {
+                    self.matching = None;
+                } else {
+                    self.start_matching();
+                }
+            }
+            Action::TurnClockwise => self.turn_selected(Turn::Clockwise),
+            Action::TurnCounterclockwise => self.turn_selected(Turn::Counterclockwise),
+            Action::FlipHorizontal => self.turn_selected(Turn::FlipHorizontal),
+            Action::FlipVertical => self.turn_selected(Turn::FlipVertical),
+            Action::Duplicate => self.duplicate_selected(),
+            Action::Delete => self.delete_selected(),
+            Action::Pages => self.show_sidebar = !self.show_sidebar,
+            Action::Markups => self.toggle_right_panel(false),
+            Action::Review => self.show_review = !self.show_review,
+            Action::Open => self.ask = Some(Pick::Open),
+            Action::New => {
+                self.new_doc.get_or_insert_with(NewDoc::default);
+            }
+            Action::Commands => self.palette = if self.palette.is_some() { None } else { Some(Palette::default()) },
+            Action::Help => self.show_help = !self.show_help,
             _ => {}
         }
     }
 
-    /// The row of buttons picked in "My toolbar…".
-    fn quick_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for a in self.prefs.toolbar.clone() {
-                if matches!(a, Action::Undo | Action::InsertPage | Action::Split | Action::Erase | Action::Flatten) {
-                    ui.separator();
-                }
-                let b = egui::Button::selectable(self.action_on(a), egui::RichText::new(a.icon()).size(16.0)).min_size(vec2(28.0, 26.0));
-                if ui.add_enabled(self.action_enabled(a), b).on_hover_text(a.name()).on_disabled_hover_text(a.name()).clicked() {
-                    self.run_action(a);
-                }
-            }
-            ui.separator();
-            if ui.small_button("✏").on_hover_text("Change this toolbar").clicked() {
-                self.customize_bar = true;
-            }
-        });
+    /// Copies of the selected markups, a little down and to the right (Ctrl+D).
+    fn duplicate_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let d = vec2(12.0, 12.0) / self.zoom.max(0.1);
+        let copies: Vec<Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).cloned().collect();
+        self.add_copies(copies, None, d);
     }
 
-    /// Picks and orders the buttons on "My toolbar".
+    // -----------------------------------------------------------------------
+    // Tool panel
+
+    fn tool_panel_on(&self) -> bool {
+        self.prefs.tool_panel == Some(true)
+    }
+
+    /// Shows or hides the tool panel (turned on with no buttons yet: the suggested set).
+    fn set_tool_panel(&mut self, on: bool) {
+        if on && self.prefs.toolbar.is_empty() {
+            self.prefs.toolbar = crate::quickbar::STARTER.to_vec();
+        }
+        self.prefs.tool_panel = Some(on);
+        self.prefs_dirty = true;
+    }
+
+    fn set_tool_dock(&mut self, dock: Dock) {
+        self.prefs.tool_dock = dock;
+        self.prefs_dirty = true;
+    }
+
+    /// The tool panel: its grip, the buttons picked for it and its options, down the
+    /// panel at a side or floating, across it at the top or bottom.
+    fn tool_panel(&mut self, ui: &mut Ui, room: f32) {
+        let upright = self.prefs.tool_dock.upright();
+        let names = self.prefs.tool_names;
+        let buttons = |app: &mut Self, ui: &mut Ui| {
+            let mut last = None;
+            for a in app.prefs.toolbar.clone() {
+                if last.is_some_and(|p| p != a.part()) {
+                    ui.separator();
+                }
+                last = Some(a.part());
+                let icon = egui::RichText::new(a.icon()).size(16.0);
+                let on = app.action_on(a);
+                let b = if names {
+                    let w = if upright { ui.available_width() } else { 0.0 };
+                    egui::Button::selectable(on, (icon, a.short(), egui::Atom::grow())).min_size(vec2(w, 26.0))
+                } else {
+                    egui::Button::selectable(on, icon).min_size(vec2(30.0, 26.0))
+                };
+                let r = ui.add_enabled(app.action_enabled(a), b);
+                let r = if names { r } else { r.on_hover_text(a.name()).on_disabled_hover_text(a.name()) };
+                if r.clicked() {
+                    app.run_action(a);
+                }
+            }
+        };
+        let options = |app: &mut Self, ui: &mut Ui| {
+            let face = if names { "⏷ Panel" } else { "⏷" };
+            ui.menu_button(face, |ui| app.tool_panel_menu(ui)).response.on_hover_text("Tool panel: where it docks, names, and which buttons it has");
+        };
+        // The grip and the options stay put; the buttons scroll between them when they don't fit.
+        if upright {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                self.tool_grip(ui, true);
+                let room = (room - 50.0).max(60.0);
+                egui::ScrollArea::vertical().id_salt("tool-panel").max_height(room).auto_shrink([false, true]).show(ui, |ui| buttons(self, ui));
+                ui.separator();
+                options(self, ui);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                self.tool_grip(ui, false);
+                buttons(self, ui);
+                ui.separator();
+                options(self, ui);
+            });
+        }
+    }
+
+    /// The handle the panel is dragged by: to an edge of the window to dock it there,
+    /// anywhere else to float it. Right-click for its options.
+    fn tool_grip(&mut self, ui: &mut Ui, upright: bool) {
+        let size = if upright { vec2(ui.available_width().max(30.0), 12.0) } else { vec2(12.0, 26.0) };
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let color = if resp.hovered() || resp.dragged() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+        let (cols, rows) = if upright { (3, 2) } else { (2, 3) };
+        let step = 4.0;
+        let origin = rect.center() - vec2((cols - 1) as f32, (rows - 1) as f32) * step / 2.0;
+        for i in 0..cols {
+            for j in 0..rows {
+                ui.painter().circle_filled(origin + vec2(i as f32, j as f32) * step, 1.2, color);
+            }
+        }
+        let resp = resp.on_hover_text("Drag to move the panel: to an edge of the window to dock it there, anywhere else to float it · right-click for options");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_started() {
+            self.tool_drag = true;
+        }
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            // Floating, it follows the pointer.
+            if self.prefs.tool_dock == Dock::Float {
+                if let Some([x, y]) = self.prefs.tool_float {
+                    let d = resp.drag_delta();
+                    self.prefs.tool_float = Some([x + d.x, y + d.y]);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            self.tool_drag = false;
+            if let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let window = ui.ctx().content_rect();
+                let dock = crate::quickbar::dock_at(window, p, DOCK_REACH);
+                if dock == Dock::Float && self.prefs.tool_dock != Dock::Float {
+                    self.prefs.tool_float = Some([p.x - 15.0, p.y - 6.0]);
+                }
+                self.set_tool_dock(dock);
+            }
+        }
+        resp.context_menu(|ui| self.tool_panel_menu(ui));
+    }
+
+    /// Where the tool panel docks, whether it shows names, and its buttons.
+    fn tool_panel_menu(&mut self, ui: &mut Ui) {
+        ui.label("Dock");
+        for d in Dock::ALL {
+            if ui.radio(self.prefs.tool_dock == d, d.name()).clicked() {
+                self.set_tool_dock(d);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.checkbox(&mut self.prefs.tool_names, "Show names").changed() {
+            self.prefs_dirty = true;
+        }
+        if ui.button("Customize buttons…").clicked() {
+            self.customize_bar = true;
+            ui.close();
+        }
+        ui.separator();
+        if ui.add(egui::Button::new("Hide the tool panel").shortcut_text("Ctrl+Shift+T")).clicked() {
+            self.set_tool_panel(false);
+            ui.close();
+        }
+    }
+
+    /// Lays the tool panel out where it docks (called in turn with the other panels,
+    /// so it sits outside them on its edge).
+    fn tool_panel_at(&mut self, ui: &mut Ui, edge: Dock) {
+        if !self.tool_panel_on() || self.prefs.tool_dock != edge || self.prefs.toolbar.is_empty() {
+            return;
+        }
+        let frame = egui::Frame::side_top_panel(ui.style());
+        let side = if self.prefs.tool_names { 150.0 } else { 46.0 };
+        match edge {
+            Dock::Top => {
+                egui::Panel::top("tool-panel").frame(frame).show(ui, |ui| self.tool_panel(ui, 0.0));
+            }
+            Dock::Bottom => {
+                egui::Panel::bottom("tool-panel").frame(frame).show(ui, |ui| self.tool_panel(ui, 0.0));
+            }
+            Dock::Left => {
+                egui::Panel::left("tool-panel").resizable(false).exact_size(side).frame(frame).show(ui, |ui| {
+                    let room = ui.available_height();
+                    self.tool_panel(ui, room)
+                });
+            }
+            Dock::Right => {
+                egui::Panel::right("tool-panel").resizable(false).exact_size(side).frame(frame).show(ui, |ui| {
+                    let room = ui.available_height();
+                    self.tool_panel(ui, room)
+                });
+            }
+            Dock::Float => {}
+        }
+    }
+
+    /// The floating tool panel, and while the grip is dragged the edges it can dock on.
+    fn tool_panel_float(&mut self, ctx: &egui::Context) {
+        let window = ctx.content_rect();
+        if self.tool_panel_on() && self.prefs.tool_dock == Dock::Float && !self.prefs.toolbar.is_empty() {
+            let [x, y] = *self.prefs.tool_float.get_or_insert([window.min.x + 60.0, window.min.y + 110.0]);
+            let width = if self.prefs.tool_names { 150.0 } else { 34.0 };
+            egui::Window::new("Tools")
+                .id(egui::Id::new("greenline-tool-panel"))
+                .title_bar(false)
+                .resizable(false)
+                .fixed_pos(pos2(x, y))
+                .default_width(width)
+                .max_height((window.height() - 40.0).max(120.0))
+                .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(6.0))
+                .show(ctx, |ui| {
+                    ui.set_width(width);
+                    // Down to the bottom of the window at most.
+                    self.tool_panel(ui, window.max.y - y - 30.0);
+                });
+        }
+        if !self.tool_drag {
+            return;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
+        let target = crate::quickbar::dock_at(window, p, DOCK_REACH);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("greenline-dock-targets")));
+        let accent = crate::theme::accent(&ctx.global_style().visuals);
+        let thick = 46.0;
+        for d in [Dock::Left, Dock::Right, Dock::Top, Dock::Bottom] {
+            let r = match d {
+                Dock::Left => Rect::from_min_max(window.min, pos2(window.min.x + thick, window.max.y)),
+                Dock::Right => Rect::from_min_max(pos2(window.max.x - thick, window.min.y), window.max),
+                Dock::Top => Rect::from_min_max(window.min, pos2(window.max.x, window.min.y + thick)),
+                _ => Rect::from_min_max(pos2(window.min.x, window.max.y - thick), window.max),
+            };
+            if d == target {
+                painter.rect_filled(r, 4.0, accent.gamma_multiply(0.30));
+                painter.rect_stroke(r.shrink(1.0), 4.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            } else {
+                // A thin line where each edge is.
+                let line = match d {
+                    Dock::Left => Rect::from_min_max(r.min, pos2(r.min.x + 4.0, r.max.y)),
+                    Dock::Right => Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y), r.max),
+                    Dock::Top => Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 4.0)),
+                    _ => Rect::from_min_max(pos2(r.min.x, r.max.y - 4.0), r.max),
+                };
+                painter.rect_filled(line, 2.0, accent.gamma_multiply(0.45));
+            }
+        }
+        let what = match target {
+            Dock::Float => "Float here".to_string(),
+            d => format!("Dock {}", d.name().to_lowercase()),
+        };
+        let galley = painter.layout_no_wrap(what, FontId::proportional(13.0), ctx.global_style().visuals.strong_text_color());
+        let at = p + vec2(16.0, 14.0);
+        let bg = Rect::from_min_size(at, galley.size()).expand(5.0);
+        painter.rect_filled(bg, 4.0, ctx.global_style().visuals.window_fill);
+        painter.rect_stroke(bg, 4.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+        painter.galley(at, galley, Color32::PLACEHOLDER);
+        ctx.request_repaint();
+    }
+
+    /// Picks and orders the tool panel's buttons, and where it sits.
     fn customize_bar_win(&mut self, ctx: &egui::Context) {
         if !self.customize_bar {
             return;
         }
         let mut open = true;
-        egui::Window::new("My toolbar").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
-            ui.label("Buttons for the tools and actions you use most, in a row under the main toolbar. Page buttons act on the page in view (or the pages picked in the overview).");
+        egui::Window::new("Tool panel").open(&mut open).collapsible(false).resizable(true).default_width(540.0).show(ctx, |ui| {
+            ui.label("Buttons for the tools and actions you use most. Drag the panel by its grip to any edge of the window, or leave it floating. Page buttons act on the page in view (or the pages picked in the overview).");
+            ui.horizontal(|ui| {
+                let mut on = self.tool_panel_on();
+                if ui.checkbox(&mut on, "Show the tool panel").on_hover_text("Ctrl+Shift+T").changed() {
+                    self.set_tool_panel(on);
+                }
+                ui.separator();
+                ui.label("Dock:");
+                for d in Dock::ALL {
+                    if ui.selectable_label(self.prefs.tool_dock == d, d.name()).clicked() {
+                        self.set_tool_dock(d);
+                    }
+                }
+                ui.separator();
+                if ui.checkbox(&mut self.prefs.tool_names, "Names").changed() {
+                    self.prefs_dirty = true;
+                }
+            });
             ui.separator();
             let mut bar = self.prefs.toolbar.clone();
             ui.columns(2, |cols| {
-                cols[0].strong("On the bar");
+                cols[0].strong("On the panel");
                 if bar.is_empty() {
                     cols[0].weak("Nothing yet: add from the list, or start with a suggested set.");
-                    if cols[0].button("Use the suggested set").clicked() {
-                        bar = crate::quickbar::STARTER.to_vec();
-                    }
+                }
+                if cols[0].add_enabled(bar != crate::quickbar::STARTER, egui::Button::new("Use the suggested set").small()).clicked() {
+                    bar = crate::quickbar::STARTER.to_vec();
                 }
                 egui::ScrollArea::vertical().id_salt("bar-on").max_height(380.0).show(&mut cols[0], |ui| {
                     let mut change: Option<(usize, i32)> = None;
@@ -5734,7 +6918,7 @@ impl App {
                             if ui.add_enabled(i + 1 < n, egui::Button::new("⏷").small()).on_hover_text("Later").clicked() {
                                 change = Some((i, 1));
                             }
-                            if ui.small_button("✖").on_hover_text("Take off the bar").clicked() {
+                            if ui.small_button("✖").on_hover_text("Take off the panel").clicked() {
                                 change = Some((i, 0));
                             }
                             ui.label(format!("{}  {}", a.icon(), a.name()));
@@ -5749,8 +6933,13 @@ impl App {
                     }
                 });
                 cols[1].strong("Add");
-                egui::ScrollArea::vertical().id_salt("bar-all").max_height(380.0).show(&mut cols[1], |ui| {
+                egui::ScrollArea::vertical().id_salt("bar-all").max_height(400.0).show(&mut cols[1], |ui| {
+                    let mut last = None;
                     for a in Action::ALL {
+                        if last.is_some_and(|p| p != a.part()) {
+                            ui.separator();
+                        }
+                        last = Some(a.part());
                         if bar.contains(&a) {
                             continue;
                         }
@@ -5762,7 +6951,7 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off (the bar hides)").clicked() {
+                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off").clicked() {
                     bar.clear();
                 }
                 if ui.button("Done").clicked() {
@@ -5776,6 +6965,84 @@ impl App {
         });
         if !open {
             self.customize_bar = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Command finder
+
+    /// Ctrl+K: type a few letters of what you want; Enter (or a click) does it.
+    /// Every action the tool panel can hold, each with its shortcut, so it also teaches them.
+    fn palette_win(&mut self, ctx: &egui::Context) {
+        let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else { return };
+        // Those that can be done now first, keeping their order.
+        let (mut hits, later): (Vec<Action>, Vec<Action>) = crate::quickbar::find(&query).into_iter().partition(|a| self.action_enabled(*a));
+        hits.extend(later);
+        let Some(pal) = self.palette.as_mut() else { return };
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        });
+        if down {
+            pal.pick = (pal.pick + 1).min(hits.len().saturating_sub(1));
+        }
+        if up {
+            pal.pick = pal.pick.saturating_sub(1);
+        }
+        pal.pick = pal.pick.min(hits.len().saturating_sub(1));
+        let mut run = if enter { hits.get(pal.pick).copied() } else { None };
+        let mut close = esc;
+        let enabled: Vec<bool> = hits.iter().map(|a| self.action_enabled(*a)).collect();
+        let Some(pal) = self.palette.as_mut() else { return };
+        let shown = egui::Area::new(egui::Id::new("greenline-palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(460.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("Find a command: a tool, an action, a panel…").desired_width(f32::INFINITY));
+                edit.request_focus();
+                if edit.changed() {
+                    pal.pick = 0;
+                }
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    if hits.is_empty() {
+                        ui.weak("Nothing by that name. Try another word, or F1 for every shortcut.");
+                    }
+                    for (i, a) in hits.iter().enumerate() {
+                        let (name, key) = match a.name().rsplit_once(" (") {
+                            Some((n, k)) if k.ends_with(')') => (n, k.trim_end_matches(')')),
+                            _ => (a.name(), ""),
+                        };
+                        let b = egui::Button::selectable(i == pal.pick, (egui::RichText::new(a.icon()).size(15.0), name, egui::Atom::grow())).shortcut_text(key).min_size(vec2(ui.available_width(), 24.0));
+                        let r = ui.add_enabled(enabled[i], b);
+                        if i == pal.pick && (up || down) {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            run = Some(*a);
+                        }
+                        if r.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                            pal.pick = i;
+                        }
+                    }
+                });
+            });
+        });
+        // A click anywhere else closes it.
+        let outside = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| !shown.response.rect.contains(p));
+        if ctx.input(|i| i.pointer.any_pressed()) && outside {
+            close = true;
+        }
+        if let Some(a) = run {
+            self.palette = None;
+            if self.action_enabled(a) {
+                self.run_action(a);
+            }
+        } else if close {
+            self.palette = None;
         }
     }
 
@@ -5937,14 +7204,19 @@ impl App {
             let drag = if self.inactive { &Drag::None } else { &self.drag };
             match drag {
                 Drag::Create { page, start, cur } if *page == i && self.building.is_none() => {
-                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
+                    let cur = if self.shift && matches!(self.tool, Tool::Length | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Line | Tool::Arrow) {
                         straight_on(self.pages[i], *start, *cur)
                     } else if self.shift && squares(self.tool) {
                         square_on(self.pages[i], *start, *cur)
                     } else {
                         *cur
                     };
-                    let preview = self.preview_kind(*start, cur);
+                    let along_text = if self.tool == Tool::Highlight { self.text_hl_lines(i, cur) } else { None };
+                    let preview = if along_text.is_some() { None } else { self.preview_kind(*start, cur) };
+                    for r in along_text.unwrap_or_default() {
+                        let a = self.sketch(i, self.color(), Kind::Highlight { rect: r });
+                        paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
+                    }
                     if let Some(kind) = preview {
                         let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
                         let mut a = self.sketch(i, color, kind);
@@ -5990,10 +7262,32 @@ impl App {
                 }
                 let calibrating = self.tool == Tool::Calibrate;
                 let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
-                let kind = if self.outlining() {
+                // A break line: drawn to the pointer, then the part it would hide, washed over.
+                let broken = (self.tool == Tool::Breakline && pts.len() == 3).then(|| annot::breakline(pts[0], pts[1], pts[2], self.pages[i])).flatten();
+                if self.tool == Tool::Breakline {
+                    let origin = self.page_to_screen(i, Pos2::ZERO);
+                    let line = match &broken {
+                        Some((line, hidden)) => {
+                            let outline: Vec<Pos2> = hidden.iter().map(|p| self.page_to_screen(i, *p)).collect();
+                            pp.add(Shape::convex_polygon(outline.clone(), Color32::WHITE.gamma_multiply(0.85), Stroke::NONE));
+                            pp.add(Shape::closed_line(outline, Stroke::new(1.0, Color32::from_rgb(0, 150, 255))));
+                            line.clone()
+                        }
+                        None => pts[..pts.len().min(2)].to_vec(),
+                    };
+                    let a = self.sketch(i, self.color(), Kind::Poly { pts: line, closed: false });
+                    paint_prims(&pp, origin, self.zoom, &a.prims(), k, 0.9, &self.textures);
+                    for p in &pts[..pts.len().min(2)] {
+                        pp.circle_stroke(self.page_to_screen(i, *p), 3.0, Stroke::new(1.0, SEL));
+                    }
+                }
+                let kind = if self.tool == Tool::Breakline {
+                    Kind::Poly { pts: Vec::new(), closed: false }
+                } else if self.outlining() {
                     Kind::Poly { pts: pts.clone(), closed: (self.tool == Tool::Polygon || closing) && pts.len() >= 3 }
                 } else {
-                    Kind::Measure { pts: pts.clone(), area: self.tool == Tool::Area && pts.len() >= 3, name: String::new(), value: String::new(), size: self.text_size }
+                    let typed = (self.tool == Tool::Dimension).then(String::new);
+                    Kind::Measure { pts: pts.clone(), area: self.tool == Tool::Area && pts.len() >= 3, name: String::new(), value: String::new(), typed, size: self.text_size }
                 };
                 let mut a = self.sketch(i, color, kind);
                 if !calibrating && !self.outlining() {
@@ -6110,9 +7404,10 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: cur },
             Tool::Line => Kind::Line { a: start, b: cur },
-            Tool::Length => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), size },
-            Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), size },
-            Tool::Calibrate => Kind::Line { a: start, b: cur },
+            Tool::Length => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: None, size },
+            Tool::Dimension => Kind::Measure { pts: vec![start, cur], area: false, name: String::new(), value: String::new(), typed: Some(String::new()), size },
+            Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), typed: None, size },
+            Tool::Calibrate | Tool::Breakline => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
             Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
             Tool::ScaleRegion => Kind::Rect { rect },
@@ -6155,12 +7450,16 @@ impl App {
         let fmts_now = self.find(id).map(|a| a.style.fmts(old_text.chars().count())).unwrap_or(old_fmts);
         let typing = self.typing.or(typing);
         let ink = Color32::from_rgb(color[0], color[1], color[2]);
+        // Misspelled words, but not the one being typed (the cursor at its end).
+        let check = self.prefs.spellcheck;
+        let cursor_at = self.edit_sel.as_ref().map(|r| r.end);
         let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let t = buf.as_str();
             // The cursor isn't known until the edit is shown: a frame laid out
             // by inference at most, then by what's stored.
             let f = annot::carry_fmts(&old_text, &fmts_now, t, typing, whole, None);
-            let mut job = note_job(t, &f, fs, ink, wrap);
+            let bad: Vec<std::ops::Range<usize>> = if check { crate::spell::misspelled(t).into_iter().filter(|r| Some(r.end) != cursor_at).collect() } else { Vec::new() };
+            let mut job = note_job_checked(t, &f, fs, ink, wrap, &bad);
             job.halign = halign;
             ui.painter().layout_job(job)
         };
@@ -6190,6 +7489,65 @@ impl App {
         if needs_focus {
             resp.request_focus();
         }
+        // Right-click: what the word at the cursor might be, or keep it as it is.
+        let mut menu_open = false;
+        if self.prefs.spellcheck {
+            let at = out.cursor_range.map(|c| c.primary.index.0).or(self.edit_sel.as_ref().map(|r| r.start));
+            let chars: Vec<char> = text.chars().collect();
+            let word = at.and_then(|at| crate::spell::words(&text).into_iter().find(|r| r.start <= at && at <= r.end));
+            let mut keep_focus = false;
+            let mut replaced_to = None;
+            resp.context_menu(|ui| {
+                keep_focus = true;
+                let Some(r) = word.clone() else {
+                    ui.weak("Click into a word for spelling suggestions");
+                    return;
+                };
+                let w: String = chars[r.clone()].iter().collect();
+                match crate::spell::dict() {
+                    None => {
+                        ui.weak("The dictionary is still loading");
+                    }
+                    Some(d) if d.ok(&w) => {
+                        ui.weak(format!("“{w}” is spelled right"));
+                    }
+                    Some(d) => {
+                        let sugg = d.suggest(&w, 6);
+                        if sugg.is_empty() {
+                            ui.weak("No suggestions");
+                        }
+                        for sg in sugg {
+                            if ui.button(&sg).clicked() {
+                                let mut c = chars.clone();
+                                c.splice(r.clone(), sg.chars());
+                                text = c.into_iter().collect();
+                                replaced_to = Some(r.start + sg.chars().count());
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button(format!("Add “{w}” to my dictionary")).clicked() {
+                            crate::spell::add_word(&w);
+                            ui.close();
+                        }
+                    }
+                }
+            });
+            // Typing goes on after the word put in.
+            if let Some(at) = replaced_to {
+                let tid = egui::Id::new(("greenline-edit", self.generation, id));
+                if let Some(mut st) = egui::TextEdit::load_state(ctx, tid) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                    st.store(ctx, tid);
+                }
+                self.edit_sel = Some(at..at);
+            }
+            if keep_focus {
+                // The menu took the focus for a moment: typing goes on after it.
+                self.edit_needs_focus = true;
+                menu_open = true;
+            }
+        }
         let sel = out.cursor_range.map(|c| c.as_sorted_char_range()).map(|r| r.start.0..r.end.0);
         if text != old_text {
             let cursor = out.cursor_range.map(|c| c.primary.index.0);
@@ -6212,7 +7570,7 @@ impl App {
             self.edit_sel = sel;
         }
         let done = ctx.input(|i| i.key_pressed(Key::Escape) || (i.modifiers.command && i.key_pressed(Key::Enter)));
-        if done || (!needs_focus && resp.lost_focus()) {
+        if done || (!needs_focus && !menu_open && resp.lost_focus()) {
             self.commit_edit();
         }
     }
@@ -6284,8 +7642,18 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.selectable_label(!self.prefs.toolbar.is_empty(), "My toolbar…").on_hover_text("A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page").clicked() {
+                if ui.selectable_label(self.tool_panel_on(), "Tool panel   (Ctrl+Shift+T)").on_hover_text("Buttons for tools and actions, for working by mouse: drag it by its grip to any edge, or leave it floating").clicked() {
+                    let on = !self.tool_panel_on();
+                    self.set_tool_panel(on);
+                    ui.close();
+                }
+                if ui.button("Customize tool panel…").on_hover_text("Pick its buttons and where it sits").clicked() {
                     self.customize_bar = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Find a command…   (Ctrl+K)").on_hover_text("Type what you want to do: every tool and action, with its shortcut").clicked() {
+                    self.palette = Some(Palette::default());
                     ui.close();
                 }
             });
@@ -6302,18 +7670,18 @@ impl App {
                     if t == Tool::Length {
                         ui.separator();
                     }
-                    let key = if t == Tool::Polygon { format!("Shift+{}", k.name()) } else { k.name().to_string() };
+                    let key = if shifted(t) { format!("Shift+{}", k.name()) } else { k.name().to_string() };
                     if ui.selectable_label(self.tool == t, format!("{label}   ({key})")).clicked() {
                         self.set_tool(t);
                         ui.close();
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(self.tool == Tool::Erase, "Erase").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
+                if ui.selectable_label(self.tool == Tool::Erase, "Erase   (Shift+E)").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
                     self.set_tool(Tool::Erase);
                     ui.close();
                 }
-                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
+                if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot   (Shift+S)").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
                     self.set_tool(Tool::Snapshot);
                     ui.close();
                 }
@@ -6331,19 +7699,9 @@ impl App {
             .on_hover_text("Markup tool: the button shows the active one");
             ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
                 ui.menu_button("Arrange ⏷", |ui| {
-                    let several = self.arrange_units().len() > 1;
-                    ui.weak(if several { "Line the selected up with each other:" } else { "Line it up with the page:" });
-                    for (how, name) in [(Arrange::Left, "Align left"), (Arrange::Center, "Align center"), (Arrange::Right, "Align right"), (Arrange::Top, "Align top"), (Arrange::Middle, "Align middle"), (Arrange::Bottom, "Align bottom")] {
-                        if ui.button(name).clicked() {
-                            self.arrange_markups(how);
-                            ui.close();
-                        }
-                    }
+                    self.align_buttons(ui);
                     ui.separator();
-                    if ui.button("Center on page").on_hover_text("The selection as a whole, in the middle of its page").clicked() {
-                        self.arrange_markups(Arrange::PageCenter);
-                        ui.close();
-                    }
+                    self.turn_buttons(ui);
                     ui.separator();
                     self.stack_buttons(ui);
                 })
@@ -6364,6 +7722,7 @@ impl App {
                     self.set_color(i);
                 }
             }
+            self.more_colors_button(ui, cur);
             self.fill_button(ui);
             ui.separator();
             let mut w = self.width;
@@ -6431,6 +7790,81 @@ impl App {
         });
     }
 
+    /// The swatch after the six colors: more named colors, recent custom ones, and a picker.
+    fn more_colors_button(&mut self, ui: &mut Ui, cur: Rgb) {
+        let named = COLORS.iter().any(|c| c.0 == cur);
+        let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        let rect = rect.round_to_pixels(ui.pixels_per_point());
+        if !named {
+            swatch_ring(ui, rect);
+            ui.painter().rect_filled(rect.shrink(2.0), 3.0, Color32::from_rgb(cur[0], cur[1], cur[2]));
+        } else {
+            // A little wheel of colors: there are more here.
+            let c = rect.center();
+            for (k, (rgb, _)) in annot::MORE_COLORS.iter().take(8).enumerate() {
+                let a = k as f32 / 8.0 * std::f32::consts::TAU;
+                ui.painter().circle_filled(c + vec2(a.cos(), a.sin()) * 5.0, 2.2, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            }
+        }
+        let tip = if named { "More colors".to_string() } else { format!("{} · more colors", annot::color_name(cur).unwrap_or("Custom color")) };
+        let resp = resp.on_hover_text(tip);
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.label("Color");
+            if let Some(c) = self.color_grid(ui, Some(cur)) {
+                self.set_rgb(c);
+            }
+        });
+    }
+
+    /// The extra named colors, the recent custom ones, and a custom picker;
+    /// the color clicked or picked, if any.
+    fn color_grid(&mut self, ui: &mut Ui, cur: Option<Rgb>) -> Option<Rgb> {
+        let mut out = None;
+        let edge = ui.visuals().widgets.inactive.fg_stroke.color.gamma_multiply(0.5);
+        let mut swatch = |ui: &mut Ui, c: Rgb, name: &str| {
+            let (r, sw) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+            let r = r.round_to_pixels(ui.pixels_per_point());
+            if cur == Some(c) {
+                swatch_ring(ui, r);
+            }
+            ui.painter().rect_filled(r.shrink(2.0), 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+            if cur != Some(c) {
+                ui.painter().rect_stroke(r.shrink(2.0), 3.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            }
+            if sw.on_hover_text(name).clicked() {
+                out = Some(c);
+            }
+        };
+        for row in annot::MORE_COLORS.chunks(6) {
+            ui.horizontal(|ui| {
+                for (c, name) in row {
+                    swatch(ui, *c, name);
+                }
+            });
+        }
+        let recent = self.prefs.recent_colors.clone();
+        if !recent.is_empty() {
+            ui.weak("Recent");
+            ui.horizontal(|ui| {
+                for c in recent {
+                    swatch(ui, c, &format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
+                }
+            });
+        }
+        ui.collapsing("Custom…", |ui| {
+            egui::color_picker::color_picker_color32(ui, &mut self.custom_color, egui::color_picker::Alpha::Opaque);
+            if ui.button("Use this color").clicked() {
+                let c = [self.custom_color.r(), self.custom_color.g(), self.custom_color.b()];
+                self.prefs.recent_colors.retain(|x| *x != c);
+                self.prefs.recent_colors.insert(0, c);
+                self.prefs.recent_colors.truncate(6);
+                self.prefs_dirty = true;
+                out = Some(c);
+            }
+        });
+        out
+    }
+
     /// Fill swatch: opens a picker for the fill color (or none) and its opacity.
     fn fill_button(&mut self, ui: &mut Ui) {
         let shown = self.shown_fill();
@@ -6470,6 +7904,11 @@ impl App {
                     if sw.on_hover_text(fill_name(c)).clicked() {
                         self.set_fill(Some(i));
                     }
+                }
+            });
+            ui.collapsing("More colors", |ui| {
+                if let Some(c) = self.color_grid(ui, shown.map(|f| f.color)) {
+                    self.set_fill_rgb(Some(c));
                 }
             });
             // While dragging, the slider shows the value it will set on release (one undo step per drag).
@@ -6655,6 +8094,9 @@ impl App {
                     }
                     if now < self.status_until {
                         ui.label(&self.status);
+                    } else if let Some(hint) = self.hint() {
+                        // What the tool in hand does, and its modifiers: the help, where it's needed.
+                        ui.add(egui::Label::new(egui::RichText::new(hint).weak()).truncate());
                     } else if let Some(p) = &self.path {
                         let shown = p.display().to_string();
                         ui.add(egui::Label::new(egui::RichText::new(&shown).weak()).truncate()).on_hover_text(shown);
@@ -6662,6 +8104,42 @@ impl App {
                 });
             });
         });
+    }
+
+    /// A line on how to use the tool in hand (none for selecting, with nothing selected:
+    /// the file's path shows instead).
+    fn hint(&self) -> Option<&'static str> {
+        if self.pages.is_empty() || self.overview {
+            return None;
+        }
+        if self.matching.is_some() {
+            return Some("Match format: click markups, or drag a box round them, to give them the look · Esc ends");
+        }
+        if self.building.is_some() {
+            return Some("Click the next point · double-click or Enter finishes · Backspace takes back a point · Esc cancels");
+        }
+        Some(match self.tool {
+            Tool::Select if self.selected.is_empty() && self.form.iter().any(|f| !f.read_only) => "Click a form field to fill it in · Tab goes on to the next",
+            Tool::Select if self.selected.is_empty() => return None,
+            Tool::Select => "Drag to move · handles resize · Ctrl+R rotates · Q matches format · right-click for more",
+            Tool::Callout => "Callout: press on what it points at and drag to where the note goes · a click makes a quick note",
+            Tool::Text => "Text box: click and type, or drag for its width · Esc or Ctrl+Enter finishes",
+            Tool::Cloud | Tool::Rect => "Drag to draw · Shift: a square",
+            Tool::Ellipse => "Drag to draw · Shift: a circle",
+            Tool::Highlight => "Drag across text to highlight its lines · Alt+drag: a plain box",
+            Tool::Arrow | Tool::Line => "Drag to draw · Shift keeps it straight or at 45°",
+            Tool::Pen => "Drag to draw freehand",
+            Tool::Polyline => "Click the corners · double-click or Enter finishes · click the first point to close it",
+            Tool::Polygon => "Click the corners · click the first point or double-click to close it",
+            Tool::Dimension => "Dimension: drag or click its two ends, then type its value · Shift keeps it straight",
+            Tool::Breakline => "Break line: drag across the drawing (or click its two ends), then click on the side to hide",
+            Tool::Length => "Click the points · double-click or Enter finishes · drag: one segment",
+            Tool::Area => "Click the corners · close on the first or double-click · drag: a rectangle",
+            Tool::Erase => "Erase: drag a box, or click out an outline · erases the sheet and its flattened markups",
+            Tool::Snapshot => "Snapshot: drag a box, or click out an outline · copies it to the clipboard",
+            Tool::Calibrate => "Calibrate: draw a line along a dimension you know",
+            Tool::ScaleRegion => "Drag a box round the detail that has its own scale",
+        })
     }
 
     /// Page-number entry after `G`: digits, Backspace, Enter to jump, Esc to cancel.
@@ -6783,7 +8261,7 @@ impl App {
         let taken = self.set_layout(new, sizes);
         let done = if epoch != self.picture_epoch { format!("{done} (the image still being added was let go: drop it again)") } else { done };
         let (annots, scales, layout, sizes) = before;
-        self.undo.push((annots, scales, Some(PageStep { layout, sizes, proposals: taken })));
+        self.undo.push((annots, scales, Some(PageStep { layout, sizes, proposals: taken }), None));
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -6872,7 +8350,7 @@ impl App {
         let from = std::mem::replace(&mut self.generation, self.last_generation);
         self.layout = (!new.is_identity()).then_some(new);
         if let (Some(w), Some(path)) = (&self.worker, &self.path) {
-            w.send(Req::Relayout { from, generation: self.generation, path: path.clone(), layout: self.layout.clone() });
+            w.send(Req::Relayout { from, generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone() });
         }
         (self.page_y, self.doc_w, self.doc_h) = layout(&sizes);
         self.pages = sizes;
@@ -7843,7 +9321,7 @@ impl App {
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let mut csv = String::from("No,Page,Type,Color,Comment\n");
         for (n, a) in order.iter().enumerate() {
-            let color = COLORS.iter().find(|(c, _)| *c == a.color).map(|(_, name)| *name).unwrap_or("Custom");
+            let color = annot::color_name(a.color).unwrap_or("Custom");
             csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()));
         }
         match std::fs::write(&out, csv) {
@@ -7925,8 +9403,11 @@ impl App {
                     ("C", "Callout: press on the target, drag to where the note goes (click = quick note)"),
                     ("T", "Text box (click, or drag for width)"),
                     ("K / R / B / H", "Revision cloud / rectangle / ellipse / highlight (drag; Shift: square or circle)"),
+                    ("H on text", "The highlighter follows the text: drag from a word to another and each line between is highlighted (Alt+drag: a plain box)"),
                     ("A / L / P", "Arrow / line / pen"),
                     ("N / Shift+N", "Polyline / polygon: click the corners, double-click or Enter to finish (click the first point again to close it as a polygon)"),
+                    ("Shift+L", "Break line: drag across a drawing (or click the line's two ends), then click on the side to hide, as far out as it should go; the sheet there is erased and grouped with the line, so moving or deleting the line takes it along"),
+                    ("Shift+D", "Dimension (not to scale): drag or click its two ends, then type its value (double-click or Enter on it to change the value)"),
                     ("D / E", "Measure length / area: click the points, double-click or Enter to finish (drag: one segment / a rectangle)"),
                     ("Y", "Review: markups proposed by agents (greenline-cli); accept or reject each, or a whole batch"),
                     ("U", "Scale: pick the drawing scale, use one written on the sheet, calibrate, or add a region for a detail"),
@@ -7950,11 +9431,14 @@ impl App {
                     ("Right-click a markup", "Cut, copy, delete, stack order, flatten or unflatten, group"),
                     ("Flatten (right-click)", "Makes markups part of the sheet: drawn under the others, not picked, and erasable with the Erase tool (tool menu); Snapshot copies part of the sheet to the clipboard"),
                     ("Arrow sample beside the line type", "End of the selected callouts and arrows: arrow, open arrow, dot, open dot, dash, slash or none"),
+                    ("Q", "Match format: select a markup, press Q, then click (or drag a box round) markups to give them its color, line, fill, ends and text style; Esc ends"),
+                    ("Ctrl+R / Ctrl+Shift+R", "Rotate the selected markups 90° clockwise / counterclockwise about their middle   ·   Ctrl+Shift+H / Ctrl+Shift+J flip them horizontally / vertically (Arrange ⏷ and right-click too)"),
                     ("Ctrl+] / Ctrl+[", "Bring the selected markups forward / send them backward; with Shift, to the front / back (Arrange ⏷ too)"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
                     ("Ctrl+E", "Export flattened PDF next to original (Ctrl+Shift+E: Save As)"),
                     ("Ctrl+Alt+E", "Export editable PDF (markups as movable comments for Bluebeam/Acrobat)"),
                     ("S / O / M / I", "Page thumbnails / overview of all pages / markup list / stamps"),
+                    ("Shift+E / Shift+S", "Erase part of the sheet / snapshot part of it to the clipboard: drag a box, or click out an outline"),
                     ("Ctrl+G / Ctrl+Shift+G", "Group / ungroup the selection   ·   Alt+click one piece of a group"),
                     ("In overview", "Arrows move, Enter opens, Ctrl+wheel resizes, O or Esc closes"),
                     ("Pages", "Drag a thumbnail (sidebar or overview) to move the page; right-click to open it in a new tab (another view of the same document) or split view, insert blank pages or pages from another PDF, rotate, or delete"),
@@ -7965,8 +9449,9 @@ impl App {
                     ("Z", "Zoom to the selected markups"),
                     ("Ctrl+Tab / Ctrl+W", "Next tab (Shift: previous; also Ctrl+PgDn/PgUp) / close tab — opening another PDF opens it in a new tab; drag a tab to move it"),
                     ("\\", "Split screen: two places side by side; click a pane to work in it, pick a tab to show another document there (or drag the tab onto a side); ⇄ swaps the sides"),
-                    ("Panels ⏷ ▸ My toolbar…", "A row of buttons you pick: tools, and actions such as inserting, deleting or rotating a page"),
-                    ("Ctrl+N", "New blank document: pick the page size and count, then mark up or drop images on it"),
+                    ("Ctrl+K", "Find a command: type a few letters of what you want (a tool, an action, a panel) and press Enter; each shows its shortcut"),
+                    ("Ctrl+Shift+T", "Tool panel: buttons you pick for tools and actions (Panels ⏷ ▸ Customize tool panel…); drag its grip to any edge of the window, or leave it floating; right-click the grip for names and docking"),
+                    ("Ctrl+N", "New document: blank (pick the page size and count) or from a template (a copy of one of the PDFs in the templates folder set below), then mark up or drop images on it"),
                     ("Shift+I or drop an image", "Insert a PNG or JPEG photo or sketch as a markup: Shift+I picks one (also tool menu ▸ Insert image…); one dropped on a sheet is placed there"),
                     ("Ctrl+F", "Find text in the document: Enter / F3 next, Shift+Enter / Shift+F3 previous, Esc closes"),
                     ("Zoom % (status bar)", "Click for fit width, fit page, actual size and preset zooms"),
@@ -8012,6 +9497,24 @@ impl App {
                 }
                 if ui.button("Reload").on_hover_text("Read the library again after its files change").clicked() {
                     self.reload_patterns();
+                }
+            });
+            if ui.checkbox(&mut self.prefs.spellcheck, "Check spelling while typing notes (right-click a word for suggestions)").changed() {
+                self.prefs_dirty = true;
+                crate::spell::warm();
+            }
+            ui.horizontal(|ui| {
+                ui.label("Templates folder:");
+                match &self.prefs.template_dir {
+                    Some(d) => ui.monospace(d.display().to_string()),
+                    None => ui.weak("none"),
+                };
+                if ui.button("Choose…").on_hover_text("A folder of PDFs a new document can start from (New ▸ From a template), such as the firm's shared sketch pads").clicked() {
+                    self.ask = Some(Pick::TemplateDir);
+                }
+                if self.prefs.template_dir.is_some() && ui.button("Clear").clicked() {
+                    self.prefs.template_dir = None;
+                    self.prefs_dirty = true;
                 }
             });
             let (nl, nh) = (self.patterns.line_types.len(), self.patterns.hatches.len());
@@ -8070,9 +9573,7 @@ impl eframe::App for App {
         measure::relabel(&mut self.annots, &self.scales, self.prefs.units);
         self.relabel_proposals();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        if !self.prefs.toolbar.is_empty() {
-            egui::Panel::top("quickbar").show(ui, |ui| self.quick_bar(ui));
-        }
+        self.tool_panel_at(ui, Dock::Top);
         if self.tabs.len() > 1 {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         }
@@ -8081,6 +9582,9 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, now));
+        self.tool_panel_at(ui, Dock::Bottom);
+        self.tool_panel_at(ui, Dock::Left);
+        self.tool_panel_at(ui, Dock::Right);
         let has_doc = !self.pages.is_empty();
         let sheets = crate::theme::sheets(ui.visuals());
         if has_doc && self.show_sidebar && !self.overview {
@@ -8161,6 +9665,9 @@ impl eframe::App for App {
             self.paint(ui);
             if self.pages.is_empty() {
                 ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.status, FontId::proportional(18.0), ui.visuals().text_color());
+                // Where to start, for someone new.
+                let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 shortcuts   ·   Panels ⏷ ▸ Tool panel for buttons";
+                ui.painter().text(rect.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, more, FontId::proportional(13.0), ui.visuals().weak_text_color());
             }
             if let Some(right) = right {
                 let other_rect = if self.active_left { right } else { left };
@@ -8175,6 +9682,8 @@ impl eframe::App for App {
         });
         }
         self.text_editor(&ctx);
+        self.dim_editor(&ctx);
+        self.field_editor(&ctx);
         self.scale_window(&ctx);
         self.goto_overlay(&ctx);
         self.find_bar(&ctx);
@@ -8184,6 +9693,8 @@ impl eframe::App for App {
         self.finish_page_drag(&ctx);
         self.help(&ctx);
         self.customize_bar_win(&ctx);
+        self.tool_panel_float(&ctx);
+        self.palette_win(&ctx);
         self.notice(&ctx, now);
         self.request_all_renders(&ctx, now);
         self.show_dialog(&ctx, frame);
@@ -8274,6 +9785,48 @@ fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
     // Reaped in the background, so no zombie is left.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Gives `a` the look of `src` as far as it takes it: color and width, fill,
+/// line type and hatch, line ends, and a note's text size, formatting and alignment.
+fn match_format(src: &Annot, a: &mut Annot) {
+    a.color = src.color;
+    a.width = src.width;
+    if a.fillable() {
+        a.set_fill(src.effective_fill());
+    }
+    if a.takes_line_type() {
+        a.style.line = src.style.line.clone();
+    }
+    if a.hatchable() {
+        a.style.hatch = src.style.hatch.clone();
+    }
+    if a.takes_end() && src.takes_end() {
+        a.style.end = src.style.end;
+    }
+    let note = |k: &Kind| matches!(k, Kind::Callout { .. } | Kind::Text { .. });
+    if note(&a.kind) && note(&src.kind) {
+        let whole = src.style.whole();
+        let n = a.text().chars().count();
+        a.style.set_fmts(&vec![whole; n.max(1)]);
+        a.style.align = src.style.align;
+        a.style.valign = src.style.valign;
+        if let (Kind::Callout { size, .. } | Kind::Text { size, .. }, Some(s)) = (&mut a.kind, src.text_size()) {
+            *size = s;
+        }
+        a.fit_box_w();
+    } else if let (Kind::Measure { size, .. }, Kind::Measure { size: s, .. }) = (&mut a.kind, &src.kind) {
+        *size = *s;
+    }
+}
+
+/// Turning or mirroring the selected markups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    Clockwise,
+    Counterclockwise,
+    FlipHorizontal,
+    FlipVertical,
 }
 
 /// Where `restack` moves the selected markups in the drawing order.
@@ -8432,10 +9985,17 @@ fn straight(from: Pos2, p: Pos2) -> Pos2 {
     if d == Vec2::ZERO {
         return p;
     }
-    let step = std::f32::consts::FRAC_PI_4;
-    let a = (d.y.atan2(d.x) / step).round() * step;
-    let dir = vec2(a.cos(), a.sin());
-    from + dir * d.dot(dir)
+    // Exactly across, up and down or at 45° (not by way of sin and cos, which
+    // leave a vertical line a hair off).
+    let k = ((d.y.atan2(d.x) / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let dir = [vec2(1.0, 0.0), vec2(h, h), vec2(0.0, 1.0), vec2(-h, h), vec2(-1.0, 0.0), vec2(-h, -h), vec2(0.0, -1.0), vec2(h, -h)][k as usize];
+    let p = from + dir * d.dot(dir);
+    match k {
+        0 | 4 => pos2(p.x, from.y),
+        2 | 6 => pos2(from.x, p.y),
+        _ => p,
+    }
 }
 
 /// A markup too small on screen to make out (under `below` pixels across, zoomed
@@ -8742,7 +10302,7 @@ fn fill_color(i: usize) -> Rgb {
 }
 
 fn fill_name(c: Rgb) -> &'static str {
-    COLORS.iter().find(|x| x.0 == c).map_or(if c == WHITE { "White" } else { "Custom" }, |x| x.1)
+    annot::color_name(c).unwrap_or("Custom")
 }
 
 /// The ring round the chosen swatch, drawn first: a pixel-aligned rounded block
@@ -8847,17 +10407,26 @@ fn text_of(a: &Annot) -> &str {
     }
 }
 
-/// A note's text for the editor, each stretch in its own face and underlined where it is.
-fn note_job(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32) -> egui::text::LayoutJob {
+/// A note's text for the editor, each stretch in its own face and underlined where it is,
+/// with the words at `bad` (character ranges) underlined in red: misspelled.
+fn note_job_checked(text: &str, fmts: &[annot::Fmt], size: f32, color: Color32, wrap: f32, bad: &[std::ops::Range<usize>]) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut start = 0;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let is_bad = |j: usize| bad.iter().any(|r| r.contains(&j));
     while start < chars.len() {
         let f = fmts.get(start).copied().unwrap_or_default();
-        let end = (start..chars.len()).find(|&j| fmts.get(j).copied().unwrap_or_default() != f).unwrap_or(chars.len());
+        let b = is_bad(start);
+        let end = (start..chars.len()).find(|&j| fmts.get(j).copied().unwrap_or_default() != f || is_bad(j) != b).unwrap_or(chars.len());
         let (b0, b1) = (chars[start].0, chars.get(end).map_or(text.len(), |c| c.0));
-        let underline = if f.underline { Stroke::new((size * 0.06).max(1.0), color) } else { Stroke::NONE };
+        let underline = if b {
+            Stroke::new((size * 0.08).max(1.5), Color32::from_rgb(220, 30, 30))
+        } else if f.underline {
+            Stroke::new((size * 0.06).max(1.0), color)
+        } else {
+            Stroke::NONE
+        };
         job.append(&text[b0..b1], 0.0, egui::TextFormat { font_id: FontId::new(size, helv_styled(f.bold, f.italic)), color, underline, ..Default::default() });
         start = end;
     }
@@ -9697,7 +11266,7 @@ mod tests {
         app.find_mut(t).unwrap().fit_box_w();
         let before = app.find(t).unwrap().text_box().unwrap();
         // A measurement last in the selection doesn't confuse the toggle.
-        let m = app.add(0, Kind::Measure { pts: vec![pos2(0.0, 0.0), pos2(50.0, 0.0)], area: false, name: String::new(), value: String::new(), size: 10.0 });
+        let m = app.add(0, Kind::Measure { pts: vec![pos2(0.0, 0.0), pos2(50.0, 0.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 });
         app.selected = vec![t, m];
         app.toggle_format(0);
         assert_eq!(app.shown_format()[0], true);
@@ -11397,7 +12966,7 @@ mod tests {
                 1 => Kind::Cloud { rect: r },
                 2 => Kind::Rect { rect: r },
                 3 => Kind::Poly { pts: vec![pos2(x, y), pos2(x + 100.0, y), pos2(x + 100.0, y + 60.0), pos2(x + 50.0, y + 30.0), pos2(x, y + 60.0)], closed: true },
-                4 => Kind::Measure { pts: vec![pos2(x, y), pos2(x + 100.0, y + 40.0)], area: false, name: String::new(), value: String::new(), size: 10.0 },
+                4 => Kind::Measure { pts: vec![pos2(x, y), pos2(x + 100.0, y + 40.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 },
                 5 => Kind::Pen { pts: (0..120).map(|k| pos2(x + k as f32 * 0.8, y + 30.0 + (k as f32 * 0.3).sin() * 20.0)).collect() },
                 6 => Kind::Text { pos: pos2(x, y), box_w: 110.0, text: "Provide backer rod and sealant at all control joints".into(), size: 10.0 },
                 _ => Kind::Arrow { a: pos2(x, y), b: pos2(x + 90.0, y + 50.0) },
@@ -11600,5 +13169,320 @@ mod tests {
         assert_eq!(app.path, Some(PathBuf::from("/b.pdf")));
         assert!(app.scale_win.calib.is_none(), "a's line isn't b's");
         assert!(app.scale_page() < app.pages.len(), "scale window would index pages[{}]", app.scale_page());
+    }
+
+    #[test]
+    fn selected_markups_rotate_and_flip_about_their_middle() {
+        let mut app = app();
+        let l = app.add(0, Kind::Line { a: pos2(100.0, 100.0), b: pos2(300.0, 100.0) });
+        let r = app.add(0, Kind::Rect { rect: Rect::from_min_max(pos2(100.0, 200.0), pos2(300.0, 300.0)) });
+        app.selected = vec![l, r];
+        // Together they span 100..300 x 100..300: the middle is (200, 200).
+        app.turn_selected(Turn::Clockwise);
+        let Kind::Line { a, b } = app.find(l).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(300.0, 100.0), pos2(300.0, 300.0)));
+        let Kind::Rect { rect } = app.find(r).unwrap().kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(200.0, 300.0)));
+        app.turn_selected(Turn::Counterclockwise);
+        let Kind::Line { a, b } = app.find(l).unwrap().kind else { panic!() };
+        assert_eq!((a, b), (pos2(100.0, 100.0), pos2(300.0, 100.0)));
+        app.turn_selected(Turn::FlipVertical);
+        let Kind::Rect { rect } = app.find(r).unwrap().kind else { panic!() };
+        assert_eq!(rect, Rect::from_min_max(pos2(100.0, 100.0), pos2(300.0, 200.0)));
+        // A note stays upright, its middle following.
+        let t = app.add(0, Kind::Text { pos: pos2(400.0, 100.0), box_w: 100.0, text: "Hi".into(), size: 10.0 });
+        let before = app.find(t).unwrap().text_box().unwrap();
+        app.selected = vec![l, t];
+        app.turn_selected(Turn::FlipHorizontal);
+        let after = app.find(t).unwrap().text_box().unwrap();
+        assert_eq!(after.size(), before.size());
+        // About the middle of the line and the note's middle.
+        assert!((after.center().x - 100.0).abs() < 0.01, "{after:?}");
+        // One undo step each.
+        app.undo();
+        assert_eq!(app.find(t).unwrap().text_box().unwrap(), before);
+    }
+
+    #[test]
+    fn a_wide_callout_turned_and_turned_back_is_where_it_was() {
+        let mut app = app();
+        let c = callout(&mut app, pos2(150.0, 200.0), pos2(220.0, 190.0));
+        if let Some(Kind::Callout { box_w, .. }) = app.find_mut(c).map(|a| &mut a.kind) {
+            *box_w = 160.0;
+        }
+        let before = app.find(c).unwrap().clone();
+        app.selected = vec![c];
+        for (there, back) in [(Turn::Clockwise, Turn::Counterclockwise), (Turn::Counterclockwise, Turn::Clockwise)] {
+            app.turn_selected(there);
+            app.turn_selected(back);
+            let now = app.find(c).unwrap();
+            let (Kind::Callout { anchor, .. }, Kind::Callout { anchor: was, .. }) = (&now.kind, &before.kind) else { panic!() };
+            assert!((*anchor - *was).length() < 0.01, "tip at {anchor:?}, was {was:?}");
+            assert!((now.text_box().unwrap().center() - before.text_box().unwrap().center()).length() < 0.01);
+        }
+    }
+
+    #[test]
+    fn shift_straightens_exactly() {
+        let from = pos2(10.0, 10.0);
+        assert_eq!(straight(from, pos2(13.0, 410.0)).x, 10.0);
+        assert_eq!(straight(from, pos2(410.0, 7.0)).y, 10.0);
+        let d = straight(from, pos2(110.0, 104.0)) - from;
+        assert!((d.x - d.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn clicking_into_a_note_keeps_its_box() {
+        let mut app = app();
+        let t = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 60.0, text: "Short".into(), size: 10.0 });
+        let before = app.find(t).unwrap().text_box().unwrap();
+        app.start_edit(t);
+        assert_eq!(app.find(t).unwrap().text_box().unwrap(), before);
+        app.commit_edit();
+        // A new, empty one gets room to type in.
+        app.set_tool(Tool::Text);
+        app.click(app.page_to_screen(0, pos2(200.0, 400.0)), false, Mods::default());
+        let w = app.find(app.editing.unwrap()).unwrap().text_box().unwrap().width();
+        assert_eq!(w, annot::default_box_w(app.text_size));
+    }
+
+    #[test]
+    fn more_colors_and_custom_ones_color_the_selection() {
+        let mut app = app();
+        let r = rect(&mut app, 10.0, 10.0);
+        app.selected = vec![r];
+        app.set_rgb(annot::MORE_COLORS[4].0);
+        assert_eq!(app.find(r).unwrap().color, annot::MORE_COLORS[4].0);
+        app.set_fill_rgb(Some([1, 2, 3]));
+        assert_eq!(app.find(r).unwrap().style.fill.map(|f| f.color), Some([1, 2, 3]));
+        // A new markup takes the tool's color.
+        app.set_tool(Tool::Rect);
+        app.set_rgb([9, 9, 9]);
+        assert_eq!(app.color(), [9, 9, 9]);
+    }
+
+    #[test]
+    fn the_tool_panel_starts_off_and_turns_on_with_the_suggested_set() {
+        let mut app = app();
+        assert!(!app.tool_panel_on());
+        app.set_tool_panel(true);
+        assert!(app.tool_panel_on());
+        assert_eq!(app.prefs.toolbar, crate::quickbar::STARTER.to_vec());
+        // Picked buttons stay when it's hidden and shown again.
+        app.prefs.toolbar = vec![Action::Pen];
+        app.set_tool_panel(false);
+        app.set_tool_panel(true);
+        assert_eq!(app.prefs.toolbar, vec![Action::Pen]);
+    }
+
+    #[test]
+    fn panel_buttons_act_on_the_selection() {
+        let mut app = app();
+        let id = app.add(0, Kind::Line { a: pos2(100.0, 100.0), b: pos2(200.0, 100.0) });
+        assert!(!app.action_enabled(Action::TurnClockwise));
+        app.selected = vec![id];
+        assert!(app.action_enabled(Action::TurnClockwise));
+        app.run_action(Action::TurnClockwise);
+        match &app.find(id).unwrap().kind {
+            Kind::Line { a, b, .. } => {
+                assert!((a.x - 150.0).abs() < 0.01 && (b.x - 150.0).abs() < 0.01, "{a:?} {b:?}");
+            }
+            _ => panic!(),
+        }
+        app.run_action(Action::Duplicate);
+        assert_eq!(app.annots.len(), 2);
+        app.run_action(Action::Delete);
+        assert_eq!(app.annots.len(), 1);
+        app.run_action(Action::Dimension);
+        assert_eq!(app.tool, Tool::Dimension);
+        assert!(app.action_on(Action::Dimension));
+        app.run_action(Action::Commands);
+        assert!(app.palette.is_some());
+    }
+
+    #[test]
+    fn match_format_gives_clicked_markups_the_look() {
+        let mut app = app();
+        let src = rect(&mut app, 10.0, 10.0);
+        let dst = rect(&mut app, 300.0, 300.0);
+        let line = app.add(0, Kind::Line { a: pos2(10.0, 500.0), b: pos2(200.0, 500.0) });
+        if let Some(a) = app.find_mut(src) {
+            a.color = COLORS[1].0;
+            a.width = 4.0;
+            a.style.fill = Some(Fill { color: COLORS[2].0, alpha: 100 });
+        }
+        app.selected = vec![src];
+        app.start_matching();
+        assert!(app.matching.is_some());
+        app.click(app.page_to_screen(0, pos2(300.0, 350.0)), false, Mods::default());
+        let d = app.find(dst).unwrap();
+        assert_eq!((d.color, d.width, d.style.fill), (COLORS[1].0, 4.0, Some(Fill { color: COLORS[2].0, alpha: 100 })));
+        // A line takes the color and width, not the fill; still matching until Esc.
+        app.click(app.page_to_screen(0, pos2(100.0, 500.0)), false, Mods::default());
+        let l = app.find(line).unwrap();
+        assert_eq!((l.color, l.width, l.style.fill), (COLORS[1].0, 4.0, None));
+        app.escape();
+        assert!(app.matching.is_none());
+        app.undo();
+        assert_eq!(app.find(line).unwrap().color, COLORS[0].0);
+    }
+
+    #[test]
+    fn a_break_line_hides_the_drawing_past_it_and_moves_with_it() {
+        let mut app = app();
+        app.set_tool(Tool::Breakline);
+        // Across the sheet at y = 300, then a click below it, 200 out.
+        let (a, b) = (app.page_to_screen(0, pos2(100.0, 300.0)), app.page_to_screen(0, pos2(400.0, 300.0)));
+        drag(&mut app, a, b, PLAIN);
+        assert!(app.annots.is_empty(), "the side comes next");
+        let side = app.page_to_screen(0, pos2(250.0, 500.0));
+        app.click(side, false, PLAIN);
+        assert_eq!(app.annots.len(), 2);
+        let erase = app.annots.iter().find(|a| a.style.erase).unwrap().clone();
+        let line = app.annots.iter().find(|a| !a.style.erase).unwrap().clone();
+        assert!(erase.style.flat && erase.group.is_some() && erase.group == line.group);
+        let r = erase.extent();
+        assert!((r.min.y - 300.0).abs() < 1.0 && (r.max.y - 500.0).abs() < 1.0 && (r.min.x - 100.0).abs() < 1.0 && (r.max.x - 400.0).abs() < 1.0, "{r:?}");
+        // One undo step takes both.
+        app.undo();
+        assert!(app.annots.is_empty());
+        app.redo();
+        // Picking the line picks the erased area with it: moved together, deleted together.
+        app.set_tool(Tool::Select);
+        app.selected.clear();
+        let on = app.page_to_screen(0, pos2(120.0, 300.0));
+        app.click(on, false, PLAIN);
+        assert_eq!(app.selected.len(), 2);
+        let to = on + vec2(0.0, 50.0) * app.zoom;
+        drag(&mut app, on, to, PLAIN);
+        let moved = app.annots.iter().find(|a| a.style.erase).unwrap().extent();
+        assert!((moved.min.y - 350.0).abs() < 1.0, "{moved:?}");
+        app.delete_selected();
+        assert!(app.annots.is_empty());
+        // Ctrl+A takes the erased area along too.
+        app.undo();
+        app.selected = app.all_on(0);
+        assert_eq!(app.selected.len(), 2);
+        app.delete_selected();
+        assert!(app.annots.is_empty(), "nothing left erased");
+    }
+
+    #[test]
+    fn form_fields_are_filled_in_by_clicking_and_undone() {
+        let mut app = app();
+        let field = |name: &str, kind: forms::Kind, value: &str, at: Rect, on: Option<&str>| FormField { name: name.into(), kind, value: value.into(), read_only: false, page: 0, rect: at, on: on.map(Into::into) };
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        app.form = vec![
+            field("agree", forms::Kind::Check, "Off", r(20.0, 120.0, 12.0, 12.0), Some("Yes")),
+            field("size", forms::Kind::Radio, "S", r(20.0, 160.0, 12.0, 12.0), Some("S")),
+            field("size", forms::Kind::Radio, "S", r(60.0, 160.0, 12.0, 12.0), Some("L")),
+            field("name", forms::Kind::Text { multiline: false, max_len: None, password: false }, "", r(20.0, 72.0, 280.0, 20.0), None),
+        ];
+        let at = |app: &App, x: f32, y: f32| app.page_to_screen(0, pos2(x, y));
+        // A box ticks, and clears back to the file's own value (nothing kept).
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert_eq!(app.fields.get("agree").map(String::as_str), Some("Yes"));
+        assert!(app.dirty);
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert!(!app.fields.contains_key("agree"));
+        // A button is chosen.
+        app.click(at(&app, 65.0, 165.0), false, PLAIN);
+        assert_eq!(app.fields.get("size").map(String::as_str), Some("L"));
+        // Text opens to be typed into; what's kept is one undo step.
+        app.click(at(&app, 100.0, 80.0), false, PLAIN);
+        assert_eq!(app.field_edit.as_ref().map(|e| e.at), Some(3));
+        app.field_edit = None;
+        app.set_field("name", "Carmen Ruiz".into());
+        assert_eq!(app.fields.get("name").map(String::as_str), Some("Carmen Ruiz"));
+        app.undo();
+        assert!(!app.fields.contains_key("name"));
+        assert_eq!(app.fields.get("size").map(String::as_str), Some("L"));
+        app.redo();
+        assert_eq!(app.fields.get("name").map(String::as_str), Some("Carmen Ruiz"));
+        // A markup over a field is picked, not the field; and a read-only document isn't filled in.
+        let id = rect(&mut app, 10.0, 60.0);
+        app.click(at(&app, 110.0, 80.0), false, PLAIN);
+        assert_eq!((app.selected.clone(), app.field_edit.is_none()), (vec![id], true));
+        // A password field (read-only, as the worker lists it) is never opened or kept.
+        app.form.push(FormField { read_only: true, ..field("pin", forms::Kind::Text { multiline: false, max_len: None, password: true }, "", r(20.0, 300.0, 120.0, 20.0), None) });
+        app.click(at(&app, 40.0, 310.0), false, PLAIN);
+        assert!(app.field_edit.is_none());
+        app.set_field("pin", "1234".into());
+        assert!(!app.fields.contains_key("pin"));
+        app.read_only = true;
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert!(!app.fields.contains_key("agree"));
+    }
+
+    #[test]
+    fn a_dimension_reads_as_typed_whatever_the_scale() {
+        let mut app = app();
+        app.set_tool(Tool::Dimension);
+        let (a, b) = (app.page_to_screen(0, pos2(100.0, 100.0)), app.page_to_screen(0, pos2(300.0, 100.0)));
+        drag(&mut app, a, b, PLAIN);
+        let (id, _) = app.dim_edit.clone().expect("typing its value");
+        app.dim_edit.as_mut().unwrap().1 = "12'-6\"".into();
+        app.commit_dim_edit();
+        let d = app.find(id).unwrap();
+        assert_eq!(d.label(), "12'-6\"");
+        assert_eq!(d.kind_name(), "Dimension");
+        // A scale on the page changes nothing.
+        app.apply_scale(0, 4.0, "1/4\" = 1'-0\"".into());
+        assert_eq!(app.find(id).unwrap().label(), "12'-6\"");
+        // Left empty, a new one goes.
+        app.set_tool(Tool::Dimension);
+        let c = app.page_to_screen(0, pos2(100.0, 300.0));
+        drag(&mut app, a, c, PLAIN);
+        let (other, _) = app.dim_edit.clone().unwrap();
+        app.commit_dim_edit();
+        assert!(app.find(other).is_none());
+        // Still being typed when its document goes to the background: kept, and done with.
+        drag(&mut app, a, c, PLAIN);
+        let (typed, _) = app.dim_edit.clone().unwrap();
+        app.dim_edit.as_mut().unwrap().1 = "3'-0\"".into();
+        let parked = app.park();
+        assert!(app.dim_edit.is_none(), "no typing carried into the next document");
+        assert_eq!(parked.annots.iter().find(|a| a.id == typed).map(|a| a.label()), Some("3'-0\""));
+    }
+
+    #[test]
+    fn page_characters_let_go_are_asked_for_again() {
+        let mut app = app();
+        assert!(app.ask_chars((1, 0)));
+        assert!(!app.ask_chars((1, 0)), "once while on its way");
+        app.took_chars(1, 0, Arc::new(Vec::new()));
+        assert!(!app.ask_chars((1, 0)), "kept");
+        for page in 1..70 {
+            app.took_chars(1, page, Arc::new(Vec::new()));
+        }
+        assert!(app.ask_chars((1, 0)), "let go from the cache: asked again");
+    }
+
+    #[test]
+    fn a_highlight_started_on_text_follows_its_lines() {
+        let mut app = app();
+        // Two lines of five characters, 10 pt apart.
+        let mut chars = Vec::new();
+        for (line, y) in [(0, 100.0), (1, 112.0)] {
+            for i in 0..5 {
+                let x = 100.0 + i as f32 * 6.0;
+                chars.push((char::from(b'a' + line * 5 + i as u8), Rect::from_min_size(pos2(x, y), vec2(6.0, 10.0))));
+            }
+        }
+        app.page_chars.insert((app.generation, 0), Arc::new(chars));
+        app.set_tool(Tool::Highlight);
+        // From the third character of the first line to the second of the next.
+        let (a, b) = (app.page_to_screen(0, pos2(115.0, 105.0)), app.page_to_screen(0, pos2(108.0, 117.0)));
+        drag(&mut app, a, b, PLAIN);
+        let mut hl: Vec<(Rect, Option<u64>)> = app.annots.iter().map(|a| match a.kind { Kind::Highlight { rect } => (rect, a.group), _ => panic!() }).collect();
+        hl.sort_by(|x, y| x.0.min.y.total_cmp(&y.0.min.y));
+        assert_eq!(hl.len(), 2);
+        assert_eq!(hl[0].0, Rect::from_min_max(pos2(112.0, 100.0), pos2(130.0, 110.0)));
+        assert_eq!(hl[1].0, Rect::from_min_max(pos2(100.0, 112.0), pos2(112.0, 122.0)));
+        assert!(hl[0].1.is_some() && hl[0].1 == hl[1].1, "one group");
+        // Off the text it's a box as before.
+        let (c, d) = (app.page_to_screen(0, pos2(300.0, 300.0)), app.page_to_screen(0, pos2(350.0, 320.0)));
+        drag(&mut app, c, d, PLAIN);
+        assert!(app.annots.iter().any(|a| matches!(a.kind, Kind::Highlight { rect } if rect == Rect::from_min_max(pos2(300.0, 300.0), pos2(350.0, 320.0)))));
     }
 }

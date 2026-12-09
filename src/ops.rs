@@ -425,13 +425,13 @@ impl Fields<'_> {
                 let size = self.size(12.0)?;
                 Kind::Text { pos: self.point("at", page)?, box_w: self.box_w(size)?, text: self.text("text")?, size }
             }
-            "length" => Kind::Measure { pts: self.points("points", page, 2)?, area: false, name: self.opt_text("name"), value: String::new(), size: self.size(10.0)? },
+            "length" => Kind::Measure { pts: self.points("points", page, 2)?, area: false, name: self.opt_text("name"), value: String::new(), typed: None, size: self.size(10.0)? },
             "area" => {
                 let pts = if self.o.contains_key("rect") { annot::rect_pts(self.rect("rect", page)?) } else { self.points("points", page, 3)? };
                 if measure::area_pt2(&pts) < 1.0 {
                     return Err("the area is empty".into());
                 }
-                Kind::Measure { pts, area: true, name: self.opt_text("name"), value: String::new(), size: self.size(10.0)? }
+                Kind::Measure { pts, area: true, name: self.opt_text("name"), value: String::new(), typed: None, size: self.size(10.0)? }
             }
             "" | "?" => return Err("needs \"op\"".into()),
             other => return Err(format!("unknown op \"{other}\": cloud, rect, ellipse, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),

@@ -54,6 +54,7 @@ Source: "..\LICENSE-MIT"; DestDir: "{app}\licenses"; DestName: "Greenline-LICENS
 Source: "..\LICENSE-APACHE"; DestDir: "{app}\licenses"; DestName: "Greenline-LICENSE-APACHE.txt"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-LICENSES.html"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\assets\fonts\OFL.txt"; DestDir: "{app}\licenses"; DestName: "Montserrat-OFL.txt"; Flags: ignoreversion
+Source: "..\assets\dict\LICENSE-SCOWL.txt"; DestDir: "{app}\licenses"; DestName: "en_US-dictionary-SCOWL.txt"; Flags: ignoreversion
 
 [InstallDelete]
 Type: filesandordirs; Name: "{localappdata}\Programs\Redline"

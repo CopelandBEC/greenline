@@ -25,7 +25,7 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
 
     w.send(Req::Create { path: pdf.clone(), size: vec2(1224.0, 792.0), pages: 3 });
     assert!(matches!(next(&w), Resp::Created(Ok(_))));
-    w.send(Req::Open { generation: 1, path: pdf.clone(), layout: None, restore: false });
+    w.send(Req::Open { generation: 1, path: pdf.clone(), layout: None, restore: false, fields: Default::default() });
     let Resp::Opened { generation: 1, pages, source: 3, .. } = next(&w) else { panic!("opened") };
     assert_eq!(pages, vec![vec2(1224.0, 792.0); 3]);
 
@@ -86,8 +86,8 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     // Arranged anew (a blank page first, the last page deleted): a new generation.
     let l = greenline::pages::Layout::identity(3);
     let l = greenline::pages::insert_pages(&greenline::pages::delete_pages(&l, &[2]), 0, vec![greenline::pages::Src::Blank { width: 100.0, height: 50.0 }]);
-    w.send(Req::Relayout { from: 1, generation: 2, path: pdf.clone(), layout: Some(l) });
-    let Resp::Relaid { generation: 2, pages } = next(&w) else { panic!("relaid") };
+    w.send(Req::Relayout { from: 1, generation: 2, path: pdf.clone(), layout: Some(l), fields: Default::default() });
+    let Resp::Relaid { generation: 2, pages, .. } = next(&w) else { panic!("relaid") };
     assert_eq!(pages, [vec2(100.0, 50.0), vec2(1224.0, 792.0), vec2(1224.0, 792.0)]);
     w.keep.lock().unwrap().base.insert((7, 0));
     w.send(Req::Render { generation: 1, view: 7, page: 0, scale: 1.0, origin: [0, 0], size: [10, 10], layer: Layer::Base, flat: Vec::new(), flat_key: 0 });
@@ -100,9 +100,9 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     let out = dir.join("editable.pdf");
     let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 200.0));
     let annot = greenline::annot::Annot { id: 1, page: 0, color: [255, 0, 0], width: 2.0, kind: greenline::annot::Kind::Highlight { rect }, wrap_w: None, group: None, style: Default::default() };
-    w.send(Req::Export { src: pdf.clone(), layout: None, out: out.clone(), annots: vec![annot], mode: greenline::render::ExportMode::Editable, author: "test".into(), scales: Vec::new() });
+    w.send(Req::Export { src: pdf.clone(), layout: None, fields: Default::default(), out: out.clone(), annots: vec![annot], mode: greenline::render::ExportMode::Editable, author: "test".into(), scales: Vec::new() });
     assert!(matches!(next(&w), Resp::Exported(Ok(_))));
-    w.send(Req::Open { generation: 3, path: out.clone(), layout: None, restore: true });
+    w.send(Req::Open { generation: 3, path: out.clone(), layout: None, restore: true, fields: Default::default() });
     let Resp::Opened { generation: 3, carried: Some(c), .. } = next(&w) else { panic!("opened with its markups") };
     assert_eq!(c.annots.len(), 1);
     w.keep.lock().unwrap().base.insert((7, 0));

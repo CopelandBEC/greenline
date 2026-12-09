@@ -40,9 +40,10 @@ pub struct Keep {
 pub enum Req {
     /// Open `path`, arranged as `layout` (`pages::open`). With `restore`, the
     /// markups it carries (an editable export's, `carry`) come back with it.
-    Open { generation: u64, path: PathBuf, layout: Option<Layout>, restore: bool },
-    /// The document open as `from` arranged anew: it's `generation` from now on.
-    Relayout { from: u64, generation: u64, path: PathBuf, layout: Option<Layout> },
+    /// `fields`: values filled into its form fields (`forms`).
+    Open { generation: u64, path: PathBuf, layout: Option<Layout>, restore: bool, fields: crate::forms::Values },
+    /// The document open as `from` arranged anew (or filled in anew): it's `generation` from now on.
+    Relayout { from: u64, generation: u64, path: PathBuf, layout: Option<Layout>, fields: crate::forms::Values },
     /// Keep a copy of a PDF to insert pages from, and read its page sizes.
     Probe { path: PathBuf },
     /// A tab closed: let its document go.
@@ -51,9 +52,11 @@ pub enum Req {
     /// with `flat` (the page's flattened markups and erased areas) on the sheet, under the PDF's own
     /// comments as in an export; `flat_key` names that set, and comes back with the render.
     Render { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], size: [usize; 2], layer: Layer, flat: Vec<Annot>, flat_key: u64 },
-    Export { src: PathBuf, layout: Option<Layout>, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String, scales: Vec<crate::measure::Scale> },
+    Export { src: PathBuf, layout: Option<Layout>, fields: crate::forms::Values, out: PathBuf, annots: Vec<Annot>, mode: ExportMode, author: String, scales: Vec<crate::measure::Scale> },
     /// A page's text, for the scales written on it.
     PageText { generation: u64, page: usize },
+    /// A page's characters and their boxes, for highlighting text.
+    Chars { generation: u64, page: usize },
     /// Write a new PDF of `pages` blank pages, `size` points each.
     Create { path: PathBuf, size: Vec2, pages: usize },
     /// A picture of the region inside `outline` (view points) of page `page`, at
@@ -61,7 +64,7 @@ pub enum Req {
     /// areas) burned in, without the PDF's own comments; outside the outline clear.
     Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot> },
     /// Write a smaller copy of `src` (its pages arranged as `layout`) to `out` (`shrink`).
-    Shrink { src: PathBuf, layout: Option<Layout>, out: PathBuf, dpi: f32 },
+    Shrink { src: PathBuf, layout: Option<Layout>, fields: crate::forms::Values, out: PathBuf, dpi: f32 },
     /// Find `query` on `pages` in turn, for search `id`. The worker searches one
     /// page per turn and queues the rest behind other work, so renders stay live.
     Search { generation: u64, id: u64, pages: VecDeque<usize>, query: String },
@@ -69,9 +72,10 @@ pub enum Req {
 
 pub enum Resp {
     /// Its pages' sizes, and how many the source PDF has.
-    Opened { generation: u64, pages: Vec<Vec2>, source: usize, carried: Option<crate::carry::Carried> },
-    /// Arranged anew (`Req::Relayout`): its pages' sizes.
-    Relaid { generation: u64, pages: Vec<Vec2> },
+    /// `form`: its form fields where they show on its pages.
+    Opened { generation: u64, pages: Vec<Vec2>, source: usize, carried: Option<crate::carry::Carried>, form: Vec<FormField> },
+    /// Arranged anew (`Req::Relayout`): its pages' sizes, and its form fields where they show now.
+    Relaid { generation: u64, pages: Vec<Vec2>, form: Vec<FormField> },
     /// Couldn't be arranged anew (the PDF can't be read now): nothing of it is open.
     RelayoutFailed { generation: u64, error: String },
     /// A PDF to insert pages from: the file picked, its stored name and page sizes, or why not.
@@ -84,6 +88,8 @@ pub enum Resp {
     Exported(Result<(PathBuf, usize), String>),
     /// The page's text, and its runs (one line in one font) with their boxes in view points.
     PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
+    /// A page's characters with their boxes in view points (`pdf::chars`).
+    Chars { generation: u64, page: usize, chars: Arc<Vec<(char, egui::Rect)>> },
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
     /// A snapshot (`Req::Snapshot`): the picture and its size in points, or why not.
@@ -93,6 +99,61 @@ pub enum Resp {
     /// Matches on one page for search `id`: per match, a box per line it spans;
     /// `more` when the page had more than were reported.
     Found { generation: u64, id: u64, page: usize, hits: Vec<Vec<egui::Rect>>, more: bool },
+}
+
+/// One place a PDF form field shows on the arranged pages: the field (`forms::Field`,
+/// its value the file's own), the page and its box in view points, and for a
+/// box or button, the state it's on in.
+#[derive(Clone, Debug)]
+pub struct FormField {
+    pub name: String,
+    pub kind: crate::forms::Kind,
+    pub value: String,
+    pub read_only: bool,
+    pub page: usize,
+    pub rect: egui::Rect,
+    pub on: Option<String>,
+}
+
+/// The form fields of `held` (as the file has them) where they show on `doc`,
+/// its pages arranged as `layout`. None for a PDF without a form.
+fn form_fields(doc: &PdfDocument, held: &crate::pages::Held, layout: Option<&crate::pages::Layout>) -> Vec<FormField> {
+    if doc.form().is_none() {
+        return Vec::new();
+    }
+    let Ok(fields) = held.bytes().and_then(|b| crate::forms::read(&b)) else { return Vec::new() };
+    // Source page to the arranged pages showing it.
+    let mut shown: HashMap<usize, Vec<usize>> = HashMap::new();
+    let n = doc.pages().len() as usize;
+    for t in 0..n {
+        let src = match layout {
+            None => Some(t),
+            Some(l) => match l.pages.get(t).map(|p| &p.src) {
+                Some(crate::pages::Src::Source { page }) => Some(*page),
+                Some(_) => None,
+                // Pages the source gained since it was arranged come at the end (`Layout::fit`).
+                None => Some(l.source + t - l.pages.len()),
+            },
+        };
+        if let Some(s) = src {
+            shown.entry(s).or_default().push(t);
+        }
+    }
+    let mut maps: HashMap<usize, Option<ViewToUser>> = HashMap::new();
+    let mut out = Vec::new();
+    for f in fields {
+        for w in &f.widgets {
+            for &t in shown.get(&w.page).map(Vec::as_slice).unwrap_or_default() {
+                let m = maps.entry(t).or_insert_with(|| doc.pages().get(t as PdfPageIndex).ok().and_then(|p| ViewToUser::for_page(&p).ok()));
+                let Some(m) = m else { continue };
+                let [l, b, r, tp] = w.rect;
+                let rect = egui::Rect::from_two_pos(m.unmap(pos2(l, b)), m.unmap(pos2(r, tp)));
+                // Passwords aren't filled in (they'd be kept and exported in the clear).
+                out.push(FormField { name: f.name.clone(), kind: f.kind.clone(), value: f.value.clone(), read_only: f.read_only || f.is_password(), page: t, rect, on: w.on.clone() });
+            }
+        }
+    }
+    out
 }
 
 pub struct Worker {
@@ -197,9 +258,9 @@ fn run(
         }
         let Some(req) = next_request(&mut queue, &keep, &mut thumb_turn) else { continue };
         let resp = match req {
-            Req::Open { generation, path, layout, restore } => {
+            Req::Open { generation, path, layout, restore, fields } => {
                 let source = || pdfium.load_pdf_from_file(&path, None).map(|d| d.pages().len() as usize).map_err(|e| anyhow::anyhow!("{e:?}"));
-                let held = crate::pages::Held::open(&path);
+                let held = crate::pages::Held::open(&path).and_then(|h| h.filled(pdfium, &fields));
                 // First, so the stamp images it brings are in the library when its pages are shown without those stamps.
                 let carried = match &held {
                     Ok(h) if restore => crate::pages::carried(pdfium, h),
@@ -209,16 +270,17 @@ fn run(
                     Ok((pages, d, held)) => {
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
+                        // (Its thumbnails: sent before the viewer hears of it, so they find it.)
+                        let form = form_fields(&d, &held, layout.as_ref());
                         docs.insert(generation, d);
                         sources.insert(generation, (held, layout.clone()));
-                        // Before the viewer hears of it, so its thumbnails find it.
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
-                        Resp::Opened { generation, pages, source, carried }
+                        Resp::Opened { generation, pages, source, carried, form }
                     }
                     Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
                 }
             }
-            Req::Relayout { from, generation, path, layout } => {
+            Req::Relayout { from, generation, path, layout, fields } => {
                 loaded.forget(from);
                 thumbs.forget(from);
                 flat_pages.forget(from);
@@ -226,13 +288,14 @@ fn run(
                 // The file it was read from, still: arranged anew, it's the same document.
                 let kept = sources.remove(&from).map(|(h, _)| h);
                 let _ = thumbs_tx.send(Msg::Close { generation: from });
-                let held = kept.map_or_else(|| crate::pages::Held::open(&path), Ok);
+                let held = kept.map_or_else(|| crate::pages::Held::open(&path), Ok).and_then(|h| h.filled(pdfium, &fields));
                 match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
                     Ok((pages, d, held)) => {
+                        let form = form_fields(&d, &held, layout.as_ref());
                         docs.insert(generation, d);
                         sources.insert(generation, (held, layout.clone()));
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
-                        Resp::Relaid { generation, pages }
+                        Resp::Relaid { generation, pages, form }
                     }
                     Err(e) => Resp::RelayoutFailed { generation, error: e.to_string() },
                 }
@@ -313,6 +376,11 @@ fn run(
                     .collect();
                 Resp::PageText { generation, page, text, runs }
             }
+            Req::Chars { generation, page } => {
+                let Some(d) = docs.get(&generation) else { continue };
+                let chars = loaded.get(d, generation, page).ok().and_then(|p| crate::pdf::chars(p).ok()).unwrap_or_default();
+                Resp::Chars { generation, page, chars: Arc::new(chars) }
+            }
             Req::Search { generation, id, mut pages, query } => {
                 let Some(d) = docs.get(&generation) else { continue };
                 let Some(page) = pages.pop_front() else { continue };
@@ -338,10 +406,10 @@ fn run(
                 Resp::Snapshot(snapshot(pdfium, d, page, &outline, scale, &flat).map_err(|e| e.to_string()))
             }
             Req::Create { path, size, pages } => Resp::Created(create_blank(pdfium, &path, size, pages).map(|_| path).map_err(|e| e.to_string())),
-            Req::Shrink { src, layout, out, dpi } => Resp::Shrunk(shrink(pdfium, &src, layout.as_ref(), &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),
-            Req::Export { src, layout, out, annots, mode, author, scales } => Resp::Exported(
+            Req::Shrink { src, layout, fields, out, dpi } => Resp::Shrunk(shrink_with(pdfium, &src, layout.as_ref(), &fields, &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),
+            Req::Export { src, layout, fields, out, annots, mode, author, scales } => Resp::Exported(
                 load_images(&annots)
-                    .and_then(|images| export(pdfium, &src, layout.as_ref(), &out, &annots, &images, mode, &author, &scales))
+                    .and_then(|images| export_with(pdfium, &src, layout.as_ref(), &fields, &out, &annots, &images, mode, &author, &scales))
                     .map(|n| (out, n))
                     .map_err(|e| e.to_string()),
             ),
@@ -1074,11 +1142,29 @@ pub fn export(
     author: &str,
     scales: &[crate::measure::Scale],
 ) -> anyhow::Result<usize> {
+    export_with(pdfium, src, layout, &Default::default(), out, annots, images, mode, author, scales)
+}
+
+/// `export`, with `fields` filled into the PDF's own form fields (`forms`): they stay
+/// fields, filled, in either mode.
+#[allow(clippy::too_many_arguments)]
+pub fn export_with(
+    pdfium: &Pdfium,
+    src: &Path,
+    layout: Option<&Layout>,
+    fields: &crate::forms::Values,
+    out: &Path,
+    annots: &[Annot],
+    images: &HashMap<String, image::RgbaImage>,
+    mode: ExportMode,
+    author: &str,
+    scales: &[crate::measure::Scale],
+) -> anyhow::Result<usize> {
     // Unique per process and export so concurrent exports can't share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let arranged = out.with_extension(format!("pdf.{}-{seq}.arranged", std::process::id()));
-    let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, &arranged)?;
+    let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, fields, &arranged)?;
     let written = write_export(doc, layout, out, annots, images, mode, author, scales, seq);
     if let Some(a) = arranged {
         let _ = std::fs::remove_file(a);
@@ -1098,8 +1184,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     let mut stamps: Vec<(usize, Vec<crate::native::Finish>)> = Vec::new();
     let n = doc.pages().len();
     // The markups an editable export carries (`carry`), by index into `annots`: those it makes annotations of.
+    // Flattened markups and erasures, and what's grouped with an erasure (a break line), go into the sheet.
+    let burned = crate::annot::burned_with_erasure(annots);
+    let flat = |i: usize| annots[i].style.flat || burned.contains(&i);
     let carried: Vec<usize> = match mode {
-        ExportMode::Editable => (0..annots.len()).filter(|&i| !annots[i].style.flat && (annots[i].page as PdfPageIndex) < n).collect(),
+        ExportMode::Editable => (0..annots.len()).filter(|&i| !flat(i) && (annots[i].page as PdfPageIndex) < n).collect(),
         ExportMode::Flatten => Vec::new(),
     };
     // Each one's place in that list, which its annotation is named for (ids needn't be unique: proposals').
@@ -1123,9 +1212,9 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
-        for (i, a) in on_page.clone().filter(|(_, a)| a.style.flat).chain(on_page.filter(|(_, a)| !a.style.flat)) {
+        for (i, a) in on_page.clone().filter(|(i, _)| flat(*i)).chain(on_page.filter(|(i, _)| !flat(*i))) {
             match mode {
-                _ if a.style.flat => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
+                _ if flat(i) => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Flatten => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Editable => {
                     if stamps.last().is_none_or(|(p, _)| *p != pi) {
@@ -1404,8 +1493,13 @@ fn looks_different(a: &egui::ColorImage, b: &egui::ColorImage) -> bool {
 /// down to `dpi` and recompressed as JPEGs. Everything else (vector drawing,
 /// text, 1-bit scans, annotations) is left as it is; `src` is never changed.
 pub fn shrink(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
+    shrink_with(pdfium, src, layout, &Default::default(), out, dpi)
+}
+
+/// `shrink`, with `fields` filled into the PDF's form fields.
+pub fn shrink_with(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, fields: &crate::forms::Values, out: &Path, dpi: f32) -> anyhow::Result<Shrunk> {
     let arranged = out.with_extension(format!("pdf.{}.arranged", std::process::id()));
-    let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, &arranged)?;
+    let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, fields, &arranged)?;
     // With nothing gained, the copy is this file, byte for byte: the original, or its pages arranged.
     let base = arranged.clone().unwrap_or_else(|| src.to_path_buf());
     let r = shrink_doc(pdfium, doc, &base, out, dpi);
@@ -2119,13 +2213,15 @@ pub(crate) mod tests {
         drop(doc);
         let region = egui::Rect::from_min_max(pos2(200.0, 300.0), pos2(380.0, 580.0));
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(0, Some(region), 12.0, "1\" = 1'-0\"")];
-        let measure = |pts: Vec<egui::Pos2>, area: bool| annot(0, Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 10.0 });
+        let measure = |pts: Vec<egui::Pos2>, area: bool| annot(0, Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 10.0 });
         let mut annots = vec![
             measure(vec![pos2(40.0, 40.0), pos2(184.0, 40.0)], false),
             measure(vec![pos2(40.0, 100.0), pos2(112.0, 100.0), pos2(112.0, 172.0)], false),
             measure(vec![pos2(40.0, 200.0), pos2(112.0, 200.0), pos2(112.0, 272.0), pos2(40.0, 272.0)], true),
             measure(vec![pos2(220.0, 400.0), pos2(292.0, 400.0)], false),
             annot(1, Kind::Rect { rect: egui::Rect::from_min_max(pos2(10.0, 10.0), pos2(50.0, 50.0)) }),
+            // A dimension written in: as written, with no scale of its own.
+            annot(0, Kind::Measure { pts: vec![pos2(40.0, 500.0), pos2(150.0, 500.0)], area: false, name: String::new(), value: String::new(), typed: Some("3'-0\" NTS".into()), size: 10.0 }),
         ];
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
         let values: Vec<String> = annots[..4].iter().map(|a| if let Kind::Measure { value, .. } = &a.kind { value.clone() } else { unreachable!() }).collect();
@@ -2149,6 +2245,10 @@ pub(crate) mod tests {
         let lo = lopdf::Document::load(f("editable.pdf")).unwrap();
         let page = lo.get_dictionary(lo.get_pages()[&1]).unwrap();
         let dicts: Vec<&lopdf::Dictionary> = page.get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
+        assert_eq!(text(dicts[4], "Contents"), "3'-0\" NTS");
+        assert_eq!(text(dicts[4], "Subj"), "Dimension");
+        assert!(dicts[4].get(b"Measure").is_err(), "a dimension written in isn't measured");
+        let dicts = &dicts[..4];
         assert_eq!(dicts.iter().map(|d| (name(d, "Subtype"), name(d, "IT"))).collect::<Vec<_>>(), [("Line".into(), "LineDimension".into()), ("PolyLine".into(), "PolyLineDimension".into()), ("Polygon".into(), "PolygonDimension".into()), ("Line".into(), "LineDimension".into())]);
         assert_eq!(text(dicts[0], "Contents"), "8'-0\"");
         assert_eq!(text(dicts[0], "DA"), "/Helv 10 Tf 1 0 0 rg", "its value's size and color");
@@ -2451,6 +2551,48 @@ pub(crate) mod tests {
     /// A stamp moved to another page of another size comes back where it's
     /// shown there; scales find their page again when pages are swapped in
     /// another app, though no stamp is on them.
+    #[test]
+    fn an_editable_export_fixes_a_break_line_in_the_page_with_what_it_hides() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-breakline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&dir.join("src.pdf")).unwrap();
+        drop(doc);
+        let (line, hidden) = crate::annot::breakline(pos2(50.0, 300.0), pos2(350.0, 300.0), pos2(200.0, 500.0), vec2(400.0, 600.0)).unwrap();
+        let mut annots = vec![annot(0, Kind::Poly { pts: line, closed: false }), annot(0, Kind::Poly { pts: hidden, closed: true }), annot(0, Kind::Rect { rect: Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0)) })];
+        // A note grouped with the break line (its erasure under part of it) stays a note.
+        annots.push(annot(0, Kind::Text { pos: pos2(60.0, 280.0), box_w: 200.0, text: "Continues".into(), size: 12.0 }));
+        (annots[0].group, annots[1].group, annots[3].group) = (Some(1), Some(1), Some(1));
+        (annots[1].style.flat, annots[1].style.erase, annots[0].style.breakline) = (true, true, true);
+        for (i, a) in annots.iter_mut().enumerate() {
+            a.id = i as u64 + 1;
+        }
+        assert_eq!(crate::annot::burned_with_erasure(&annots), [0].into());
+        let out = dir.join("out.pdf");
+        export(pdfium, &dir.join("src.pdf"), None, &out, &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        // Only the rectangle stays a markup; the line is drawn into the page.
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&out).unwrap()).expect("carried markups");
+        assert_eq!(c.annots.iter().map(|a| a.kind_name()).collect::<Vec<_>>(), ["Rectangle", "Text"]);
+        let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        assert_eq!(page.annotations().len(), 2);
+        let img = render_page_region(&page, 1.0, [0, 0], [400, 600]).unwrap();
+        assert!((40..360).any(|x| (290..310).any(|y| img.pixels[y * 400 + x].g() < 100)), "the line is in the page");
+        drop(page);
+        drop(doc);
+        // Flattened, the note is drawn over the erasure, as on screen.
+        let flat_out = dir.join("flat.pdf");
+        export(pdfium, &dir.join("src.pdf"), None, &flat_out, &annots, &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
+        let doc = pdfium.load_pdf_from_file(&flat_out, None).unwrap();
+        let img = render_page_region(&doc.pages().get(0).unwrap(), 1.0, [0, 0], [400, 600]).unwrap();
+        assert!((60..160).any(|x| (282..298).any(|y| img.pixels[y * 400 + x].g() < 100)), "the note shows");
+        drop(doc);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn carried_markups_find_their_pages() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3019,8 +3161,8 @@ pub(crate) mod tests {
         drop(doc);
         let l = vec![pos2(50.0, 50.0), pos2(350.0, 50.0), pos2(350.0, 150.0), pos2(150.0, 150.0), pos2(150.0, 350.0), pos2(50.0, 350.0)];
         let mut annots = vec![
-            annot(0, Kind::Measure { pts: l, area: true, name: "Roof A".into(), value: String::new(), size: 10.0 }),
-            annot(0, Kind::Measure { pts: vec![pos2(50.0, 500.0), pos2(350.0, 500.0)], area: false, name: String::new(), value: String::new(), size: 10.0 }),
+            annot(0, Kind::Measure { pts: l, area: true, name: "Roof A".into(), value: String::new(), typed: None, size: 10.0 }),
+            annot(0, Kind::Measure { pts: vec![pos2(50.0, 500.0), pos2(350.0, 500.0)], area: false, name: String::new(), value: String::new(), typed: None, size: 10.0 }),
         ];
         let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\"")];
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
@@ -3246,6 +3388,13 @@ pub(crate) mod tests {
         let r = hits[0][0];
         assert!(r.min.y > 485.0 && r.max.y < 502.0 && r.min.x > 50.0, "{r:?}");
         assert!(crate::pdf::search_page(&page, "  ").unwrap().0.is_empty());
+        // Its characters, for highlighting text: in order, on that line.
+        let chars = crate::pdf::chars(&page).unwrap();
+        let text: String = chars.iter().map(|c| c.0).collect();
+        assert_eq!(text, "Check the SILL flashing; sill pan");
+        assert!(chars.iter().all(|(_, r)| r.min.y > 480.0 && r.max.y < 505.0), "{chars:?}");
+        assert!(chars.windows(2).all(|w| w[1].1.min.x >= w[0].1.min.x));
+        assert_eq!(crate::pdf::text_lines(&chars, 0, chars.len() - 1).len(), 1);
     }
 
     /// Page with an inherited MediaBox and a visible, non-printing annotation:
@@ -3488,7 +3637,7 @@ mod sample {
 
             let y4 = y3 + 110.0;
             label(&mut annots, &mut add, page, pos2(col(0), y4), "11. Measurements at 1/4\" = 1'-0\" (this sheet's scale): a length, a run of three, an area. Drag an end: does Revu measure it again? Measure something new: does Revu use 1/4\" = 1'-0\"?");
-            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), size: 9.0 };
+            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 9.0 };
             add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
             add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
             add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
@@ -3661,7 +3810,7 @@ mod open_bench {
         let w = Worker::spawn(egui::Context::default()).unwrap();
         for (round, generation) in [("first open", 1u64), ("re-open", 2)] {
             let t = Instant::now();
-            w.send(Req::Open { generation, path: src.clone(), layout: None, restore: false });
+            w.send(Req::Open { generation, path: src.clone(), layout: None, restore: false, fields: Default::default() });
             let pages = loop {
                 match w.rx.recv().unwrap() {
                     Resp::Opened { pages, .. } => break pages,

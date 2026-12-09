@@ -24,6 +24,10 @@ pub struct Sidecar {
     /// Markups and scales count pages in this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Layout>,
+    /// Values typed into the PDF's own form fields, by full field name
+    /// (the PDF itself is never changed: they're filled in as it's opened).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: crate::forms::Values,
 }
 
 /// ~/.local/share/greenline on Linux, %APPDATA%\\Greenline on Windows.
@@ -96,9 +100,24 @@ pub struct Prefs {
     pub units: Units,
     /// Shared folder of Bluebeam line type (.blx) and hatch (.bhx) files, e.g. a firm's standards.
     pub pattern_dir: Option<PathBuf>,
-    /// "My toolbar": the buttons picked for it, in order (empty: not shown).
+    /// The tool panel's buttons, in order (picked in "Customize tool panel…").
     #[serde(deserialize_with = "crate::quickbar::lenient")]
     pub toolbar: Vec<crate::quickbar::Action>,
+    /// Whether the tool panel shows (off by default). Unset in prefs from before 2.3,
+    /// whose bar showed whenever it had buttons: `App::new` keeps that.
+    pub tool_panel: Option<bool>,
+    /// Where the tool panel sits.
+    pub tool_dock: crate::quickbar::Dock,
+    /// Names beside the panel's icons.
+    pub tool_names: bool,
+    /// Where the floating panel was left (screen points, its top left).
+    pub tool_float: Option<[f32; 2]>,
+    /// Shared folder of document templates (PDFs a new document can start from).
+    pub template_dir: Option<PathBuf>,
+    /// Misspelled words underlined while typing a note.
+    pub spellcheck: bool,
+    /// Colors picked with the color menu's custom picker, latest first.
+    pub recent_colors: Vec<[u8; 3]>,
 }
 
 impl Default for Prefs {
@@ -113,12 +132,35 @@ impl Default for Prefs {
             units: Units::Imperial,
             pattern_dir: None,
             toolbar: Vec::new(),
+            tool_panel: None,
+            tool_dock: crate::quickbar::Dock::Left,
+            tool_names: false,
+            tool_float: None,
+            recent_colors: Vec::new(),
+            spellcheck: true,
+            template_dir: None,
         }
     }
 }
 
 pub fn load_prefs() -> Prefs {
-    std::fs::read(dir().join("prefs.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let p: Prefs = std::fs::read(dir().join("prefs.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    p.settled()
+}
+
+impl Prefs {
+    /// Prefs from before 2.3 showed "My toolbar" as a row under the toolbar whenever it
+    /// had buttons: those keep it there, as the tool panel docked at the top.
+    pub fn settled(mut self) -> Self {
+        if self.tool_panel.is_none() {
+            let on = !self.toolbar.is_empty();
+            self.tool_panel = Some(on);
+            if on {
+                self.tool_dock = crate::quickbar::Dock::Top;
+            }
+        }
+        self
+    }
 }
 
 pub fn save_prefs(p: &Prefs) {
@@ -142,8 +184,8 @@ pub fn lock(pdf: &Path) -> anyhow::Result<Option<std::fs::File>> {
 }
 
 /// Writes the markups file `f` for `pdf`.
-pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>) -> anyhow::Result<()> {
-    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned() };
+pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>, fields: &crate::forms::Values) -> anyhow::Result<()> {
+    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned(), fields: fields.clone() };
     write(f, &s)
 }
 
