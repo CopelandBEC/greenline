@@ -39,6 +39,14 @@ pub struct Field {
     pub widgets: Vec<Widget>,
 }
 
+impl Field {
+    /// A password field: never filled in (what's typed would be kept in the
+    /// markups file and written into exports).
+    pub fn is_password(&self) -> bool {
+        matches!(self.kind, Kind::Text { password: true, .. })
+    }
+}
+
 /// Where a field shows: the source page (from 0), the box in PDF user space
 /// ([left, bottom, right, top]), and for a box or button, the state it's on in.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +225,10 @@ pub fn fill(bytes: Vec<u8>, values: &Values) -> anyhow::Result<Vec<u8>> {
     for (field, id) in &fields {
         let Some(v) = values.get(&field.name) else { continue };
         let Some(id) = id else { continue };
+        // A password is never written into a file (one saved by an older build included).
+        if field.is_password() {
+            continue;
+        }
         let value = match field.kind {
             Kind::Check | Kind::Radio => Object::Name(v.as_bytes().to_vec()),
             _ => lopdf::text_string(v),
@@ -395,6 +407,19 @@ pub mod tests {
         let page = doc.get_pages()[&1];
         let kinds: Vec<Vec<u8>> = doc.get_page_annotations(page).unwrap().iter().map(|a| a.get(b"Subtype").unwrap().as_name().unwrap().to_vec()).collect();
         assert_eq!(kinds, vec![b"Stamp".to_vec(); 5]);
+        // A password field is left as it is.
+        let pw = {
+            let mut doc = lopdf::Document::load_mem(&src).unwrap();
+            let id = doc.objects.iter().find(|(_, o)| o.as_dict().is_ok_and(|d| d.get(b"T").ok().and_then(|t| t.as_str().ok()) == Some(b"name"))).map(|(id, _)| *id).unwrap();
+            doc.get_object_mut(id).unwrap().as_dict_mut().unwrap().set("Ff", 1i64 << 13);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+        assert!(read(&pw).unwrap()[0].is_password());
+        let filled = fill(pw.clone(), &[("name".to_string(), "hunter2".to_string())].into()).unwrap();
+        assert_eq!(read(&filled).unwrap()[0].value, "");
+        assert!(!filled.windows(7).any(|w| w == b"hunter2"));
         // Non-Latin text survives.
         let out = fill(src, &[("name".to_string(), "Zoë Ł.".to_string())].into()).unwrap();
         assert_eq!(read(&out).unwrap()[0].value, "Zoë Ł.");

@@ -3241,7 +3241,7 @@ impl App {
             self.toast(format!("Not filled in: {}", self.read_only_why));
             return;
         }
-        let Some(own) = self.form.iter().find(|f| f.name == name).map(|f| f.value.clone()) else { return };
+        let Some(own) = self.form.iter().find(|f| f.name == name && !f.read_only).map(|f| f.value.clone()) else { return };
         if self.fields.get(name).unwrap_or(&own) == &v {
             return;
         }
@@ -5714,6 +5714,7 @@ impl App {
                 } else {
                     // A break line is drawn plain, whatever line type or ends are in use.
                     m.style.line = None;
+                    m.style.breakline = true;
                 }
             }
         }
@@ -13402,6 +13403,12 @@ mod tests {
         let id = rect(&mut app, 10.0, 60.0);
         app.click(at(&app, 110.0, 80.0), false, PLAIN);
         assert_eq!((app.selected.clone(), app.field_edit.is_none()), (vec![id], true));
+        // A password field (read-only, as the worker lists it) is never opened or kept.
+        app.form.push(FormField { read_only: true, ..field("pin", forms::Kind::Text { multiline: false, max_len: None, password: true }, "", r(20.0, 300.0, 120.0, 20.0), None) });
+        app.click(at(&app, 40.0, 310.0), false, PLAIN);
+        assert!(app.field_edit.is_none());
+        app.set_field("pin", "1234".into());
+        assert!(!app.fields.contains_key("pin"));
         app.read_only = true;
         app.click(at(&app, 25.0, 125.0), false, PLAIN);
         assert!(!app.fields.contains_key("agree"));

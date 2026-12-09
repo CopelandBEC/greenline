@@ -148,7 +148,8 @@ fn form_fields(doc: &PdfDocument, held: &crate::pages::Held, layout: Option<&cra
                 let Some(m) = m else { continue };
                 let [l, b, r, tp] = w.rect;
                 let rect = egui::Rect::from_two_pos(m.unmap(pos2(l, b)), m.unmap(pos2(r, tp)));
-                out.push(FormField { name: f.name.clone(), kind: f.kind.clone(), value: f.value.clone(), read_only: f.read_only, page: t, rect, on: w.on.clone() });
+                // Passwords aren't filled in (they'd be kept and exported in the clear).
+                out.push(FormField { name: f.name.clone(), kind: f.kind.clone(), value: f.value.clone(), read_only: f.read_only || f.is_password(), page: t, rect, on: w.on.clone() });
             }
         }
     }
@@ -2562,8 +2563,10 @@ pub(crate) mod tests {
         drop(doc);
         let (line, hidden) = crate::annot::breakline(pos2(50.0, 300.0), pos2(350.0, 300.0), pos2(200.0, 500.0), vec2(400.0, 600.0)).unwrap();
         let mut annots = vec![annot(0, Kind::Poly { pts: line, closed: false }), annot(0, Kind::Poly { pts: hidden, closed: true }), annot(0, Kind::Rect { rect: Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0)) })];
-        (annots[0].group, annots[1].group) = (Some(1), Some(1));
-        (annots[1].style.flat, annots[1].style.erase) = (true, true);
+        // A note grouped with the break line (its erasure under part of it) stays a note.
+        annots.push(annot(0, Kind::Text { pos: pos2(60.0, 280.0), box_w: 200.0, text: "Continues".into(), size: 12.0 }));
+        (annots[0].group, annots[1].group, annots[3].group) = (Some(1), Some(1), Some(1));
+        (annots[1].style.flat, annots[1].style.erase, annots[0].style.breakline) = (true, true, true);
         for (i, a) in annots.iter_mut().enumerate() {
             a.id = i as u64 + 1;
         }
@@ -2572,13 +2575,20 @@ pub(crate) mod tests {
         export(pdfium, &dir.join("src.pdf"), None, &out, &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
         // Only the rectangle stays a markup; the line is drawn into the page.
         let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&out).unwrap()).expect("carried markups");
-        assert_eq!(c.annots.iter().map(|a| a.kind_name()).collect::<Vec<_>>(), ["Rectangle"]);
+        assert_eq!(c.annots.iter().map(|a| a.kind_name()).collect::<Vec<_>>(), ["Rectangle", "Text"]);
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
-        assert_eq!(page.annotations().len(), 1);
+        assert_eq!(page.annotations().len(), 2);
         let img = render_page_region(&page, 1.0, [0, 0], [400, 600]).unwrap();
         assert!((40..360).any(|x| (290..310).any(|y| img.pixels[y * 400 + x].g() < 100)), "the line is in the page");
         drop(page);
+        drop(doc);
+        // Flattened, the note is drawn over the erasure, as on screen.
+        let flat_out = dir.join("flat.pdf");
+        export(pdfium, &dir.join("src.pdf"), None, &flat_out, &annots, &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
+        let doc = pdfium.load_pdf_from_file(&flat_out, None).unwrap();
+        let img = render_page_region(&doc.pages().get(0).unwrap(), 1.0, [0, 0], [400, 600]).unwrap();
+        assert!((60..160).any(|x| (282..298).any(|y| img.pixels[y * 400 + x].g() < 100)), "the note shows");
         drop(doc);
         std::fs::remove_dir_all(&dir).ok();
     }

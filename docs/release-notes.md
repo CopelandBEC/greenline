@@ -34,7 +34,7 @@ Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF ann
 **Known limitations**
 - Hatched fills, line types with symbols, see-through fills and text set to the middle or bottom of a box look as Greenline drew them, but Greenline doesn't yet pass them to Revu in a form Revu keeps: editing such a markup in Revu redraws it plainly. Plain dashed line types carry over.
 - A callout with several leaders arrives as a callout plus arrows grouped with it, so they move together.
-- Form fields filled in show on the pages, but not yet in the sidebar's page thumbnails. Signature fields and buttons that run scripts aren't filled in.
+- Form fields filled in show on the pages, but not yet in the sidebar's page thumbnails. Signature fields, password fields and buttons that run scripts aren't filled in (a password would otherwise be kept in the markups file and the export).
 - Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
 
 Press `F1` in the app for all shortcuts, your name on exported comments, appearance, and the pattern library folder.

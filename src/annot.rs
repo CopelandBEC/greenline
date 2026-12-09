@@ -81,6 +81,10 @@ pub struct Style {
     /// over the sheet and the flattened markups under it.
     #[serde(skip_serializing_if = "is_false")]
     pub erase: bool,
+    /// A break line's symbol: the line that owns the erased area grouped with
+    /// it (an editable export fixes the two in the page together).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub breakline: bool,
 }
 
 /// The end of a callout leader or an arrow, at its tip.
@@ -1571,12 +1575,13 @@ pub fn simplify(pts: &[Pos2], eps: f32) -> Vec<Pos2> {
     }
 }
 
-/// The markups (by index) that go into the sheet with an erased area they're
-/// grouped with (a break line and the drawing it hides): an editable export
-/// burns them in too, as a line movable elsewhere would leave its erasure behind.
+/// The break-line symbols (by index) that go into the sheet with the erased
+/// area grouped with them: an editable export burns them in too, as a line
+/// movable elsewhere would leave its erasure behind. Other markups in the
+/// group stay markups.
 pub fn burned_with_erasure(annots: &[Annot]) -> std::collections::HashSet<usize> {
     let erased: std::collections::HashSet<(usize, u64)> = annots.iter().filter(|a| a.style.erase && a.style.flat).filter_map(|a| a.group.map(|g| (a.page, g))).collect();
-    (0..annots.len()).filter(|&i| !annots[i].style.flat && annots[i].group.is_some_and(|g| erased.contains(&(annots[i].page, g)))).collect()
+    (0..annots.len()).filter(|&i| annots[i].style.breakline && !annots[i].style.flat && annots[i].group.is_some_and(|g| erased.contains(&(annots[i].page, g)))).collect()
 }
 
 /// A break line from `a` to `b` cutting a drawing short, the drawing hidden on the side
