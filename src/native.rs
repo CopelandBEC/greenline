@@ -1070,8 +1070,21 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
             match nums(now, "CL").filter(|cl| cl.len() >= 4) {
                 Some(cl) if hidden && !leaders.is_empty() => leaders[0] = view_rect([cl[0], cl[1], cl[0], cl[1]]).min,
                 Some(cl) => *anchor = view_rect([cl[0], cl[1], cl[0], cl[1]]).min,
+                // The leader standing for a covered tip taken away: that leader goes.
+                None if hidden && !leaders.is_empty() => {
+                    leaders.remove(0);
+                }
                 // Its leader taken away: a callout pointing into its own box shows none.
                 None => *anchor = middle.unwrap_or(*anchor),
+            }
+        }
+    }
+    // A covered tip stays covered by its box, wherever that went (else it would show a leader).
+    if hidden {
+        let boxed = a.text_box();
+        if let (Kind::Callout { anchor, .. }, Some(b)) = (&mut a.kind, boxed) {
+            if !b.contains(*anchor) {
+                *anchor = b.center();
             }
         }
     }
@@ -1227,11 +1240,26 @@ fn hatch_back(s: &lopdf::Stream, name: String, m: &ViewToUser) -> Option<crate::
         }
     }
     h.line_width = line_width.unwrap_or(0.5).clamp(0.1, 4.0);
-    // One tile's: what's drawn into the tiles around it too (as `hatch` writes each, and a
-    // dot on an edge is on the next tile's) is that tile's.
-    let ours = |p: Pos2| (-1e-3..1.0 - 1e-3).contains(&p.x) && (-1e-3..1.0 - 1e-3).contains(&p.y);
-    h.lines.retain(|[p, q]| ours(egui::pos2((p.x + q.x) / 2.0, (p.y + q.y) / 2.0)));
-    h.dots.retain(|(p, _)| ours(*p));
+    // One tile's: each element brought into the tile (by whole tiles, by its middle),
+    // and those drawn into the tiles around it too (as `hatch` writes each) once.
+    let into = |p: Pos2| egui::vec2(-(p.x + 1e-3).floor(), -(p.y + 1e-3).floor());
+    let near = |p: Pos2, q: Pos2| (p - q).length() < 0.002;
+    let mut lines: Vec<[Pos2; 2]> = Vec::new();
+    for [p, q] in h.lines.drain(..) {
+        let d = into(egui::pos2((p.x + q.x) / 2.0, (p.y + q.y) / 2.0));
+        let l = [p + d, q + d];
+        if !lines.iter().any(|m| (near(m[0], l[0]) && near(m[1], l[1])) || (near(m[0], l[1]) && near(m[1], l[0]))) {
+            lines.push(l);
+        }
+    }
+    let mut dots: Vec<(Pos2, f32)> = Vec::new();
+    for (p, size) in h.dots.drain(..) {
+        let p = p + into(p);
+        if !dots.iter().any(|(q, s)| near(*q, p) && (s - size).abs() < 0.01) {
+            dots.push((p, size));
+        }
+    }
+    (h.lines, h.dots) = (lines, dots);
     (!h.lines.is_empty() || !h.dots.is_empty()).then_some(h)
 }
 
@@ -1909,6 +1937,22 @@ mod tests {
         revise(&mut b, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
         let Kind::Callout { anchor, leaders, .. } = &b.kind else { unreachable!() };
         assert_eq!((*anchor, leaders.as_slice()), (pos2(120.0, 110.0), [pos2(310.0, 210.0), pos2(320.0, 260.0)].as_slice()));
+        // Its box moved off the old tip there: the tip stays under it.
+        let mut moved = was.clone();
+        let (r, rd) = (nums(&was, "Rect").unwrap(), nums(&was, "RD").unwrap());
+        moved.set("Rect", reals(&[r[0] - 120.0, r[1], r[2], r[3]]));
+        moved.set("RD", reals(&[rd[0], rd[1], rd[2] + 120.0, rd[3]]));
+        let mut b = a.clone();
+        revise(&mut b, &was, &moved, &m, egui::Vec2::ZERO, FORMAT);
+        let Kind::Callout { anchor, .. } = &b.kind else { unreachable!() };
+        assert!(b.text_box().unwrap().contains(*anchor) && b.prims().len() == a.prims().len(), "{:?}", b.kind);
+        // Its leaders taken away there: none come back.
+        let mut bare = was.clone();
+        bare.remove(b"CL");
+        bare.remove(b"CLEx");
+        let mut b = a.clone();
+        revise(&mut b, &was, &bare, &m, egui::Vec2::ZERO, FORMAT);
+        assert!(matches!(&b.kind, Kind::Callout { leaders, .. } if leaders.is_empty()), "{:?}", b.kind);
     }
 
     /// What Revu 21 keeps that 2.3.0-rc.1 didn't write: a fill's opacity, a
@@ -1992,6 +2036,10 @@ mod tests {
         let h = b.style.hatch.unwrap();
         assert_eq!((h.pattern.name.as_str(), h.pattern.tile, h.pattern.lines.len(), h.pattern.line_width), ("Vertical", egui::vec2(18.0, 18.0), 2, 1.0));
         assert!(h.pattern.lines.iter().all(|[p, q]| (p.x - q.x).abs() < 0.001 && [0.25, 0.75].iter().any(|x| (p.x - x).abs() < 0.001)), "{:?}", h.pattern.lines);
+        // A line on the tile's edge, drawn once (as another writer may): kept.
+        let edge = lopdf::Stream::new(dict(&[("XStep", 18.into()), ("YStep", 18.into())]), b"1 w 0 0 m 18 0 l S".to_vec());
+        let h = hatch_back(&edge, "Edge".into(), &m).unwrap();
+        assert!(h.lines.len() == 1 && (h.lines[0][0].y - 0.0).abs() < 0.001, "{:?}", h.lines);
         // Drawn bigger there under the same name: taken in.
         let mut bigger = rect.clone();
         bigger.style.hatch = Some(crate::patterns::HatchFill { pattern: Arc::new(diagonal.clone()), scale: 3.0 });
