@@ -136,17 +136,19 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
             if rotate % 360 != 0 {
                 d.set("Rotate", rotate as i64);
             }
-            if let Kind::Callout { anchor, .. } = &a.kind {
-                // A callout whose anchor is in its box has no leader to show: a text box.
-                if !boxed.contains(*anchor) {
+            if let Kind::Callout { anchor, leaders, .. } = &a.kind {
+                // Its leaders' tips: a callout whose anchor is in its box shows no leader
+                // there, but still its others (in format 0, arrows of their own).
+                let shown = !boxed.contains(*anchor);
+                let tips: Vec<Pos2> = std::iter::once(*anchor).filter(|_| shown).chain(leaders.iter().copied().filter(|_| format >= 1)).collect();
+                // None: a text box.
+                if let Some((first, rest)) = tips.split_first() {
                     let (start, knee) = a.leader_path()?;
                     d.set("IT", name("FreeTextCallout"));
-                    d.set("CL", points(&[*anchor, knee, start].map(|p| m.map(p))));
+                    d.set("CL", points(&[*first, knee, start].map(|p| m.map(p))));
                     // Its other leaders, from the same bend, as Revu keeps them: their tips.
-                    if let Kind::Callout { leaders, .. } = &a.kind {
-                        if format >= 1 && !leaders.is_empty() {
-                            d.set("CLEx", points(&leaders.iter().map(|p| m.map(*p)).collect::<Vec<_>>()));
-                        }
+                    if !rest.is_empty() {
+                        d.set("CLEx", points(&rest.iter().map(|p| m.map(*p)).collect::<Vec<_>>()));
                     }
                     d.set("LE", name(ending(a.style.end)));
                     if filled(a.style.end) {
@@ -627,7 +629,7 @@ impl Written {
 /// `/Rect`: what its annotation said before any other app had it.
 pub fn exported(a: &Annot, on: &On) -> Option<Dictionary> {
     let first = parts(a, on.format).swap_remove(0);
-    let at = stamp_rect(&first, on.m);
+    let at = on.m.rect(bounds(&first, on.format).expand(first.width + 2.0));
     let mut d = describe(&first, on, at)?;
     d.set("Rect", at.into_iter().map(real).collect::<Vec<_>>());
     Some(d)
@@ -636,8 +638,14 @@ pub fn exported(a: &Annot, on: &On) -> Option<Dictionary> {
 /// The rectangle (PDF user space: [left, bottom, right, top]) of `a`'s
 /// stamp: all it draws, with room for its line's ends.
 pub fn stamp_rect(a: &Annot, m: &ViewToUser) -> [f32; 4] {
-    m.rect(a.bounds().expand(a.width + 2.0))
+    m.rect(bounds(a, FORMAT).expand(a.width + 2.0))
 }
+
+/// What `a` draws, as an export in `format` placed its annotation by.
+pub fn bounds(a: &Annot, format: u32) -> egui::Rect {
+    if format == 0 { a.bounds_as_rc1() } else { a.bounds() }
+}
+
 
 /// An annotation's dictionary with the values it keeps elsewhere (a writer
 /// may keep any as objects of their own) put in, all the way down, but for
@@ -790,12 +798,17 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
     if a.fillable() && differs(fill_of(was), fill_of(now), 0.003) {
         a.set_fill(rgb(now, fill_key).map(|color| crate::annot::Fill { color, alpha: (opacity(now) * 255.0).round() as u8 }));
     }
-    // A hatch given or changed there (by its name; one taken away is kept, as
-    // Revu leaves out a hatch it doesn't know when the shape is reshaped).
+    // A hatch given or changed there: another name, or the pattern drawn
+    // otherwise. (One taken away is kept, as Revu leaves out a hatch it
+    // doesn't know when the shape is reshaped.)
     let pattern_name = |d: &Dictionary| d.get(b"PatternName").ok().and_then(|o| lopdf::decode_text_string(o).ok());
-    if a.hatchable() && pattern_name(now).is_some() && pattern_name(was) != pattern_name(now) {
-        if let Some(h) = now.get(b"Pattern").ok().and_then(|o| o.as_stream().ok()).and_then(|s| hatch_back(s, pattern_name(now).unwrap_or_default(), m)) {
-            a.style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(h), scale: 1.0 });
+    let pattern = |d: &Dictionary| d.get(b"Pattern").ok().and_then(|o| o.as_stream().ok()).and_then(|s| hatch_back(s, pattern_name(d).unwrap_or_default(), m));
+    if a.hatchable() && pattern_name(now).is_some() {
+        let new = pattern(now);
+        if pattern_name(was) != pattern_name(now) || !same_hatch(pattern(was).as_ref(), new.as_ref()) {
+            if let Some(h) = new {
+                a.style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(h), scale: 1.0 });
+            }
         }
     }
 
@@ -936,6 +949,8 @@ struct Rd {
 /// `revise` for a note: its words and their formatting, size, color,
 /// alignment, box, and a callout's tip and other leaders.
 fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_rect: impl Fn([f32; 4]) -> egui::Rect, rd: Rd) {
+    // A callout with its anchor in its box as exported: its `/CL` is its first other leader, `/CLEx` the rest.
+    let hidden = matches!(&a.kind, Kind::Callout { anchor, leaders, .. } if !leaders.is_empty() && a.text_box().is_some_and(|b| b.contains(*anchor)));
     let rich = |d: &Dictionary| d.get(b"RC").ok().and_then(text_of).and_then(|rc| rich_text_back(&rc));
     let (rich_was, rich_now) = (rich(was), rich(now));
     let plain = |d: &Dictionary| d.get(b"Contents").ok().and_then(|o| lopdf::decode_text_string(o).ok()).map(|t| t.replace("\r\n", "\n").replace('\r', "\n"));
@@ -1046,12 +1061,14 @@ fn revise_note(a: &mut Annot, was: &Dictionary, now: &Dictionary, k: f32, view_r
     };
     if let Kind::Callout { leaders, .. } = &mut a.kind {
         if differs(extra(was), extra(now), 0.05) {
-            *leaders = extra(now).unwrap_or_default().chunks_exact(2).map(|q| view_rect([q[0], q[1], q[0], q[1]]).min).collect();
+            let first = leaders.first().copied().filter(|_| hidden);
+            *leaders = first.into_iter().chain(extra(now).unwrap_or_default().chunks_exact(2).map(|q| view_rect([q[0], q[1], q[0], q[1]]).min)).collect();
         }
     }
-    if let Kind::Callout { anchor, .. } = &mut a.kind {
+    if let Kind::Callout { anchor, leaders, .. } = &mut a.kind {
         if differs(nums(was, "CL"), nums(now, "CL"), 0.05) {
             match nums(now, "CL").filter(|cl| cl.len() >= 4) {
+                Some(cl) if hidden && !leaders.is_empty() => leaders[0] = view_rect([cl[0], cl[1], cl[0], cl[1]]).min,
                 Some(cl) => *anchor = view_rect([cl[0], cl[1], cl[0], cl[1]]).min,
                 // Its leader taken away: a callout pointing into its own box shows none.
                 None => *anchor = middle.unwrap_or(*anchor),
@@ -1104,18 +1121,31 @@ fn inner_rect(d: &Dictionary, at: &[f32], legacy: bool) -> [f32; 4] {
 
 /// Whether `d`, an annotation from a format 0 export, still has `/RD` as
 /// Greenline wrote it (rather than as Revu writes it, once edited there): for
-/// a callout, the order that puts its leader's end (`/CL`) on its box's edge;
-/// for others, `unchanged` (theirs are alike on all sides but for a note
-/// whose box is set taller).
+/// a callout, the order that puts its leader's end (`/CL`) at the middle of a
+/// side of its box, where Greenline and Revu both start it (format 0's, when
+/// both do: then the two boxes are one); for others, `unchanged` (theirs are
+/// alike on all sides but for a note whose box is set taller).
 fn legacy_rd(d: &Dictionary, unchanged: bool) -> bool {
     let (Some(cl), Some(at)) = (nums(d, "CL").filter(|cl| cl.len() >= 6), nums(d, "Rect").filter(|r| r.len() == 4)) else { return unchanged };
-    let (x, y) = (cl[cl.len() - 2], cl[cl.len() - 1]);
-    // How far the point is from the box's edge.
+    let p = egui::pos2(cl[cl.len() - 2], cl[cl.len() - 1]);
+    // How far the point is from the nearest middle of a side of the box.
     let off = |r: [f32; 4]| {
-        let (dx, dy) = ((r[0] - x).max(x - r[2]), (r[1] - y).max(y - r[3]));
-        if dx > 0.0 || dy > 0.0 { dx.max(0.0).hypot(dy.max(0.0)) } else { (-dx).min(-dy) }
+        let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+        [(r[0], cy), (r[2], cy), (cx, r[1]), (cx, r[3])].into_iter().map(|(x, y)| (p - egui::pos2(x, y)).length()).fold(f32::INFINITY, f32::min)
     };
-    off(inner_rect(d, &at, true)) < off(inner_rect(d, &at, false))
+    off(inner_rect(d, &at, true)) <= off(inner_rect(d, &at, false)) + 0.05
+}
+
+/// Whether two hatches read back (`hatch_back`) draw alike: tile, width, lines and dots.
+fn same_hatch(a: Option<&crate::patterns::Hatch>, b: Option<&crate::patterns::Hatch>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return a.is_none() && b.is_none() };
+    let near = |p: Pos2, q: Pos2| (p - q).length() < 0.002;
+    (a.tile - b.tile).length() < 0.05
+        && (a.line_width - b.line_width).abs() < 0.01
+        && a.lines.len() == b.lines.len()
+        && a.lines.iter().zip(&b.lines).all(|([p, q], [r, s])| near(*p, *r) && near(*q, *s))
+        && a.dots.len() == b.dots.len()
+        && a.dots.iter().zip(&b.dots).all(|((p, d), (q, e))| near(*p, *q) && (d - e).abs() < 0.01)
 }
 
 /// A hatch from a tiling pattern (`/Pattern`, as Revu keeps one, or as
@@ -1836,6 +1866,51 @@ mod tests {
         assert!((pos - pos2(393.08, 323.83)).length() < 0.01 && (anchor - pos2(342.09, 413.98)).length() < 0.01, "{pos:?} {anchor:?}");
     }
 
+    /// 2.3.0-rc.1's annotations as it placed them: a callout whose box's
+    /// insets read alike both ways stays put, and a line's rectangle is as
+    /// big as rc.1 made it (its arrowheads were smaller), so one moved by
+    /// its rectangle alone goes along.
+    #[test]
+    fn rc1_annotations_stay_as_written() {
+        let m = sheet();
+        let on = On { m: &m, rotate: 0, scales: &[], format: 0 };
+        let mut a = annot(Kind::Callout { anchor: pos2(300.0, 110.0), pos: pos2(100.0, 100.0), box_w: 100.0, text: "Lap".into(), size: 10.0, leaders: vec![] });
+        a.width = 1.0;
+        let was = exported(&a, &on).unwrap();
+        let mut b = a.clone();
+        revise(&mut b, &was, &was, &m, egui::Vec2::ZERO, 0);
+        assert!(matches!(b.kind, Kind::Callout { pos, .. } if (pos - pos2(100.0, 100.0)).length() < 0.01), "{:?}", b.kind);
+
+        let line = annot(Kind::Line { a: pos2(100.0, 100.0), b: pos2(200.0, 100.0) });
+        let r = nums(&exported(&line, &on).unwrap(), "Rect").unwrap();
+        assert_eq!((r[2] - r[0], r[3] - r[1]), (138.0, 38.0));
+        let mut now = exported(&line, &on).unwrap();
+        now.set("Rect", reals(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
+        let mut b = line.clone();
+        revise(&mut b, &exported(&line, &on).unwrap(), &now, &m, egui::vec2(20.0, 0.0), 0);
+        assert!(matches!(b.kind, Kind::Line { a, .. } if (a - pos2(120.0, 100.0)).length() < 0.01), "{:?}", b.kind);
+    }
+
+    /// A callout whose box covers its own tip still shows its other leaders:
+    /// the first of them is its `/CL`, and comes back as that leader.
+    #[test]
+    fn a_covered_tip_leaves_the_other_leaders() {
+        let m = sheet();
+        let on = On { m: &m, rotate: 0, scales: &[], format: FORMAT };
+        let a = annot(Kind::Callout { anchor: pos2(120.0, 110.0), pos: pos2(100.0, 100.0), box_w: 100.0, text: "Lap".into(), size: 10.0, leaders: vec![pos2(300.0, 200.0), pos2(320.0, 260.0)] });
+        let was = exported(&a, &on).unwrap();
+        assert_eq!(nums(&was, "CL").unwrap()[..2], [300.0, 592.0]);
+        assert_eq!(nums(&was, "CLEx").unwrap(), [320.0, 532.0]);
+        let mut now = was.clone();
+        let mut cl = nums(&was, "CL").unwrap();
+        cl[..2].copy_from_slice(&[310.0, 582.0]);
+        now.set("CL", reals(&cl));
+        let mut b = a.clone();
+        revise(&mut b, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
+        let Kind::Callout { anchor, leaders, .. } = &b.kind else { unreachable!() };
+        assert_eq!((*anchor, leaders.as_slice()), (pos2(120.0, 110.0), [pos2(310.0, 210.0), pos2(320.0, 260.0)].as_slice()));
+    }
+
     /// What Revu 21 keeps that 2.3.0-rc.1 didn't write: a fill's opacity, a
     /// hatch, text set lower in its box, a callout's other leaders, and a
     /// highlight it can move. Written, then edited as Revu writes them.
@@ -1917,6 +1992,12 @@ mod tests {
         let h = b.style.hatch.unwrap();
         assert_eq!((h.pattern.name.as_str(), h.pattern.tile, h.pattern.lines.len(), h.pattern.line_width), ("Vertical", egui::vec2(18.0, 18.0), 2, 1.0));
         assert!(h.pattern.lines.iter().all(|[p, q]| (p.x - q.x).abs() < 0.001 && [0.25, 0.75].iter().any(|x| (p.x - x).abs() < 0.001)), "{:?}", h.pattern.lines);
+        // Drawn bigger there under the same name: taken in.
+        let mut bigger = rect.clone();
+        bigger.style.hatch = Some(crate::patterns::HatchFill { pattern: Arc::new(diagonal.clone()), scale: 3.0 });
+        let big = exported(&bigger, &on).unwrap();
+        let (_, b) = edit(&rect, &|d| d.set("Pattern", big.get(b"Pattern").unwrap().clone()));
+        assert!((b.style.hatch.unwrap().pattern.tile - diagonal.tile * 3.0).length() < 0.01);
         // Taken away there (Revu does as it reshapes one it doesn't know): kept.
         let (_, b) = edit(&rect, &|d| {
             d.remove(b"Pattern");

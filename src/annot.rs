@@ -789,14 +789,26 @@ impl Annot {
     }
 
     fn bounds_uncached(&self) -> Rect {
-        let b = self.shape_bounds();
+        self.bounds_reaching(arrow_len)
+    }
+
+    /// Its bounds as 2.3.0-rc.1 had them, before arrowheads took Revu's
+    /// proportions: what that version's editable exports placed each
+    /// annotation's rectangle by (`native::bounds`).
+    pub fn bounds_as_rc1(&self) -> Rect {
+        self.bounds_reaching(head_room)
+    }
+
+    /// Its bounds with its line's ends reaching `reach` (of the width) from their tips.
+    fn bounds_reaching(&self, reach: fn(f32) -> f32) -> Rect {
+        let b = self.shape_bounds(reach);
         match self.style.line.as_deref().filter(|_| self.takes_line_type()) {
             Some(lt) => b.expand(lt.reach(self.width)),
             None => b,
         }
     }
 
-    fn shape_bounds(&self) -> Rect {
+    fn shape_bounds(&self, arrow_len: fn(f32) -> f32) -> Rect {
         let w = self.width.max(1.0);
         match &self.kind {
             // The leaders lie between box, anchor and extra tips; each arrowhead spreads up to arrow_len around its tip.

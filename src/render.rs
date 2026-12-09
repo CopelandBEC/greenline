@@ -2314,7 +2314,9 @@ pub(crate) mod tests {
         let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
         let m = ViewToUser::for_page(&page).unwrap();
         let mut stamp = page.annotations_mut().create_stamp_annotation().unwrap();
-        stamp.set_bounds(stamp_bounds(&callout, &m)).unwrap();
+        // Its rectangle as 2.2 placed it (its arrowheads smaller then).
+        let [l, bt, r, t] = m.rect(callout.bounds_as_rc1().expand(callout.width + 2.0));
+        stamp.set_bounds(PdfRect::new(PdfPoints::new(bt), PdfPoints::new(l), PdfPoints::new(t), PdfPoints::new(r))).unwrap();
         let mut fonts = TextFonts::for_doc(&mut doc);
         let empty = HashMap::new();
         let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
