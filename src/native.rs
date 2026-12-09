@@ -551,7 +551,9 @@ pub fn fence_file(src: &Path, out: &Path, pages: &[usize]) -> anyhow::Result<()>
 /// object; character and word spacing, leading, rise) nor a dash pattern. A
 /// stream between the two sets those back to their defaults, so the markups
 /// draw as on screen and in an annotation's appearance. (Wrapping the page's
-/// own content in `q` … `Q` instead would undo its transform twice.)
+/// own content in `q` … `Q` instead would undo its transform twice.) Only text
+/// state and dashes: a clip the page leaves outside `q` … `Q` still clips them.
+/// `pages` must be pages PDFium added objects to (its stream is then the last).
 const FRESH: &[u8] = b"\n0 Tc 0 Tw 100 Tz 0 TL 0 Ts [] 0 d\n";
 
 type PageIds = std::collections::BTreeMap<u32, ObjectId>;

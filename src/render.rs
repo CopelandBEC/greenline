@@ -1205,9 +1205,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
-        if on_page.clone().any(|(i, _)| mode == ExportMode::Flatten || flat(i)) {
-            burned_into.push(pi);
-        }
+        let objects_before = page.objects().len();
         for (i, a) in on_page.clone().filter(|(i, _)| flat(*i)).chain(on_page.filter(|(i, _)| !flat(*i))) {
             match mode {
                 _ if flat(i) => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
@@ -1240,6 +1238,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                     }
                 }
             }
+        }
+        // Only a page given objects gets a stream of PDFium's after its own (a markup
+        // that draws nothing adds none, and the reset would land in the page's own).
+        if page.objects().len() > objects_before {
+            burned_into.push(pi);
         }
         page.regenerate_content()?;
     }
@@ -1637,6 +1640,27 @@ pub(crate) mod tests {
             doc.trailer.set("Root", catalog);
             doc.save(&src).unwrap();
         }
+        // A page whose text runs across two streams, and a markup that draws nothing:
+        // no stream is added after the page's, so nothing goes between its own two.
+        let split = dir.join("split.pdf");
+        {
+            use lopdf::{dictionary, Object, Stream};
+            let mut doc = lopdf::Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+            let one = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 24 Tf 200 Tz 1 0 0 1 20 260 Tm (One) Tj".to_vec()));
+            let two = doc.add_object(Stream::new(dictionary! {}, b" (Two) Tj ET".to_vec()));
+            let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()], "Contents" => vec![one.into(), two.into()], "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+            let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog);
+            doc.save(&split).unwrap();
+        }
+        let dot = annot(0, Kind::Pen { pts: vec![pos2(50.0, 50.0)] });
+        export(pdfium, &split, None, &dir.join("split-out.pdf"), &[dot], &HashMap::new(), ExportMode::Flatten, "Test", &[]).unwrap();
+        let lo = lopdf::Document::load(dir.join("split-out.pdf")).unwrap();
+        let content = lo.get_page_content(lo.get_pages()[&1]);
+        assert!(!content.windows(6).any(|w| w == b"100 Tz"), "the page's own text left as it was");
         // A note in a box 160 points wide, its words wrapped to fit.
         let mut note = annot(0, Kind::Text { pos: pos2(100.0, 120.0), box_w: 160.0, text: "these words should stay inside their box".into(), size: 12.0 });
         note.wrap_w = Some(160.0);
