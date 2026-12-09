@@ -31,6 +31,10 @@ const FOUND: Color32 = Color32::from_rgb(255, 190, 0);
 /// Thumbnails kept at most.
 const MAX_THUMBS: usize = 400;
 const SCROLL_SPEED: f32 = 1.8;
+/// The least share of split screen either pane is given.
+const SPLIT_MIN: f32 = 0.15;
+/// How far either side of the line between split screen's panes it can be taken to drag.
+const SPLIT_GRIP: f32 = 4.0;
 /// Scroll acceleration: after SCROLL_ACCEL_DELAY s of continuous scrolling in one
 /// direction, speed ramps up by SCROLL_ACCEL_RATE x/s to at most SCROLL_ACCEL_MAX x.
 const SCROLL_ACCEL_DELAY: f64 = 0.35;
@@ -765,6 +769,11 @@ pub struct App {
     other: Option<Pane>,
     /// Whether the shown (active) pane is the left one.
     active_left: bool,
+    /// Split screen: the left pane's share of the width.
+    split: f32,
+    /// The pane (`true`: the left) the wheel was last turned over, while its
+    /// smoothed scroll plays out; `None` elsewhere, or once it has.
+    wheel_on: Option<bool>,
     /// Painting the other pane (with its state swapped in): no gestures or previews.
     inactive: bool,
     /// Saves asked for so far, and by markups file the number of its latest: only that one's outcome counts.
@@ -957,6 +966,8 @@ impl App {
             next_view_id: 1,
             other: None,
             active_left: true,
+            split: 0.5,
+            wheel_on: None,
             inactive: false,
             save_seq: 0,
             save_seqs: HashMap::new(),
@@ -2999,10 +3010,127 @@ impl App {
         }
     }
 
+    /// Split screen's two panes, side by side (or the one view), in `ui`.
+    fn panes(&mut self, ui: &mut Ui, now: f64) {
+        let ctx = ui.ctx().clone();
+        let full = ui.max_rect();
+        // A turn of the wheel scrolls the pane it was turned over, until its smoothed scroll
+        // has played out, wherever the pointer goes meanwhile (on to the other pane, say).
+        let (wheel, scrolling) = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })), i.smooth_scroll_delta != Vec2::ZERO));
+        if wheel || !scrolling {
+            self.wheel_on = None;
+        }
+        // Split screen: each pane's document named over it, and a button to swap them.
+        let mid = self.split_x(full);
+        let full = if self.other.is_some() {
+            let bar = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 22.0));
+            self.split_bar(ui, bar, mid);
+            Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max)
+        } else {
+            full
+        };
+        // Split screen: the active pane and the other, each with an id by its side.
+        let (left, right) = if self.other.is_some() {
+            (Rect::from_min_max(full.min, pos2(mid - 1.0, full.max.y)), Some(Rect::from_min_max(pos2(mid + 1.0, full.min.y), full.max)))
+        } else {
+            (full, None)
+        };
+        // A tab dropped on a pane: that pane shows it.
+        if let Some((i, at)) = self.tab_to_pane.take() {
+            if let Some(right) = right {
+                let other_rect = if self.active_left { right } else { left };
+                self.drop_tab_on_pane(i, other_rect.contains(at));
+            }
+        }
+        let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
+        // Where each pane takes the pointer: not on the divider's grip between them.
+        let grip = |r: Rect| if right.is_none() { r } else if r.max.x <= mid { r.with_max_x(mid - SPLIT_GRIP) } else { r.with_min_x(mid + SPLIT_GRIP) };
+        // A press in the other pane makes it the active one. Scrolling or zooming over it
+        // moves its view and leaves it as it is (passing over it on the way to the sidebar,
+        // say, changes nothing).
+        if let Some(right) = right {
+            let other_rect = if self.active_left { right } else { left };
+            let r = ui.interact(grip(other_rect), pane_id(!self.active_left), Sense::click_and_drag());
+            if wheel && r.hovered() {
+                self.wheel_on = Some(!self.active_left);
+            }
+            if r.is_pointer_button_down_on() && matches!(self.drag, Drag::None | Drag::Ignore) {
+                self.activate_other();
+            } else {
+                let (scroll, zoom, hover, now) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.time));
+                if zoom != 1.0 && r.hovered() {
+                    if let Some(h) = hover {
+                        self.with_other(|o| o.zoom_at(zoom, h));
+                    }
+                } else if scroll != Vec2::ZERO && self.wheel_on == Some(!self.active_left) {
+                    self.with_other(|o| o.scroll_by(scroll, now));
+                }
+            }
+        }
+        let rect = if self.active_left { left } else { right.unwrap_or(full) };
+        if rect != self.canvas {
+            self.canvas = rect;
+        }
+        if self.fit_pending && !self.pages.is_empty() && rect.width() > 50.0 {
+            self.fit_pending = false;
+            self.fit_width();
+        }
+        let resp = ui.interact(grip(rect), pane_id(self.active_left), Sense::click_and_drag());
+        if wheel && resp.hovered() {
+            self.wheel_on = Some(self.active_left);
+        }
+        self.shortcuts(&ctx);
+        self.canvas_input(ui, &resp);
+        self.markup_menu(&resp);
+        self.clamp_offset();
+        if self.zoom != self.view_key.0 {
+            self.last_view_change = now;
+        }
+        self.view_key = (self.zoom, self.offset);
+        self.paint(ui);
+        if self.pages.is_empty() {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.status, FontId::proportional(18.0), ui.visuals().text_color());
+            // Where to start, for someone new.
+            let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 shortcuts   ·   Panels ⏷ ▸ Tool panel for buttons";
+            ui.painter().text(rect.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, more, FontId::proportional(13.0), ui.visuals().weak_text_color());
+        }
+        if let Some(right) = right {
+            let other_rect = if self.active_left { right } else { left };
+            self.paint_other(ui, other_rect, now);
+            // The active pane outlined, so it's clear where keys and tools go.
+            let accent = crate::theme::accent(ui.visuals());
+            ui.painter().rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            self.split_divider(ui, full, mid);
+        }
+        // Over the pages too: the bars and panes sit a little above the canvas.
+        crate::theme::canvas_inset(ui.painter(), full, ui.visuals());
+    }
+
+    /// Where split screen divides `full` (the left pane's share, `split`, kept
+    /// between 15% and 85% so neither pane goes).
+    fn split_x(&self, full: Rect) -> f32 {
+        (full.min.x + full.width() * self.split.clamp(SPLIT_MIN, 1.0 - SPLIT_MIN)).round()
+    }
+
+    /// The line between split screen's panes: dragged, it gives one more room;
+    /// double-clicked, they're even again.
+    fn split_divider(&mut self, ui: &mut Ui, full: Rect, mid: f32) {
+        let grip = Rect::from_x_y_ranges(mid - SPLIT_GRIP..=mid + SPLIT_GRIP, full.y_range());
+        let r = ui.interact(grip, egui::Id::new("greenline-split-divider"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Drag to give one side more room · double-click to split evenly");
+        if r.double_clicked() {
+            self.split = 0.5;
+        } else if r.dragged() {
+            if let Some(p) = r.interact_pointer_pos() {
+                self.split = ((p.x - full.min.x) / full.width().max(1.0)).clamp(SPLIT_MIN, 1.0 - SPLIT_MIN);
+            }
+        }
+        let color = if r.hovered() || r.dragged() { crate::theme::accent(ui.visuals()) } else { ui.visuals().widgets.noninteractive.bg_stroke.color };
+        ui.painter().line_segment([pos2(mid, full.min.y), pos2(mid, full.max.y)], Stroke::new(if r.hovered() || r.dragged() { 3.0 } else { 2.0 }, color));
+    }
+
     /// The strip over a split screen: each pane's document by its left edge,
     /// and ⇄ between them to swap the two sides.
-    fn split_bar(&mut self, ui: &mut Ui, bar: Rect) {
-        let mid = bar.center().x.round();
+    fn split_bar(&mut self, ui: &mut Ui, bar: Rect, mid: f32) {
         let mine = self.file_name();
         let other = self.with_other(|a| a.file_name()).unwrap_or_default();
         let (left_name, right_name) = if self.active_left { (mine, other) } else { (other, mine) };
@@ -4930,6 +5058,16 @@ impl App {
         self.changed();
     }
 
+    /// Scrolls the view by a wheel's `scroll` (smoothed), faster as the turning goes on.
+    fn scroll_by(&mut self, scroll: Vec2, now: f64) {
+        let dir = if scroll.y.abs() >= scroll.x.abs() { scroll.y.signum() * 2.0 } else { scroll.x.signum() };
+        let (start, last, last_dir) = self.scroll_streak;
+        let start = if now - last > SCROLL_STREAK_GAP || dir != last_dir { now } else { start };
+        self.scroll_streak = (start, now, dir);
+        let boost = (1.0 + (now - start - SCROLL_ACCEL_DELAY).max(0.0) * SCROLL_ACCEL_RATE).min(SCROLL_ACCEL_MAX) as f32;
+        self.offset -= scroll * SCROLL_SPEED * boost / self.zoom;
+    }
+
     fn canvas_input(&mut self, ui: &Ui, resp: &egui::Response) {
         let ctx = ui.ctx().clone();
         let (hover, scroll, zoom_delta, space, press_origin, latest) = ctx.input(|i| {
@@ -4955,20 +5093,14 @@ impl App {
             }
         }
 
-        if resp.hovered() {
-            if zoom_delta != 1.0 {
-                if let Some(h) = hover {
-                    self.zoom_at(zoom_delta, h);
-                }
-            } else if scroll != Vec2::ZERO {
-                let now = ui.input(|i| i.time);
-                let dir = if scroll.y.abs() >= scroll.x.abs() { scroll.y.signum() * 2.0 } else { scroll.x.signum() };
-                let (start, last, last_dir) = self.scroll_streak;
-                let start = if now - last > SCROLL_STREAK_GAP || dir != last_dir { now } else { start };
-                self.scroll_streak = (start, now, dir);
-                let boost = (1.0 + (now - start - SCROLL_ACCEL_DELAY).max(0.0) * SCROLL_ACCEL_RATE).min(SCROLL_ACCEL_MAX) as f32;
-                self.offset -= scroll * SCROLL_SPEED * boost / self.zoom;
+        if resp.hovered() && zoom_delta != 1.0 {
+            if let Some(h) = hover {
+                self.zoom_at(zoom_delta, h);
             }
+        } else if scroll != Vec2::ZERO && self.wheel_on == Some(self.active_left) {
+            // Scrolled where the wheel was turned over this pane (not the sidebar's
+            // scroll still easing out as the pointer crosses it).
+            self.scroll_by(scroll, ui.input(|i| i.time));
         }
 
         if resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Secondary) {
@@ -5677,8 +5809,8 @@ impl App {
     /// and its flattened markups), for the clipboard.
     fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>) {
         let Some(w) = &self.worker else { return };
-        let flat: Vec<Annot> = self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect();
-        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat });
+        let (flat, flat_key) = (self.flat_on(page), self.flat_key(page));
+        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key });
         self.toast("Taking the snapshot…".into());
     }
 
@@ -9611,75 +9743,7 @@ impl eframe::App for App {
             self.shortcuts(&ctx);
             egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).fill(sheets)).show(ui, |ui| self.overview_grid(ui));
         } else {
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            let full = ui.max_rect();
-            // Split screen: each pane's document named over it, and a button to swap them.
-            let full = if self.other.is_some() {
-                let bar = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + 22.0));
-                self.split_bar(ui, bar);
-                Rect::from_min_max(pos2(full.min.x, bar.max.y), full.max)
-            } else {
-                full
-            };
-            // Split screen: the active pane and the other, each with an id by its side.
-            let (left, right) = if self.other.is_some() {
-                let mid = (full.center().x).round();
-                (Rect::from_min_max(full.min, pos2(mid - 1.0, full.max.y)), Some(Rect::from_min_max(pos2(mid + 1.0, full.min.y), full.max)))
-            } else {
-                (full, None)
-            };
-            // A tab dropped on a pane: that pane shows it.
-            if let Some((i, at)) = self.tab_to_pane.take() {
-                if let Some(right) = right {
-                    let other_rect = if self.active_left { right } else { left };
-                    self.drop_tab_on_pane(i, other_rect.contains(at));
-                }
-            }
-            let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
-            // Pointing into the other pane (a press, a scroll or a zoom) makes it the active one.
-            if let Some(right) = right {
-                let other_rect = if self.active_left { right } else { left };
-                let r = ui.interact(other_rect, pane_id(!self.active_left), Sense::click_and_drag());
-                let wheel = r.hovered() && ui.input(|i| i.smooth_scroll_delta != Vec2::ZERO || i.zoom_delta() != 1.0);
-                if (r.is_pointer_button_down_on() || wheel) && matches!(self.drag, Drag::None | Drag::Ignore) {
-                    self.activate_other();
-                }
-            }
-            let rect = if self.active_left { left } else { right.unwrap_or(full) };
-            if rect != self.canvas {
-                self.canvas = rect;
-            }
-            if self.fit_pending && !self.pages.is_empty() && rect.width() > 50.0 {
-                self.fit_pending = false;
-                self.fit_width();
-            }
-            let resp = ui.interact(rect, pane_id(self.active_left), Sense::click_and_drag());
-            self.shortcuts(&ctx);
-            self.canvas_input(ui, &resp);
-            self.markup_menu(&resp);
-            self.clamp_offset();
-            if self.zoom != self.view_key.0 {
-                self.last_view_change = now;
-            }
-            self.view_key = (self.zoom, self.offset);
-            self.paint(ui);
-            if self.pages.is_empty() {
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, &self.status, FontId::proportional(18.0), ui.visuals().text_color());
-                // Where to start, for someone new.
-                let more = "Ctrl+N a new document   ·   Ctrl+K find any command   ·   F1 shortcuts   ·   Panels ⏷ ▸ Tool panel for buttons";
-                ui.painter().text(rect.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, more, FontId::proportional(13.0), ui.visuals().weak_text_color());
-            }
-            if let Some(right) = right {
-                let other_rect = if self.active_left { right } else { left };
-                self.paint_other(ui, other_rect, now);
-                // The active pane outlined, so it's clear where keys and tools go.
-                let accent = crate::theme::accent(ui.visuals());
-                ui.painter().rect_stroke(rect.shrink(1.0), 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
-                ui.painter().line_segment([pos2(full.center().x.round(), full.min.y), pos2(full.center().x.round(), full.max.y)], Stroke::new(2.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
-            }
-            // Over the pages too: the bars and panes sit a little above the canvas.
-            crate::theme::canvas_inset(ui.painter(), full, ui.visuals());
-        });
+        egui::CentralPanel::no_frame().show(ui, |ui| self.panes(ui, now));
         }
         self.text_editor(&ctx);
         self.dim_editor(&ctx);
@@ -11583,6 +11647,92 @@ mod tests {
     }
 
     /// A page opened in split view: the other pane shows it, this one stays put.
+    /// Carmen: scrolling the page thumbnails, then crossing the inactive pane on the
+    /// way back, made that pane the active one. Only a press does now; the wheel
+    /// turned over a pane scrolls that pane (the inactive one too) and no other.
+    /// And the divider drags to give one side more room.
+    #[test]
+    fn only_a_press_makes_a_pane_active_and_the_divider_moves() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0); 6]);
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.toggle_split();
+        app.activate_other();
+        assert!(!app.active_left, "the right pane is the active one");
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut t = 0.0;
+        // The panes take the window but a 150-point strip on the left (the sidebar).
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            t += 1.0 / 60.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1350.0, 900.0))), time: Some(t), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let r = Rect::from_min_max(pos2(150.0, 0.0), pos2(1350.0, 900.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| app.panes(ui, t));
+            })
+            .textures_delta
+            .clear();
+        };
+        let at = |x: f32, y: f32| egui::Event::PointerMoved(pos2(x, y));
+        let wheel = |p: Pos2| vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move }];
+        let other_offset = |app: &mut App| app.with_other(|o| o.offset).unwrap();
+        frame(&mut app, vec![at(900.0, 400.0)]);
+        frame(&mut app, vec![]);
+        let (mine, theirs) = (app.offset, other_offset(&mut app));
+        // The wheel over the sidebar, then across the left (inactive) pane while it eases out.
+        frame(&mut app, wheel(pos2(60.0, 400.0)));
+        for _ in 0..20 {
+            frame(&mut app, vec![at(400.0, 400.0)]);
+        }
+        assert!(!app.active_left, "passing over it changed nothing");
+        assert_eq!((app.offset, other_offset(&mut app)), (mine, theirs), "neither pane scrolled");
+        // The wheel over the inactive pane scrolls it, and it stays inactive.
+        frame(&mut app, wheel(pos2(400.0, 400.0)));
+        for _ in 0..20 {
+            frame(&mut app, vec![at(900.0, 400.0)]);
+        }
+        assert!(!app.active_left);
+        assert_eq!(app.offset, mine, "the active pane stays put");
+        assert!(other_offset(&mut app).y > theirs.y, "the pane it was turned over scrolled");
+        // Over the active pane: that one scrolls.
+        frame(&mut app, wheel(pos2(900.0, 400.0)));
+        for _ in 0..20 {
+            frame(&mut app, vec![]);
+        }
+        assert!(app.offset.y > mine.y);
+        // A press makes the left pane the active one.
+        let press = |p: Pos2, pressed: bool| egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![at(400.0, 400.0), press(pos2(400.0, 400.0), true)]);
+        frame(&mut app, vec![press(pos2(400.0, 400.0), false)]);
+        assert!(app.active_left);
+        // The divider (at 750, the middle) taken just right of it, in the right pane's
+        // edge, and dragged to 450: the left pane has a quarter.
+        frame(&mut app, vec![at(753.0, 400.0)]);
+        frame(&mut app, vec![press(pos2(753.0, 400.0), true)]);
+        for x in [700.0, 600.0, 450.0] {
+            frame(&mut app, vec![at(x, 400.0)]);
+        }
+        frame(&mut app, vec![press(pos2(450.0, 400.0), false)]);
+        assert!((app.split - 0.25).abs() < 0.01, "{}", app.split);
+        assert!(app.active_left, "dragging the divider picks no pane");
+        assert!((app.canvas.max.x - 449.0).abs() < 1.5, "{:?}", app.canvas);
+        // Never past 15%; a double-click evens them again.
+        frame(&mut app, vec![at(450.0, 400.0)]);
+        frame(&mut app, vec![press(pos2(450.0, 400.0), true)]);
+        frame(&mut app, vec![at(160.0, 400.0)]);
+        frame(&mut app, vec![press(pos2(160.0, 400.0), false)]);
+        assert!((app.split - SPLIT_MIN).abs() < 0.001);
+        let x = app.split_x(Rect::from_min_max(pos2(150.0, 22.0), pos2(1350.0, 900.0)));
+        // (A second's pause first: clicks before would make it a triple click.)
+        for _ in 0..60 {
+            frame(&mut app, vec![at(x, 400.0)]);
+        }
+        for _ in 0..2 {
+            frame(&mut app, vec![press(pos2(x, 400.0), true)]);
+            frame(&mut app, vec![press(pos2(x, 400.0), false)]);
+        }
+        assert_eq!(app.split, 0.5);
+    }
+
     #[test]
     fn a_page_opens_in_split_view() {
         let mut app = app();

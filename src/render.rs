@@ -62,7 +62,7 @@ pub enum Req {
     /// A picture of the region inside `outline` (view points) of page `page`, at
     /// `scale` px/pt: the sheet with `flat` (its flattened markups and erased
     /// areas) burned in, without the PDF's own comments; outside the outline clear.
-    Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot> },
+    Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot>, flat_key: u64 },
     /// Write a smaller copy of `src` (its pages arranged as `layout`) to `out` (`shrink`).
     Shrink { src: PathBuf, layout: Option<Layout>, fields: crate::forms::Values, out: PathBuf, dpi: f32 },
     /// Find `query` on `pages` in turn, for search `id`. The worker searches one
@@ -401,9 +401,19 @@ fn run(
                 sources.remove(&generation);
                 continue;
             }
-            Req::Snapshot { generation, page, outline, scale, flat } => {
+            Req::Snapshot { generation, page, outline, scale, flat, flat_key } => {
                 let Some(d) = docs.get(&generation) else { continue };
-                Resp::Snapshot(snapshot(pdfium, d, page, &outline, scale, &flat).map_err(|e| e.to_string()))
+                // The page as the canvas draws it (the same one, kept, when its renders made it).
+                let p = if flat.is_empty() {
+                    loaded.get(d, generation, page)
+                } else {
+                    let open = || -> anyhow::Result<(PdfDocument, usize)> {
+                        let (held, layout) = sources.get(&generation).ok_or_else(|| anyhow::anyhow!("not open"))?;
+                        Ok((crate::pages::open_page(pdfium, held, layout.as_ref(), page)?, page))
+                    };
+                    flat_pages.get(open, (generation, page, flat_key), &flat)
+                };
+                Resp::Snapshot(p.and_then(|p| snapshot(p, &outline, scale)).map_err(|e| e.to_string()))
             }
             Req::Create { path, size, pages } => Resp::Created(create_blank(pdfium, &path, size, pages).map(|_| path).map_err(|e| e.to_string())),
             Req::Shrink { src, layout, fields, out, dpi } => Resp::Shrunk(shrink_with(pdfium, &src, layout.as_ref(), &fields, &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),
@@ -466,29 +476,15 @@ fn next_request(queue: &mut VecDeque<Req>, keep: &Mutex<Keep>, thumb_turn: &mut 
     }
 }
 
-/// The region inside `outline` (view points) of page `page` of `doc` at `scale`
-/// px/pt, with the flattened markups `flat` burned in on a copy of the page
-/// (the document shown isn't touched), without the PDF's own comments; pixels
+/// The region inside `outline` (view points) of `p` at `scale` px/pt, as the
+/// canvas shows it: the page the worker draws (with its flattened markups when
+/// there are any, `page_with_flat`) and the PDF's own comments over it, as
+/// drawn by another program (a Revu markup is part of what's seen). Pixels
 /// outside the outline are clear. Also its size in points.
-pub fn snapshot(pdfium: &Pdfium, doc: &PdfDocument, page: usize, outline: &[Pos2], scale: f32, flat: &[Annot]) -> anyhow::Result<(egui::ColorImage, Vec2)> {
+pub fn snapshot(p: &PdfPage, outline: &[Pos2], scale: f32) -> anyhow::Result<(egui::ColorImage, Vec2)> {
     if outline.len() < 3 {
         anyhow::bail!("a snapshot needs at least three corners");
     }
-    let mut copy = pdfium.create_new_pdf()?;
-    copy.pages_mut().copy_page_from_document(doc, page as PdfPageIndex, 0)?;
-    let images = load_images(flat)?;
-    {
-        let mut fonts = TextFonts::for_doc(&mut copy);
-        let mut images = Images { src: &images, scaled: HashMap::new(), opaque: HashMap::new() };
-        let mut p = copy.pages().get(0)?;
-        p.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
-        let m = ViewToUser::for_page(&p)?;
-        for a in flat {
-            emit_prims(&mut copy, p.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?;
-        }
-        p.regenerate_content()?;
-    }
-    let p = copy.pages().get(0)?;
     let sheet = Rect::from_min_size(Pos2::ZERO, vec2(p.width().value, p.height().value));
     let bounds = outline.iter().fold(Rect::NOTHING, |r, q| r.union(Rect::from_min_max(*q, *q))).intersect(sheet);
     if !bounds.is_positive() {
@@ -498,12 +494,7 @@ pub fn snapshot(pdfium: &Pdfium, doc: &PdfDocument, page: usize, outline: &[Pos2
     let scale = scale.min(4000.0 / bounds.width().max(bounds.height()));
     let origin = [(bounds.min.x * scale).floor() as i32, (bounds.min.y * scale).floor() as i32];
     let size = [((bounds.max.x * scale).ceil() as i32 - origin[0]).max(1) as usize, ((bounds.max.y * scale).ceil() as i32 - origin[1]).max(1) as usize];
-    let full_w = (p.width().value * scale).round().max(1.0) as Pixels;
-    let full_h = (p.height().value * scale).round().max(1.0) as Pixels;
-    let cfg = PdfRenderConfig::new().set_fixed_size(full_w, full_h).set_origin(-origin[0] as Pixels, -origin[1] as Pixels).set_reverse_byte_order(true).render_annotations(false);
-    let mut bmp = PdfBitmap::empty(size[0] as Pixels, size[1] as Pixels, PdfBitmapFormat::BGRA)?;
-    p.render_into_bitmap_with_config(&mut bmp, &cfg)?;
-    let mut image = opaque_image(&bmp.as_raw_bytes(), size);
+    let mut image = render_page_region(p, scale, origin, size)?;
     // Outside the outline: clear (each pixel by its middle, even-odd).
     let pts: Vec<Pos2> = outline.iter().map(|q| pos2(q.x * scale - origin[0] as f32, q.y * scale - origin[1] as f32)).collect();
     for y in 0..size[1] {
@@ -3267,23 +3258,44 @@ pub(crate) mod tests {
         assert_eq!(thumb_size(vec2(2592.0, 1728.0)).1, [420, 280]);
     }
 
-    /// A snapshot is the sheet with its flattened markups (erasing included),
-    /// clear outside its outline, and never touches the document shown.
+    /// A snapshot is the sheet with its flattened markups (erasing included) and
+    /// the PDF's own comments (a Revu markup is part of what's seen), clear outside
+    /// its outline, and never touches the document shown.
     #[test]
-    fn snapshots_take_the_sheet_and_its_flattened_markups() {
+    fn snapshots_take_the_sheet_its_flattened_markups_and_its_comments() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
-        let mut doc = pdfium.create_new_pdf().unwrap();
-        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(200.0), PdfPoints::new(100.0))).unwrap();
         let mk = |kind: Kind, style: crate::annot::Style| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style };
-        let flat = crate::annot::Style { flat: true, ..Default::default() };
+        let filled = |r: Rect| {
+            let mut a = mk(Kind::Rect { rect: r }, crate::annot::Style { flat: true, ..Default::default() });
+            a.style.fill = Some(crate::annot::Fill { color: [0, 0, 0], alpha: 255 });
+            a
+        };
+        // Another program's comment on the right half: a filled black box drawn in an annotation.
+        let bytes = {
+            let mut doc = pdfium.create_new_pdf().unwrap();
+            let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(200.0), PdfPoints::new(100.0))).unwrap();
+            let m = ViewToUser::for_page(&page).unwrap();
+            let comment = filled(Rect::from_min_max(pos2(120.0, 20.0), pos2(180.0, 80.0)));
+            let mut stamp = page.annotations_mut().create_stamp_annotation().unwrap();
+            stamp.set_bounds(stamp_bounds(&comment, &m)).unwrap();
+            let mut fonts = TextFonts::for_doc(&mut doc);
+            let empty = HashMap::new();
+            let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
+            emit_prims(&mut doc, stamp.objects_mut(), &m, comment.prims(), &mut fonts, &mut images).unwrap();
+            drop(page);
+            doc.save_to_bytes().unwrap()
+        };
+        let doc = pdfium.load_pdf_from_byte_slice(&bytes, None).unwrap();
         // A filled black box on the left, flattened; half of it erased.
-        let mut boxed = mk(Kind::Rect { rect: Rect::from_min_max(pos2(10.0, 10.0), pos2(90.0, 90.0)) }, flat.clone());
-        boxed.style.fill = Some(crate::annot::Fill { color: [0, 0, 0], alpha: 255 });
+        let boxed = filled(Rect::from_min_max(pos2(10.0, 10.0), pos2(90.0, 90.0)));
         let erase = mk(Kind::Poly { pts: crate::annot::rect_pts(Rect::from_min_max(pos2(50.0, 0.0), pos2(100.0, 100.0))), closed: true }, crate::annot::Style { flat: true, erase: true, ..Default::default() });
+        // Drawn on the document opened again, as the worker does.
+        let again = pdfium.load_pdf_from_byte_slice(&bytes, None).unwrap();
+        let flat = page_with_flat((again, 0), &[boxed, erase]).unwrap();
         // A triangle over the left half of the page.
         let outline = [pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(0.0, 100.0)];
-        let (img, size) = snapshot(pdfium, &doc, 0, &outline, 1.0, &[boxed, erase]).unwrap();
+        let (img, size) = snapshot(&flat.page, &outline, 1.0).unwrap();
         assert_eq!(img.size, [100, 100]);
         assert!((size - vec2(100.0, 100.0)).length() < 0.01);
         let px = |x: usize, y: usize| img.pixels[y * 100 + x];
@@ -3291,8 +3303,16 @@ pub(crate) mod tests {
         assert_eq!(px(60, 20), egui::Color32::WHITE, "erased");
         assert_eq!(px(5, 5).a(), 255, "inside the outline");
         assert_eq!(px(90, 90), egui::Color32::TRANSPARENT, "outside the outline");
+        // The comment is in a snapshot of its half, with flattened markups on the page or without.
+        let right = [pos2(100.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(100.0, 100.0)];
+        let page = doc.pages().get(0).unwrap();
+        for p in [&flat.page, &page] {
+            let (img, _) = snapshot(p, &right, 1.0).unwrap();
+            assert_eq!(img.pixels[50 * 100 + 50], egui::Color32::BLACK, "the comment");
+            assert_eq!(img.pixels[50 * 100 + 5], egui::Color32::WHITE, "the sheet beside it");
+        }
         // The document itself has nothing added.
-        assert_eq!(doc.pages().get(0).unwrap().objects().len(), 0);
+        assert_eq!(page.objects().len(), 0);
     }
 
     /// A search takes turns with thumbnails, behind base renders; a stale one is dropped.
