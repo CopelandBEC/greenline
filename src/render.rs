@@ -1191,6 +1191,8 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     let mut pages: Vec<usize> = annots.iter().map(|a| a.page).collect();
     pages.sort();
     pages.dedup();
+    // Pages markups are burned into (`native::fence`).
+    let mut burned_into = Vec::new();
     for pi in pages {
         if pi >= n as usize {
             continue;
@@ -1203,6 +1205,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
+        let objects_before = page.objects().len();
         for (i, a) in on_page.clone().filter(|(i, _)| flat(*i)).chain(on_page.filter(|(i, _)| !flat(*i))) {
             match mode {
                 _ if flat(i) => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
@@ -1235,6 +1238,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                     }
                 }
             }
+        }
+        // Only a page given objects gets a stream of PDFium's after its own (a markup
+        // that draws nothing adds none, and the reset would land in the page's own).
+        if page.objects().len() > objects_before {
+            burned_into.push(pi);
         }
         page.regenerate_content()?;
     }
@@ -1286,7 +1294,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     let saved = doc
         .save_to_file(&tmp)
         .map_err(anyhow::Error::from)
-        .and_then(|_| if mode == ExportMode::Flatten { Ok(&tmp) } else { crate::native::finish(&tmp, &named, &stamps, &viewports).map(|_| &named) })
+        .and_then(|_| match mode {
+            ExportMode::Flatten if burned_into.is_empty() => Ok(&tmp),
+            ExportMode::Flatten => crate::native::fence_file(&tmp, &named, &burned_into).map(|_| &named),
+            ExportMode::Editable => crate::native::finish(&tmp, &named, &stamps, &viewports, &burned_into).map(|_| &named),
+        })
         .and_then(|f| Ok(std::fs::rename(f, out)?));
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(&named);
@@ -1602,6 +1614,73 @@ pub(crate) mod tests {
 
     fn annot(page: usize, kind: Kind) -> Annot {
         Annot { id: 0, page, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style: Default::default() }
+    }
+
+    /// A slide deck's text stretched (`Tz`, which outlives its text object) and
+    /// spaced, and a transform left in place: markups burned into the page start
+    /// afresh all the same, in a flattened export and as flattened markups in an
+    /// editable one. (Notes came out stretched past their boxes.)
+    #[test]
+    fn markups_burned_in_ignore_the_state_the_page_leaves() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("deck.pdf");
+        {
+            use lopdf::{dictionary, Object, Stream};
+            let mut doc = lopdf::Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+            let content = b"BT /F1 24 Tf 200 Tz 4 Tc 6 Tw 0 0 1 rg 1 0 0 1 20 260 Tm (A slide) Tj ET 0.5 0 0 0.5 0 0 cm".to_vec();
+            let content = doc.add_object(Stream::new(dictionary! {}, content));
+            let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()], "Contents" => content, "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+            let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog);
+            doc.save(&src).unwrap();
+        }
+        // A page whose text runs across two streams, and a markup that draws nothing:
+        // no stream is added after the page's, so nothing goes between its own two.
+        let split = dir.join("split.pdf");
+        {
+            use lopdf::{dictionary, Object, Stream};
+            let mut doc = lopdf::Document::with_version("1.7");
+            let pages_id = doc.new_object_id();
+            let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" });
+            let one = doc.add_object(Stream::new(dictionary! {}, b"BT /F1 24 Tf 200 Tz 1 0 0 1 20 260 Tm (One) Tj".to_vec()));
+            let two = doc.add_object(Stream::new(dictionary! {}, b" (Two) Tj ET".to_vec()));
+            let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()], "Contents" => vec![one.into(), two.into()], "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } });
+            doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+            let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", catalog);
+            doc.save(&split).unwrap();
+        }
+        let dot = annot(0, Kind::Pen { pts: vec![pos2(50.0, 50.0)] });
+        export(pdfium, &split, None, &dir.join("split-out.pdf"), &[dot], &HashMap::new(), ExportMode::Flatten, "Test", &[]).unwrap();
+        let lo = lopdf::Document::load(dir.join("split-out.pdf")).unwrap();
+        let content = lo.get_page_content(lo.get_pages()[&1]);
+        assert!(!content.windows(6).any(|w| w == b"100 Tz"), "the page's own text left as it was");
+        // A note in a box 160 points wide, its words wrapped to fit.
+        let mut note = annot(0, Kind::Text { pos: pos2(100.0, 120.0), box_w: 160.0, text: "these words should stay inside their box".into(), size: 12.0 });
+        note.wrap_w = Some(160.0);
+        for (mode, flat) in [(ExportMode::Flatten, false), (ExportMode::Editable, true)] {
+            note.style.flat = flat;
+            let out = dir.join(format!("out-{flat}.pdf"));
+            export(pdfium, &src, None, &out, std::slice::from_ref(&note), &HashMap::new(), mode, "Test", &[]).unwrap();
+            let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+            let img = render_region(&doc, 0, 1.0, [0, 0], [400, 300]).unwrap();
+            // The note's red ink: there, at its place and size, and inside its box.
+            let red: Vec<(usize, usize)> = (0..300).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| { let c = img.pixels[y * 400 + x]; c.r() > 200 && c.g() < 180 && c.r() - c.g() > 60 && c.b() < 180 }).collect();
+            assert!(!red.is_empty(), "{mode:?}: the note is drawn");
+            let (x0, x1) = (red.iter().map(|p| p.0).min().unwrap(), red.iter().map(|p| p.0).max().unwrap());
+            let (y0, y1) = (red.iter().map(|p| p.1).min().unwrap(), red.iter().map(|p| p.1).max().unwrap());
+            assert!(x0 >= 98 && x1 <= 262, "{mode:?}: the text stays in its box, x {x0}..{x1}");
+            assert!(y0 >= 118 && y1 <= 200, "{mode:?}: where it was put, y {y0}..{y1}");
+            // The slide's own text is as it was: stretched, blue, at the top.
+            let blue = (0..40).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| { let c = img.pixels[y * 400 + x]; c.b() > 150 && c.r() < 100 }).map(|p| p.0).max();
+            assert!(blue.is_some_and(|x| x > 200), "{mode:?}: the slide's text keeps its stretch: {blue:?}");
+        }
     }
 
     /// Exports onto pages with every /Rotate value and an offset CropBox, then
@@ -2318,7 +2397,7 @@ pub(crate) mod tests {
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None }])], &[]).unwrap();
+        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None }])], &[], &[]).unwrap();
         // Moved 20 points right in another app.
         let doc = pdfium.load_pdf_from_file(&f("old.pdf"), None).unwrap();
         {
@@ -2345,7 +2424,10 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = |n: &str| dir.join(n);
         let mut doc = pdfium.create_new_pdf().unwrap();
-        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        // Something drawn on the sheet, so a flattened export has the page's content to follow.
+        page.objects_mut().create_path_object_rect(PdfRect::new_from_values(500.0, 20.0, 580.0, 100.0), None, None, Some(PdfColor::new(0, 0, 255, 255))).unwrap();
+        drop(page);
         doc.save_to_file(&f("plain.pdf")).unwrap();
         drop(doc);
         let mut lo = lopdf::Document::load(f("plain.pdf")).unwrap();
@@ -2379,6 +2461,21 @@ pub(crate) mod tests {
         // Its annotations read back through the lock, for edits made elsewhere.
         let w = crate::native::Written::read(&std::fs::read(f("out.pdf")).unwrap(), &format!("greenline:{}:", c.token)).unwrap();
         assert!(w.get(0, &crate::carry::name(&c.token, 0), 0).is_some_and(|d| lopdf::decode_text_string(d.get(b"Contents").unwrap()).unwrap() == "Résumé of laps"));
+        // Flattened: still locked, and the sheet and the markup (after the stream that
+        // sets the text state back, `native::fence`, encrypted with the rest) both draw.
+        let mut boxed = annot(0, Kind::Rect { rect: Rect::from_min_max(pos2(200.0, 200.0), pos2(300.0, 300.0)) });
+        boxed.style.fill = Some(crate::annot::Fill { color: [255, 0, 0], alpha: 255 });
+        export(pdfium, &f("locked.pdf"), None, &f("flat.pdf"), &[boxed], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap();
+        assert!(lopdf::Document::load(f("flat.pdf")).unwrap().was_encrypted(), "still locked");
+        let doc = pdfium.load_pdf_from_file(&f("flat.pdf"), None).unwrap();
+        let img = render_region(&doc, 0, 1.0, [0, 0], [400, 600]).unwrap();
+        assert_eq!(img.pixels[250 * 400 + 250], egui::Color32::from_rgb(255, 0, 0), "the markup");
+        assert_eq!(img.pixels[60 * 400 + 60], egui::Color32::from_rgb(0, 0, 255), "the sheet");
+        let lo = lopdf::Document::load(f("flat.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        assert_eq!(lo.get_page_contents(page).len(), 3, "the sheet's, the reset, the markup's");
+        let content = lo.get_page_content(page);
+        assert!(content.windows(6).any(|w| w == b"100 Tz"), "the reset reads back through the lock");
     }
 
     /// An editable export opened again gives its markups back: from the file
@@ -2622,7 +2719,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
+        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
         let c = carried(&f("moved.pdf"));
         assert_eq!(c.annots.len(), 1);
         let shown = pos2((bounds.left().value + bounds.right().value) / 2.0, 800.0 - (bounds.bottom().value + bounds.top().value) / 2.0);
@@ -2714,7 +2811,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("blank_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
+        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
         let c = carried(&f("blank_moved.pdf"));
         assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [1, 1]);
         // The first keeps its scale; the second, now with the first's stamp too, can't be told for sure: none rather than a guess.
@@ -2755,7 +2852,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("lone_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[]).unwrap();
+        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
         assert_eq!(carried(&f("lone_moved.pdf")).scales, first);
 
         // Scans swapped elsewhere, then a smaller copy made: their scales still find them.

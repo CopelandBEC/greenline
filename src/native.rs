@@ -436,11 +436,12 @@ fn cloudy(rect: egui::Rect) -> Dictionary {
 /// `/P`. Each page in `viewports` gets those (`viewports`), in place of any
 /// an earlier export gave it (none: it loses those). The changes are appended to the file as it is
 /// (an incremental update).
-pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports: &[(usize, Vec<Dictionary>)]) -> anyhow::Result<()> {
+pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports: &[(usize, Vec<Dictionary>)], fenced: &[usize]) -> anyhow::Result<()> {
     let bytes = std::fs::read(src)?;
     let prev = load_light(&bytes).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
     let page_ids = prev.get_pages();
     let mut doc = lopdf::IncrementalDocument::create_from(bytes, prev);
+    fence(&mut doc, &page_ids, fenced)?;
     for (pi, finishes) in pages {
         let missing = || anyhow::anyhow!("couldn't find the markups on page {}", pi + 1);
         let page_id = *page_ids.get(&(*pi as u32 + 1)).ok_or_else(missing)?;
@@ -526,6 +527,59 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
     doc.save_to(&mut w)?;
     std::io::Write::flush(&mut w)?;
+    Ok(())
+}
+
+/// A flattened export's own second pass: only `fence`, written to `out`.
+pub fn fence_file(src: &Path, out: &Path, pages: &[usize]) -> anyhow::Result<()> {
+    let bytes = std::fs::read(src)?;
+    let prev = load_light(&bytes).map_err(|e| anyhow::anyhow!("couldn't read the export back: {e}"))?;
+    let page_ids = prev.get_pages();
+    let mut doc = lopdf::IncrementalDocument::create_from(bytes, prev);
+    fence(&mut doc, &page_ids, pages)?;
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    doc.save_to(&mut w)?;
+    std::io::Write::flush(&mut w)?;
+    Ok(())
+}
+
+/// Markups burned into a page (`pages`, from 0) are drawn by the content stream
+/// PDFium added after the page's own, so they'd start in whatever state the
+/// page's content left. PDFium sets each object's color, line width, caps,
+/// joins and font, and undoes a transform left in place, but not the text state
+/// (a slide deck's text stretched 130% with `Tz`, which outlives its text
+/// object; character and word spacing, leading, rise) nor a dash pattern. A
+/// stream between the two sets those back to their defaults, so the markups
+/// draw as on screen and in an annotation's appearance. (Wrapping the page's
+/// own content in `q` … `Q` instead would undo its transform twice.) Only text
+/// state and dashes: a clip the page leaves outside `q` … `Q` still clips them.
+/// `pages` must be pages PDFium added objects to (its stream is then the last).
+const FRESH: &[u8] = b"\n0 Tc 0 Tw 100 Tz 0 TL 0 Ts [] 0 d\n";
+
+type PageIds = std::collections::BTreeMap<u32, ObjectId>;
+
+fn fence(doc: &mut lopdf::IncrementalDocument, page_ids: &PageIds, pages: &[usize]) -> anyhow::Result<()> {
+    for &pi in pages {
+        let page_id = *page_ids.get(&(pi as u32 + 1)).ok_or_else(|| anyhow::anyhow!("no page {}", pi + 1))?;
+        let prev = doc.get_prev_documents();
+        let streams: Vec<Object> = match prev.get_dictionary(page_id)?.get(b"Contents") {
+            // An array kept apart; a stream (one, left unread by the light load) is only the markups'.
+            Ok(Object::Reference(id)) => match prev.get_object(*id) {
+                Ok(Object::Array(v)) => v.clone(),
+                _ => continue,
+            },
+            Ok(Object::Array(v)) => v.clone(),
+            // One stream: only the markups', nothing of the page's own to fence off.
+            _ => continue,
+        };
+        let Some((ours, own)) = streams.split_last().filter(|(_, own)| !own.is_empty()) else { continue };
+        let reset = doc.new_document.add_object(lopdf::Stream::new(Dictionary::new(), FRESH.to_vec()));
+        let mut fenced = own.to_vec();
+        fenced.push(Object::Reference(reset));
+        fenced.push(ours.clone());
+        doc.opt_clone_object_to_new_document(page_id)?;
+        doc.new_document.get_object_mut(page_id)?.as_dict_mut()?.set("Contents", fenced);
+    }
     Ok(())
 }
 
