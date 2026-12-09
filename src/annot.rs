@@ -1053,7 +1053,7 @@ impl Annot {
     pub fn leader_path(&self) -> Option<(Pos2, Pos2)> {
         let Kind::Callout { anchor, size, .. } = &self.kind else { return None };
         let (start, normal) = leader_start(self.text_box()?, *anchor);
-        let room = (*anchor - start).dot(normal) - arrow_len(self.width) - 1.0;
+        let room = (*anchor - start).dot(normal) - head_room(self.width) - 1.0;
         Some((start, start + normal * landing(*size).min(room.max(0.0))))
     }
 
@@ -1078,7 +1078,7 @@ impl Annot {
     }
 
     /// The closed outline a fill or hatch goes inside.
-    fn outline(&self) -> Option<Vec<Pos2>> {
+    pub(crate) fn outline(&self) -> Option<Vec<Pos2>> {
         match &self.kind {
             Kind::Cloud { rect } => Some(cloud_pts(*rect)),
             Kind::Rect { rect } => Some(rect_pts(*rect)),
@@ -1132,7 +1132,7 @@ impl Annot {
                 }
                 out.push(Prim::Stroke { pts: pts.clone(), closed: *closed, width: w, color: c });
             }
-            Kind::Highlight { rect } => out.push(Prim::Fill { pts: rect_pts(*rect), color: c, alpha: 90, outline: None }),
+            Kind::Highlight { rect } => out.push(Prim::Fill { pts: rect_pts(*rect), color: c, alpha: HIGHLIGHT_ALPHA, outline: None }),
             Kind::Arrow { a, b } => arrow_path_prims(&mut out, &[*a], *b, w, c, self.style.end),
             Kind::Line { a, b } => out.push(Prim::Stroke { pts: vec![*a, *b], closed: false, width: w, color: c }),
             Kind::Pen { pts } => out.push(Prim::Stroke { pts: pts.clone(), closed: false, width: w, color: c }),
@@ -1360,11 +1360,28 @@ pub fn ellipse_pts(r: Rect) -> Vec<Pos2> {
     }).collect()
 }
 
+/// A highlight's tint: its color this opaque (of 255).
+pub const HIGHLIGHT_ALPHA: u8 = 90;
+
 pub fn rect_pts(r: Rect) -> Vec<Pos2> {
     vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
 }
 
+/// How far from its tip a line's end can reach: a closed or open arrowhead's
+/// corners (`head_side`), or a dash, slash or dot.
 pub fn arrow_len(width: f32) -> f32 {
+    head_side(width).max(head_room(width))
+}
+
+/// An arrowhead's sides, as long as Revu draws them (9 line widths, at 30°
+/// to the line), so one edited there keeps its shape.
+fn head_side(width: f32) -> f32 {
+    9.0 * width
+}
+
+/// The room a dash or slash end takes, and that a callout's leader leaves
+/// for its end before it bends.
+fn head_room(width: f32) -> f32 {
     6.0 + 3.5 * width
 }
 
@@ -1377,13 +1394,16 @@ fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rg
     let len = d.length();
     let dir = d / len;
     let n = vec2(-dir.y, dir.x);
-    let hl = arrow_len(w).min(len);
-    let hw = hl * 0.38;
+    // An arrowhead as Revu draws one: its sides `head_side` long, 30° off the line.
+    let hl = (head_side(w) * 0.866).min(len);
+    let hw = hl * 0.577;
     let base = tip - dir * hl;
     let mut pts = path.to_vec();
     pts.dedup_by(|a, b| (*a - *b).length() < 0.01);
+    // A dot as Revu draws one (3 line widths across, each side); a dash or slash as wide as before.
+    let r = (3.0 * w).min(len);
+    let dw = head_room(w).min(len) * 0.38;
     // Where the line stops: under a filled head, at a dot's edge, else at the tip.
-    let r = hw.max(w);
     let stop = match end {
         End::Arrow => base + dir * (w * 0.5),
         End::Dot | End::OpenDot => tip - dir * r.min(len),
@@ -1402,9 +1422,9 @@ fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rg
                 out.push(Prim::Stroke { pts: ring, closed: true, width: w, color: c });
             }
         }
-        End::Dash => out.push(Prim::Stroke { pts: vec![tip + n * hw, tip - n * hw], closed: false, width: w, color: c }),
+        End::Dash => out.push(Prim::Stroke { pts: vec![tip + n * dw, tip - n * dw], closed: false, width: w, color: c }),
         End::Slash => {
-            let s = (n + dir).normalized() * hw * 1.2;
+            let s = (n + dir).normalized() * dw * 1.2;
             out.push(Prim::Stroke { pts: vec![tip + s, tip - s], closed: false, width: w, color: c });
         }
         End::None => {}

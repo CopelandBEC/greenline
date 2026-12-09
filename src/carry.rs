@@ -6,8 +6,8 @@
 //! page's turn and size) and each image its stamps use (`greenline-image-<name>`),
 //! and names each markup's annotation (native, or a stamp: `native`)
 //! `greenline:<token>:<its markup's place in the list>`, the token being the
-//! export's own; a markup exported in parts (a callout's extra leaders) names
-//! the others `…:<place>.<part>`. Opened with no markups of its own, the file's
+//! export's own; a markup exported in parts (a callout's extra leaders, in
+//! 2.3.0-rc.1's exports) names the others `…:<place>.<part>`. Opened with no markups of its own, the file's
 //! markups are read back from those (`read`): an annotation deleted in another
 //! app drops its markup, one moved there moves it (to another page too, turned
 //! with it), and one copied there (a page duplicated) comes back as a markup of
@@ -54,6 +54,10 @@ pub struct Carried {
     /// annotation is its first part. Before, it was all of the markup.
     #[serde(default)]
     pub parts: bool,
+    /// The conventions its annotations follow (`native::FORMAT`): 0, 2.3.0-rc.1's
+    /// (and 2.2's, whose stamps had none).
+    #[serde(default)]
+    pub format: u32,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -367,18 +371,18 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let then = c.pages.get(a.page).and_then(|p| p.to_user).map(crate::render::ViewToUser::from_parts).unwrap_or(m);
             // Shown elsewhere now (moved, perhaps to another page): how far
             // its annotation's center is from the center of what it was made from.
-            let was = if c.parts { crate::native::parts(a)[0].bounds() } else { a.bounds() }.center();
+            let was = if c.parts { crate::native::parts(a, c.format)[0].bounds() } else { a.bounds() }.center();
             let small = |d: egui::Vec2| if d.length() > 0.01 { d } else { egui::Vec2::ZERO };
             let d = small(then.unmap(center(now)) - was);
             let reframed = small(m.unmap(then.map(was)) - was);
             let mut more = Vec::new();
             // Placed by what its annotation says now (`native::revise`), or else moved along with it.
             let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
-            let on = crate::native::On { m: &then, rotate, scales: &c.scales };
+            let on = crate::native::On { m: &then, rotate, scales: &c.scales, format: c.format };
             let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &on)?)));
             match native {
                 Some((now, was)) => {
-                    more = crate::native::revise(&mut b, &was, now, &then, d);
+                    more = crate::native::revise(&mut b, &was, now, &then, d, c.format);
                     // A measurement measured again where its points are now (on its page as exported),
                     // to its scale as exported, in the units it showed.
                     if let Kind::Measure { value, .. } = &b.kind {
@@ -389,8 +393,8 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                 }
                 None => b.translate_whole(d),
             }
-            if let Some(w) = &written {
-                // A callout's other leaders, each an arrow of its own there: where their tips are now, if they're still there.
+            if let Some(w) = written.as_ref().filter(|_| c.format == 0) {
+                // A callout's other leaders, each an arrow of its own there (format 0): where their tips are now, if they're still there.
                 // (A tip still where it was exported wasn't moved there on its own: it went along.)
                 if let (Kind::Callout { leaders: was, .. }, Kind::Callout { leaders, .. }) = (&a.kind, &mut b.kind) {
                     let mut kept = Vec::new();
