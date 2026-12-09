@@ -1208,7 +1208,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Regenerating the content stream after every object is quadratic: once at the end.
         page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
         let m = ViewToUser::for_page(&page)?;
-        let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales };
+        let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales, format: crate::native::FORMAT };
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
@@ -1221,7 +1221,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         stamps.push((pi, Vec::new()));
                     }
                     let finishes = &mut stamps.last_mut().unwrap().1;
-                    let parts = crate::native::parts(a);
+                    let parts = crate::native::parts(a, crate::native::FORMAT);
                     // Where the first part goes: last, over the rest.
                     let first = finishes.len() + parts.len() - 1;
                     // Each part a stamp drawn from its prims, made native once saved.
@@ -1262,7 +1262,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
             }
             let page = doc.pages().get(pi as PdfPageIndex)?;
             let m = ViewToUser::for_page(&page)?;
-            let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales };
+            let on = crate::native::On { m: &m, rotate: crate::carry::rotate_degrees(page.rotation()?), scales, format: crate::native::FORMAT };
             let shown = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(page.width().value, page.height().value));
             viewports.push((pi, crate::native::viewports(&on, pi, shown, units)));
         }
@@ -1283,7 +1283,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true };
+        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT };
         crate::carry::attach(&mut doc, &c)?;
     }
 
@@ -1740,14 +1740,14 @@ pub(crate) mod tests {
             let page_id = pages[&(page as u32 + 1)];
             let refs: Vec<lopdf::ObjectId> = lo.get_dictionary(page_id).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| o.as_reference().expect("an object of its own")).collect();
             let dicts: Vec<&lopdf::Dictionary> = refs.iter().map(|&r| lo.get_dictionary(r).unwrap()).collect();
-            // The callout's extra leaders first, under it (the third crosses its box).
-            assert_eq!(dicts.iter().map(|d| s(d, "Subtype")).collect::<Vec<_>>(), ["FreeText", "Line", "Line", "Line", "FreeText"]);
+            // The callout one annotation, its extra leaders in it.
+            assert_eq!(dicts.iter().map(|d| s(d, "Subtype")).collect::<Vec<_>>(), ["FreeText", "FreeText"]);
             assert!(dicts.iter().all(|d| d.get(b"AP").is_ok() && d.get(b"P").unwrap().as_reference().unwrap() == page_id));
             let names: Vec<String> = dicts.iter().map(|d| s(d, "NM")).collect();
             let k = 2 * page;
-            let want = [format!(":{k}"), format!(":{}.3", k + 1), format!(":{}.2", k + 1), format!(":{}.1", k + 1), format!(":{}", k + 1)];
+            let want = [format!(":{k}"), format!(":{}", k + 1)];
             assert!(names.iter().zip(&want).all(|(n, w)| n.ends_with(w.as_str())), "{names:?}");
-            let (text, callout) = (dicts[0], dicts[4]);
+            let (text, callout) = (dicts[0], dicts[1]);
             assert!(text.get(b"IT").is_err() && s(callout, "IT") == "FreeTextCallout");
             assert_eq!(s(text, "Contents"), "Seal joints & laps\n<typ.>");
             let rc = s(text, "RC");
@@ -1769,16 +1769,14 @@ pub(crate) mod tests {
             let (start, knee) = a.leader_path().unwrap();
             let want: Vec<f32> = [pos2(330.0, 420.0), knee, start].iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect();
             assert!(nums(callout, "CL").iter().zip(&want).all(|(x, y)| (x - y).abs() < 0.01), "{:?} vs {want:?}", nums(callout, "CL"));
+            // `/RD` in `/Rect`'s order (left, bottom, right, top), as Revu reads it.
             let (rect, rd, inner) = (nums(callout, "Rect"), nums(callout, "RD"), m.rect(a.text_box().unwrap()));
-            let got = [rect[0] + rd[0], rect[1] + rd[3], rect[2] - rd[2], rect[3] - rd[1]];
+            let got = [rect[0] + rd[0], rect[1] + rd[1], rect[2] - rd[2], rect[3] - rd[3]];
             assert!(got.iter().zip(&inner).all(|(x, y)| (x - y).abs() < 0.01), "{got:?} vs {inner:?}");
-            // Extra leaders: arrows from the bend, grouped with the callout.
-            for (leader, tip) in dicts[1..4].iter().zip([pos2(20.0, 270.0), pos2(200.0, 540.0), pos2(300.0, 520.0)]) {
-                assert_eq!((leader.get(b"IRT").unwrap().as_reference().unwrap(), s(leader, "RT")), (refs[4], "Group".to_string()));
-                let want: Vec<f32> = [knee, tip].iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect();
-                assert!(nums(leader, "L").iter().zip(&want).all(|(x, y)| (x - y).abs() < 0.01));
-                assert_eq!(leader.get(b"LE").unwrap().as_array().unwrap().iter().map(|o| String::from_utf8_lossy(o.as_name().unwrap()).into_owned()).collect::<Vec<_>>(), ["None", "OpenArrow"]);
-            }
+            // Its other leaders from the same bend, as Revu keeps them: their tips.
+            let want: Vec<f32> = [pos2(300.0, 520.0), pos2(200.0, 540.0), pos2(20.0, 270.0)].iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect();
+            assert!(nums(callout, "CLEx").iter().zip(&want).all(|(x, y)| (x - y).abs() < 0.01), "{:?}", nums(callout, "CLEx"));
+            let _ = (knee, &refs);
         }
         drop(lo);
 
@@ -1844,14 +1842,14 @@ pub(crate) mod tests {
         for page in 0..2 {
             let page_id = pages[&(page as u32 + 1)];
             let dicts: Vec<&lopdf::Dictionary> = lo.get_dictionary(page_id).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| lo.get_dictionary(o.as_reference().unwrap()).unwrap()).collect();
-            assert_eq!(dicts.iter().map(|d| name(d, "Subtype")).collect::<Vec<_>>(), ["Square", "Circle", "Square", "Highlight", "PolyLine", "Polygon", "Ink"]);
+            assert_eq!(dicts.iter().map(|d| name(d, "Subtype")).collect::<Vec<_>>(), ["Square", "Circle", "Square", "Square", "PolyLine", "Polygon", "Ink"]);
             let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
             let m = ViewToUser::for_page(&pdf.pages().get(page as PdfPageIndex).unwrap()).unwrap();
             drop(pdf);
             let on = |pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = m.map(*p); [q.x, q.y] }).collect() };
             let a = &annots[7 * page..7 * page + 7];
             // A square's border inside its rectangle by /RD; a cloud's bumps outside its rectangle.
-            let inner = |d: &lopdf::Dictionary| { let (r, rd) = (nums(d.get(b"Rect").unwrap()), nums(d.get(b"RD").unwrap())); [r[0] + rd[0], r[1] + rd[3], r[2] - rd[2], r[3] - rd[1]] };
+            let inner = |d: &lopdf::Dictionary| { let (r, rd) = (nums(d.get(b"Rect").unwrap()), nums(d.get(b"RD").unwrap())); [r[0] + rd[0], r[1] + rd[1], r[2] - rd[2], r[3] - rd[3]] };
             let Kind::Rect { rect } = a[0].kind else { unreachable!() };
             assert!(close(&inner(dicts[0]), &m.rect(rect.expand(1.5))), "{:?}", inner(dicts[0]));
             assert_eq!(nums(dicts[0].get(b"IC").unwrap()), [1.0, 0.941, 0.627]);
@@ -1861,12 +1859,17 @@ pub(crate) mod tests {
             let Kind::Cloud { rect } = a[2].kind else { unreachable!() };
             assert!(close(&inner(dicts[2]), &m.rect(rect)));
             assert_eq!(name(dicts[2].get(b"BE").unwrap().as_dict().unwrap(), "S"), "C");
+            // A highlight: a see-through square with no border, as Revu can move it.
             let Kind::Highlight { rect } = a[3].kind else { unreachable!() };
-            assert!(close(&nums(dicts[3].get(b"QuadPoints").unwrap()), &on(&[rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()])), "corners as shown");
+            assert!(close(&inner(dicts[3]), &m.rect(rect)));
+            assert_eq!(nums(dicts[3].get(b"IC").unwrap()), nums(dicts[3].get(b"C").unwrap()));
+            assert!((dicts[3].get(b"FillOpacity").unwrap().as_float().unwrap() - 90.0 / 255.0).abs() < 0.001);
+            assert_eq!(dicts[3].get(b"BS").unwrap().as_dict().unwrap().get(b"W").unwrap().as_float().unwrap(), 0.0);
             let (Kind::Poly { pts: open, .. }, Kind::Poly { pts: closed, .. }, Kind::Pen { pts: ink }) = (&a[4].kind, &a[5].kind, &a[6].kind) else { unreachable!() };
             assert!(close(&nums(dicts[4].get(b"Vertices").unwrap()), &on(open)));
             assert!(close(&nums(dicts[5].get(b"Vertices").unwrap()), &on(closed)));
-            assert!(dicts[5].get(b"IC").is_err(), "a translucent fill is left to its look");
+            assert_eq!(nums(dicts[5].get(b"IC").unwrap()), [0.0, 0.471, 1.0], "a translucent fill, its opacity apart");
+            assert!((dicts[5].get(b"FillOpacity").unwrap().as_float().unwrap() - 100.0 / 255.0).abs() < 0.001);
             assert!(close(&nums(&dicts[6].get(b"InkList").unwrap().as_array().unwrap()[0]), &on(ink)));
         }
         drop(lo);
@@ -1955,13 +1958,11 @@ pub(crate) mod tests {
             cl[..2].copy_from_slice(&[tip.x, tip.y]);
             d.set("CL", real(&cl));
         });
-        // The second moved 20 points right by its rectangles alone (its leader's too).
-        for suffix in [":1", ":1.1"] {
-            edit(suffix, &|d| {
-                let r = nums(d, b"Rect");
-                d.set("Rect", real(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
-            });
-        }
+        // The second moved 20 points right by its rectangle alone.
+        edit(":1", &|d| {
+            let r = nums(d, b"Rect");
+            d.set("Rect", real(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
+        });
         // Dashed, with the standard's dashes.
         edit(":2", &|d| d.set("BS", lopdf::dictionary! { "S" => "D", "W" => 2 }));
         let page = lo.get_object_mut(page).unwrap().as_dict_mut().unwrap();
@@ -2068,7 +2069,6 @@ pub(crate) mod tests {
         let real = |v: &[f32]| -> lopdf::Object { v.iter().map(|&x| lopdf::Object::Real(x as f64)).collect::<Vec<_>>().into() };
         let text_str = |s: &str| lopdf::Object::string_literal(s);
         let user = |page: usize, pts: &[egui::Pos2]| -> Vec<f32> { pts.iter().flat_map(|p| { let q = ms[page].map(*p); [q.x, q.y] }).collect() };
-        let first_leader = find(&lo, 0, ":1.1");
         let green = lo.add_object(real(&[0.0, 1.0, 0.0]));
         let mut edit = |page: usize, suffix: &str, e: &dyn Fn(&mut lopdf::Dictionary)| {
             let id = find(&lo, page, suffix);
@@ -2082,17 +2082,18 @@ pub(crate) mod tests {
             d.set("RD", real(&[0.0, 0.0, 0.0, 0.0]));
             d.set("Q", 1);
         });
-        // The callout's tip moved alone (its rectangle grown to hold it, its box where it was), its head now a hollow dot.
+        // The callout's tip moved alone (its rectangle grown to hold it, its box where it was), its head now a hollow dot,
+        // its first other leader taken away and its second moved.
         edit(0, ":1", &|d| {
             d.set("CL", real(&user(0, &[pos2(350.0, 500.0), pos2(300.0, 400.0), pos2(220.0, 300.0)])));
             let get = |k: &[u8]| -> Vec<f32> { d.get(k).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect() };
             let (r, rd) = (get(b"Rect"), get(b"RD"));
             d.set("Rect", real(&[r[0], r[1] - 80.0, r[2] + 20.0, r[3]]));
-            d.set("RD", real(&[rd[0], rd[1], rd[2] + 20.0, rd[3] + 80.0]));
+            d.set("RD", real(&[rd[0], rd[1] + 80.0, rd[2] + 20.0, rd[3]]));
             d.set("LE", lopdf::Object::Name(b"Circle".to_vec()));
             d.remove(b"IC");
+            d.set("CLEx", real(&user(0, &[pos2(10.0, 590.0)])));
         });
-        edit(0, ":1.2", &|d| { let mut l = user(0, &[pos2(0.0, 0.0), pos2(10.0, 590.0)]); l[..2].copy_from_slice(&d.get(b"L").unwrap().as_array().unwrap().iter().take(2).map(|o| o.as_float().unwrap()).collect::<Vec<_>>()); d.set("L", real(&l)); });
         edit(0, ":2", &|d| {
             d.set("L", real(&user(0, &[pos2(100.0, 500.0), pos2(10.0, 590.0)])));
             d.set("LE", vec![lopdf::Object::Name(b"ClosedArrow".to_vec()), lopdf::Object::Name(b"None".to_vec())]);
@@ -2106,10 +2107,7 @@ pub(crate) mod tests {
         });
         edit(0, ":5", &|d| { d.remove(b"BE"); });
         edit(0, ":6", &|d| { d.set("Rect", real(&ms[0].rect(r(200.0, 200.0, 150.0, 80.0)))); d.set("RD", real(&[0.0, 0.0, 0.0, 0.0])); });
-        edit(0, ":7", &|d| {
-            let quad = |q: egui::Rect| { let [l, b, rr, t] = ms[0].rect(q); [l, t, rr, t, l, b, rr, b] };
-            d.set("QuadPoints", real(&[quad(r(30.0, 300.0, 200.0, 25.0)), quad(r(30.0, 340.0, 80.0, 25.0))].concat()));
-        });
+        edit(0, ":7", &|d| { d.set("Rect", real(&ms[0].rect(r(30.0, 300.0, 200.0, 25.0)))); d.set("RD", real(&[0.0, 0.0, 0.0, 0.0])); });
         edit(0, ":8", &|d| { d.set("Vertices", real(&user(0, &[pos2(30.0, 400.0), pos2(100.0, 380.0), pos2(80.0, 460.0), pos2(20.0, 450.0)]))); d.set("IC", real(&[1.0, 0.0, 0.0])); });
         // Dashed there, its width reset to the default (no `/W`: a point).
         edit(0, ":9", &|d| { let bs = d.get_mut(b"BS").unwrap().as_dict_mut().unwrap(); bs.set("S", lopdf::Object::Name(b"D".to_vec())); bs.set("D", real(&[3.0, 3.0])); bs.remove(b"W"); });
@@ -2143,13 +2141,10 @@ pub(crate) mod tests {
         edit(0, ":5", &|d| { d.remove(b"BS"); d.set("Border", vec![0.0.into(), 0.0.into(), 4.0.into(), real(&[3.0, 3.0])]); });
         // Twice as wide, its dashes as the file had them.
         edit(1, ":16", &|d| d.get_mut(b"BS").unwrap().as_dict_mut().unwrap().set("W", 4.0));
-        // A leader taken away.
-        let page0 = pages[&1];
-        lo.get_object_mut(page0).unwrap().as_dict_mut().unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().retain(|o| o.as_reference().ok() != Some(first_leader));
         lo.save(f("revu.pdf")).unwrap();
 
         let back = carried(&f("revu.pdf"));
-        assert_eq!(back.len(), annots.len() + 2, "ink with two strokes is two pen markups, a highlight of two areas two highlights");
+        assert_eq!(back.len(), annots.len() + 1, "ink with two strokes is two pen markups");
         let Kind::Text { pos, box_w, text, size } = &back[0].kind else { panic!() };
         assert_eq!((text.as_str(), *size), ("Seal all joints\n\ntyp. & laps", 16.0));
         assert!((*pos - pos2(40.0, 40.0)).length() < 0.01 && (box_w - 260.0).abs() < 0.01 && back[0].style.box_h.is_some_and(|h| (h - 160.0).abs() < 0.01), "{pos:?} {box_w} {:?}", back[0].style.box_h);
@@ -2165,33 +2160,32 @@ pub(crate) mod tests {
         assert_eq!(back[2].style.end, crate::annot::End::Arrow);
         assert!(matches!(back[3].kind, Kind::Arrow { .. }) && back[3].style.end == crate::annot::End::OpenArrow);
         assert_eq!((back[4].color, back[4].width, back[4].style.fill.map(|f| (f.color, f.alpha))), ([0, 0, 0], 4.0, Some(([0, 255, 0], 255))));
-        assert!(back[4].style.hatch.is_some(), "what has no key stays");
+        assert!(back[4].style.hatch.is_some(), "its hatch as written");
         assert!(matches!(back[4].kind, Kind::Rect { rect } if (rect.min - pos2(251.0, 31.0)).length() < 0.01 && (rect.width() - 98.0).abs() < 0.01), "inside its border, now thicker: {:?}", back[4].kind);
         assert!(matches!(back[5].kind, Kind::Rect { .. }), "made plain");
         assert!(back[5].width == 4.0 && back[5].style.line.is_some(), "a dashed /Border: {:?}", back[5]);
         assert!(matches!(back[6].kind, Kind::Ellipse { rect } if (rect.min - pos2(201.0, 201.0)).length() < 0.01 && (rect.max - pos2(349.0, 279.0)).length() < 0.01), "{:?}", back[6].kind);
         assert!(matches!(back[7].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 300.0)).length() < 0.01 && (rect.width() - 200.0).abs() < 0.01));
-        assert!(matches!(back[8].kind, Kind::Highlight { rect } if (rect.min - pos2(30.0, 340.0)).length() < 0.01 && (rect.width() - 80.0).abs() < 0.01), "its second area");
-        assert!(matches!(&back[9].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
-        assert_eq!(back[9].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 255)));
-        assert!(back[10].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[10].style.line);
-        assert_eq!(back[10].width, 1.0, "the default width");
-        assert!(matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[12].kind, Kind::Pen { pts } if pts.len() == 3 && back[12].page == 0), "the stroke added follows");
-        let Kind::Text { pos, box_w, .. } = &back[13].kind else { panic!() };
+        assert!(matches!(&back[8].kind, Kind::Poly { pts, closed: true } if pts.len() == 4));
+        assert_eq!(back[8].style.fill.map(|f| (f.color, f.alpha)), Some(([255, 0, 0], 90)), "recolored there, as see-through as it was");
+        assert!(back[9].style.line.as_ref().is_some_and(|l| l.lines[0].comps.len() == 2), "{:?}", back[9].style.line);
+        assert_eq!(back[9].width, 1.0, "the default width");
+        assert!(matches!(&back[10].kind, Kind::Pen { pts } if pts.len() == 2) && matches!(&back[11].kind, Kind::Pen { pts } if pts.len() == 3 && back[11].page == 0), "the stroke added follows");
+        let Kind::Text { pos, box_w, .. } = &back[12].kind else { panic!() };
         assert!((*pos - pos2(50.0, 60.0)).length() < 0.01 && (box_w - 200.0).abs() < 0.01, "on a turned page: {pos:?} {box_w}");
-        assert_eq!(back[13].color, [255, 0, 0], "CMYK red");
-        assert_eq!(back[13].wrap_w, Some(200.0), "the width chosen there, kept while editing");
-        assert!(back[14].width == 1.0 && back[14].style.line.is_none(), "{:?}", back[14]);
+        assert_eq!(back[12].color, [255, 0, 0], "CMYK red");
+        assert_eq!(back[12].wrap_w, Some(200.0), "the width chosen there, kept while editing");
+        assert!(back[13].width == 1.0 && back[13].style.line.is_none(), "{:?}", back[13]);
         let mut whole = annots[13].clone();
         whole.translate_whole(egui::vec2(30.0, 0.0));
-        assert!(same(&back[15], &whole), "{:?}", back[15].kind);
-        assert!(matches!(back[16].kind, Kind::Line { .. }), "an arrow without ends is a line");
-        let Kind::Callout { anchor, pos, box_w, .. } = &back[17].kind else { panic!() };
-        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[17].kind);
-        assert_eq!(back[17].color, [0, 0, 255], "the rich text's color");
-        assert_eq!(back[18].width, 4.0);
+        assert!(same(&back[14], &whole), "{:?}", back[14].kind);
+        assert!(matches!(back[15].kind, Kind::Line { .. }), "an arrow without ends is a line");
+        let Kind::Callout { anchor, pos, box_w, .. } = &back[16].kind else { panic!() };
+        assert!((*anchor - pos2(330.0, 120.0)).length() < 0.01 && (*pos - pos2(60.0, 450.0)).length() < 0.01 && (box_w - 240.0).abs() < 0.01, "widened, its tip left: {:?}", back[16].kind);
+        assert_eq!(back[16].color, [0, 0, 255], "the rich text's color");
+        assert_eq!(back[17].width, 4.0);
         let probe = |a: &Annot| crate::native::tests_dashes(a);
-        assert_eq!(probe(&back[18]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
+        assert_eq!(probe(&back[17]), Some(vec![12.0, 7.0]), "dashes as long as the file says");
     }
 
     /// Measurements come out as Revu's (dimension lines, polylines and
@@ -2320,13 +2314,15 @@ pub(crate) mod tests {
         let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
         let m = ViewToUser::for_page(&page).unwrap();
         let mut stamp = page.annotations_mut().create_stamp_annotation().unwrap();
-        stamp.set_bounds(stamp_bounds(&callout, &m)).unwrap();
+        // Its rectangle as 2.2 placed it (its arrowheads smaller then).
+        let [l, bt, r, t] = m.rect(callout.bounds_as_rc1().expand(callout.width + 2.0));
+        stamp.set_bounds(PdfRect::new(PdfPoints::new(bt), PdfPoints::new(l), PdfPoints::new(t), PdfPoints::new(r))).unwrap();
         let mut fonts = TextFonts::for_doc(&mut doc);
         let empty = HashMap::new();
         let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
         emit_prims(&mut doc, stamp.objects_mut(), &m, callout.prims(), &mut fonts, &mut images).unwrap();
         drop(page);
-        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false }).unwrap();
+        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0 }).unwrap();
         json.as_object_mut().unwrap().remove("parts");
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
@@ -2383,8 +2379,8 @@ pub(crate) mod tests {
         let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
         let page = doc.pages().get(0).unwrap();
         let got: Vec<(PdfPageAnnotationType, Option<String>)> = page.annotations().iter().map(|a| (a.annotation_type(), a.contents())).collect();
-        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [PdfPageAnnotationType::Line, PdfPageAnnotationType::FreeText]);
-        assert_eq!(got[1].1.as_deref(), Some("Résumé of laps"));
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [PdfPageAnnotationType::FreeText], "its extra leader in it");
+        assert_eq!(got[0].1.as_deref(), Some("Résumé of laps"));
         drop(page);
         drop(doc);
         let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
@@ -3579,7 +3575,7 @@ mod sample {
         for page in 0..2 {
             let (x0, y0) = (40.0, 40.0);
             let col = |c: usize| x0 + c as f32 * 290.0;
-            label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), &format!("Greenline 2.3 sample, sheet {}{}: every markup is a separate annotation. Try editing each one in Revu, then save.", page + 1, if page == 1 { " (turned 90°)" } else { "" }));
+            label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), &format!("Greenline 2.3 sample, sheet {}{}: every markup is a separate annotation. Try editing each one in Revu, then save.", page + 1, if page == 1 { " (kept turned 90° inside the PDF, as scanned sets often are: it should look just like sheet 1)" } else { "" }));
 
             label(&mut annots, &mut add, page, pos2(col(0), y0 + 10.0), "1. Text box. Change the wording, the font size, and the color.");
             add(&mut annots, page, green, Kind::Text { pos: pos2(col(0), y0 + 30.0), box_w: 200.0, text: "Verify sill flashing extends past the jamb".into(), size: 12.0 });
@@ -3590,10 +3586,10 @@ mod sample {
             annots[i].style.runs = vec![Run { len: 5, fmt: Fmt { bold: true, ..Default::default() } }];
             annots[i].style.align = HAlign::Center;
 
-            label(&mut annots, &mut add, page, pos2(col(2), y0 + 10.0), "3. Callout. Edit the wording, then drag the arrow tip somewhere else.");
+            label(&mut annots, &mut add, page, pos2(col(2), y0 + 10.0), "3. Callout. Edit the words first, moving nothing; then move the box, then the tip.");
             add(&mut annots, page, green, Kind::Callout { anchor: pos2(col(2) + 250.0, y0 + 140.0), pos: pos2(col(2), y0 + 30.0), box_w: 170.0, text: "Sealant joint at transition".into(), size: 12.0, leaders: vec![] });
 
-            label(&mut annots, &mut add, page, pos2(col(3), y0 + 10.0), "4. Callout with three leaders: a callout and two grouped arrows. Move it.");
+            label(&mut annots, &mut add, page, pos2(col(3), y0 + 10.0), "4. Callout with three leaders, all one callout. Move the box alone, then each tip.");
             add(&mut annots, page, blue, Kind::Callout { anchor: pos2(col(3) + 60.0, y0 + 170.0), pos: pos2(col(3), y0 + 30.0), box_w: 150.0, text: "Typ. all anchors".into(), size: 12.0, leaders: vec![pos2(col(3) + 160.0, y0 + 180.0), pos2(col(3) + 240.0, y0 + 150.0)] });
 
             let y1 = y0 + 230.0;
@@ -3609,21 +3605,21 @@ mod sample {
             annots[i].style.align = HAlign::Right;
             annots[i].style.runs = vec![Run { len: 7, fmt: Fmt::default() }, Run { len: 3, fmt: Fmt { underline: true, ..Default::default() } }];
 
-            label(&mut annots, &mut add, page, pos2(col(2), y1), "7. Arrow and line. Drag their ends; change the arrowhead.");
+            label(&mut annots, &mut add, page, pos2(col(2), y1), "7. Arrow and line. Drag their ends: does the arrowhead keep its shape? Then change it.");
             add(&mut annots, page, blue, Kind::Arrow { a: pos2(col(2), y1 + 40.0), b: pos2(col(2) + 220.0, y1 + 90.0) });
             add(&mut annots, page, black, Kind::Line { a: pos2(col(2), y1 + 120.0), b: pos2(col(2) + 220.0, y1 + 120.0) });
 
             label(&mut annots, &mut add, page, pos2(col(3), y1), "8. Non-ASCII text: Ø, ±, ° and an em dash. Check they show.");
             add(&mut annots, page, black, Kind::Text { pos: pos2(col(3), y1 + 20.0), box_w: 220.0, text: "Ø6\" sleeve ±1/4\" at 45° — typ.".into(), size: 12.0 });
 
-            label(&mut annots, &mut add, page, pos2(col(3), y1 + 70.0), "9. Half-transparent fill, text in the middle of a tall box. After an edit, the fill clears and the text moves to the top. Is that acceptable?");
+            label(&mut annots, &mut add, page, pos2(col(3), y1 + 70.0), "9. Half-transparent fill, text in the middle of a tall box. Edit the words: do the fill and the middle stay?");
             let i = add(&mut annots, page, blue, Kind::Text { pos: pos2(col(3), y1 + 95.0), box_w: 200.0, text: "See detail 4/A501".into(), size: 11.0 });
             annots[i].style.fill = Some(Fill { color: [0, 88, 220], alpha: 60 });
             annots[i].style.valign = crate::annot::VAlign::Middle;
             annots[i].style.box_h = Some(70.0);
 
             let y2 = y1 + 220.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y2), "10. Shapes: cloud, rectangle (filled), ellipse, highlight, polyline, hatched polygon, pen. Resize or reshape each, change colors and widths, make the rectangle cloudy. (The hatch draws plainly once edited.)");
+            label(&mut annots, &mut add, page, pos2(col(0), y2), "10. Shapes: cloud, filled rectangle, ellipse, highlight, polyline, hatched polygon, pen. Move, resize, reshape and recolor each; make the rectangle cloudy. Does the hatch stay?");
             let y3 = y2 + 40.0;
             add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
             let i = add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
@@ -3648,17 +3644,17 @@ mod sample {
             label(&mut annots, &mut add, page, pos2(col(0), y4 + 80.0), "Then save, and send the file back: opened in Greenline, the edits made here should come back as Greenline markups.");
         }
         // Sheet 3: what Revu writes for what Greenline doesn't pass to it yet
-        // (hatches, symbol line types, see-through fills, text set lower in
-        // its box, callouts with more leaders), so Greenline can write the same.
+        // (symbol line types), what its pen and arrowheads do, so Greenline
+        // can do the same.
         let page = 2;
         let (x0, y0) = (40.0, 40.0);
         label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), "Sheet 3: made in Revu. Using Revu's own tools (not Greenline's), make each markup below inside its box. This shows how Revu saves them, so Greenline can keep them.");
         let items = [
-            "13. A callout with two or more leaders (Revu's callout tool, leaders added as Revu allows).",
-            "14. A rectangle with a hatch fill from your Revu hatch library. Write the hatch's name next to it.",
-            "15. Two lines: one with a line type that has symbols (fence, insulation...), one with a plain dashed line type. Write their names.",
-            "16. A rectangle with a see-through fill (say 50%) and a solid outline (100%).",
-            "17. A tall text box with its text set to the middle, and one set to the bottom.",
+            "13. A pen stroke drawn with Revu's own pen. Can you move its points? Does item 10's pen act the same?",
+            "14. Three lines with line types from your library: one with only dashes, one with symbols (fence, insulation...), and the symbol one your firm uses most. Write their names.",
+            "15. Three arrows with Revu's arrow tool, 0.5 pt, 1.5 pt and 4 pt wide, and a callout 4 pt wide.",
+            "16. A text box and a callout with a see-through fill (say 50%).",
+            "17. Anything Revu does to a Greenline markup that surprised you: copy the markup here and say what.",
             "18. Back on sheet 1: give item 10's hatched polygon a hatch from your library, and item 5's callout a symbol line type.",
         ];
         for (n, text) in items.iter().enumerate() {
