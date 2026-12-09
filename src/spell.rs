@@ -251,7 +251,40 @@ impl Dict {
     }
 
     /// Up to `n` likely words for a misspelled `word`, cased like it.
+    /// Up to `n` known words near `word`, nearest first, in its capitals. A
+    /// compound (`roof-to-wall`) is mended part by part. Remembered for the
+    /// last few words asked about (a menu asks again each time it's drawn).
     pub fn suggest(&self, word: &str, n: usize) -> Vec<String> {
+        type Seen = Vec<((String, usize), Vec<String>)>;
+        static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Vec::new());
+        let key = (word.to_string(), n);
+        if let Some(hit) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+            return hit.1.clone();
+        }
+        let got = self.suggest_now(word, n);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 32 {
+            seen.remove(0);
+        }
+        seen.push((key, got.clone()));
+        got
+    }
+
+    fn suggest_now(&self, word: &str, n: usize) -> Vec<String> {
+        // A compound: its first misspelled part mended, the rest kept.
+        if word.contains('-') {
+            let parts: Vec<&str> = word.split('-').collect();
+            let Some(i) = parts.iter().position(|p| !p.is_empty() && !self.ok(p)) else { return Vec::new() };
+            return self
+                .suggest_now(parts[i], n)
+                .into_iter()
+                .map(|fix| {
+                    let mut v: Vec<&str> = parts.clone();
+                    v[i] = &fix;
+                    v.join("-")
+                })
+                .collect();
+        }
         let lower = word.to_lowercase();
         let one = edits(&lower);
         let mut found: Vec<String> = Vec::new();
@@ -260,9 +293,16 @@ impl Dict {
                 found.push(e.clone());
             }
         }
+        // Two edits away: a bounded search (a long word has millions of them).
+        let mut budget: usize = 400_000;
         if found.len() < n {
-            for e in one.iter().take(4000) {
-                for e2 in edits(e) {
+            for e in &one {
+                let two = edits(e);
+                budget = match budget.checked_sub(two.len()) {
+                    Some(b) => b,
+                    None => break,
+                };
+                for e2 in two {
                     if self.words.contains(&e2) && !found.contains(&e2) && e2 != lower {
                         found.push(e2);
                     }
@@ -344,8 +384,8 @@ fn distance(a: &str, b: &str) -> usize {
     for (i, row) in d.iter_mut().enumerate() {
         row[0] = i;
     }
-    for j in 0..=b.len() {
-        d[0][j] = j;
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=a.len() {
         for j in 1..=b.len() {
@@ -390,6 +430,20 @@ pub fn misspelled(text: &str) -> Vec<std::ops::Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_compounds_are_mended_part_by_part_and_quickly() {
+        let d = Dict::new(&[]);
+        for w in ["roof", "to", "wall", "air", "barrier", "transition", "membrane"] {
+            assert!(d.ok(w), "{w}");
+        }
+        let t = std::time::Instant::now();
+        let got = d.suggest("roof-to-wall-air-barrier-transition-membraine", 5);
+        assert!(got.iter().any(|s| s == "roof-to-wall-air-barrier-transition-membrane"), "{got:?}");
+        // A long run of letters that's no word at all is given up on in time.
+        d.suggest("qzxwvkjqzxwvkjqzxwvkjqzxwvkjqzxwvkjqzxwvkj", 5);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
 
     #[test]
     fn knows_words_their_forms_and_trade_terms() {

@@ -879,6 +879,21 @@ impl Annot {
         }
     }
 
+    /// The box turning and mirroring go round: `extent`, but with notes and
+    /// images (which stay upright) as their centers, the points that do turn.
+    /// A quarter turn about its center turns it into itself, so a turn one way
+    /// and then the other goes round the same center and puts everything back.
+    pub fn turn_extent(&self) -> Rect {
+        let at = |p: Pos2| Rect::from_min_max(p, p);
+        let note = self.text_box().map(|r| at(r.center()));
+        match &self.kind {
+            Kind::Callout { anchor, leaders, .. } => leaders.iter().fold(note.unwrap_or(Rect::NOTHING).union(at(*anchor)), |r, t| r.union(at(*t))),
+            Kind::Text { .. } => note.unwrap_or(Rect::NOTHING),
+            Kind::Image { rect, .. } => at(rect.center()),
+            _ => self.extent(),
+        }
+    }
+
     /// Turns the markup a quarter about `c`, clockwise on the sheet (or
     /// counterclockwise). Notes and images stay upright, centered where they go.
     pub fn rotate_about(&mut self, c: Pos2, clockwise: bool) {
@@ -1556,6 +1571,42 @@ pub fn simplify(pts: &[Pos2], eps: f32) -> Vec<Pos2> {
     }
 }
 
+/// The markups (by index) that go into the sheet with an erased area they're
+/// grouped with (a break line and the drawing it hides): an editable export
+/// burns them in too, as a line movable elsewhere would leave its erasure behind.
+pub fn burned_with_erasure(annots: &[Annot]) -> std::collections::HashSet<usize> {
+    let erased: std::collections::HashSet<(usize, u64)> = annots.iter().filter(|a| a.style.erase && a.style.flat).filter_map(|a| a.group.map(|g| (a.page, g))).collect();
+    (0..annots.len()).filter(|&i| !annots[i].style.flat && annots[i].group.is_some_and(|g| erased.contains(&(annots[i].page, g)))).collect()
+}
+
+/// A break line from `a` to `b` cutting a drawing short, the drawing hidden on the side
+/// `side` is on, as far from the line as `side` is: the line's points (straight, with the
+/// standard Z in its middle) and the outline of the part it hides, kept on a `page` that
+/// size. None while `side` is (nearly) on the line or the line is too short.
+pub fn breakline(a: Pos2, b: Pos2, side: Pos2, page: Vec2) -> Option<(Vec<Pos2>, Vec<Pos2>)> {
+    let len = (b - a).length();
+    if len < 4.0 {
+        return None;
+    }
+    let u = (b - a) / len;
+    let mut n = u.rot90();
+    let mut depth = (side - a).dot(n);
+    if depth < 0.0 {
+        n = -n;
+        depth = -depth;
+    }
+    if depth < 1.0 {
+        return None;
+    }
+    // The Z: a little more than a tenth of the line, kept readable on short and long ones.
+    let w = (len * 0.06).clamp(3.0, 12.0);
+    let mid = a + (b - a) / 2.0;
+    let line = vec![a, mid - u * w, mid - u * (w / 3.0) + n * (w * 1.6), mid + u * (w / 3.0) - n * (w * 1.6), mid + u * w, b];
+    let sheet = Rect::from_min_size(Pos2::ZERO, page);
+    let hidden = [a, b, b + n * depth, a + n * depth].into_iter().map(|p| sheet.clamp(p)).collect();
+    Some((line, hidden))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1870,32 +1921,4 @@ mod tests {
             assert!(!r.shrink(1.0).contains(*p), "{p:?}");
         }
     }
-}
-
-/// A break line from `a` to `b` cutting a drawing short, the drawing hidden on the side
-/// `side` is on, as far from the line as `side` is: the line's points (straight, with the
-/// standard Z in its middle) and the outline of the part it hides, kept on a `page` that
-/// size. None while `side` is (nearly) on the line or the line is too short.
-pub fn breakline(a: Pos2, b: Pos2, side: Pos2, page: Vec2) -> Option<(Vec<Pos2>, Vec<Pos2>)> {
-    let len = (b - a).length();
-    if len < 4.0 {
-        return None;
-    }
-    let u = (b - a) / len;
-    let mut n = u.rot90();
-    let mut depth = (side - a).dot(n);
-    if depth < 0.0 {
-        n = -n;
-        depth = -depth;
-    }
-    if depth < 1.0 {
-        return None;
-    }
-    // The Z: a little more than a tenth of the line, kept readable on short and long ones.
-    let w = (len * 0.06).clamp(3.0, 12.0);
-    let mid = a + (b - a) / 2.0;
-    let line = vec![a, mid - u * w, mid - u * (w / 3.0) + n * (w * 1.6), mid + u * (w / 3.0) - n * (w * 1.6), mid + u * w, b];
-    let sheet = Rect::from_min_size(Pos2::ZERO, page);
-    let hidden = [a, b, b + n * depth, a + n * depth].into_iter().map(|p| sheet.clamp(p)).collect();
-    Some((line, hidden))
 }

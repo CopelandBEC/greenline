@@ -599,6 +599,8 @@ pub struct App {
     layout: Option<Layout>,
     /// Values typed into the PDF's own form fields (`Sidecar::fields`).
     fields: crate::forms::Values,
+    /// A line to add to the next export's report (break lines fixed in the page).
+    export_note: Option<String>,
     /// The PDF's form fields where they sit on the arranged pages (from the worker).
     form: Vec<FormField>,
     /// The text or list field being filled in: its name and widget (index into `form`).
@@ -707,6 +709,7 @@ pub struct App {
     paste_req: Option<(bool, Option<Pos2>)>,
     /// Pages' characters and their boxes (document generation, page), for highlighting text.
     page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
+    /// Pages whose characters are on their way (`Req::Chars`).
     chars_asked: HashSet<(u64, usize)>,
     /// A highlight being dragged along text: the character it started on.
     text_hl: Option<usize>,
@@ -866,6 +869,7 @@ impl App {
             scales: Vec::new(),
             layout: None,
             fields: Default::default(),
+            export_note: None,
             form: Vec::new(),
             field_edit: None,
             page_sel: BTreeSet::new(),
@@ -1823,6 +1827,9 @@ impl App {
                 if missing > 0 {
                     body += &format!("\n{missing} character(s) had no font and became '?'");
                 }
+                if let Some(note) = self.export_note.take() {
+                    body += &format!("\n{note}");
+                }
                 self.notify("Export complete", body, Some(p), true);
             }
             Err(e) => self.notify("Export failed", e, None, false),
@@ -1853,6 +1860,10 @@ impl App {
             return;
         }
         let Some(src) = self.path.clone() else { return };
+        // Break lines go into the sheet with what they hide (`annot::burned_with_erasure`): say so.
+        let lines = crate::annot::burned_with_erasure(&self.annots).len();
+        self.export_note = (mode == ExportMode::Editable && lines > 0)
+            .then(|| format!("{} fixed in the page (moving one in another program would leave the drawing hidden where it was)", if lines == 1 { "The break line is".to_string() } else { format!("{lines} break lines are") }));
         let author = if self.prefs.author.trim().is_empty() { default_author() } else { self.prefs.author.trim().to_string() };
         // In a process of its own, so the sheets keep rendering meanwhile; it reads the
         // markups from their file, so they're saved first.
@@ -1978,16 +1989,26 @@ impl App {
             }
             Pick::AddTemplate => {
                 let own = crate::templates::own_dir();
-                let mut n = 0;
+                let (mut n, mut renamed, mut failed) = (0, Vec::new(), Vec::new());
                 for p in paths {
-                    let to = p.file_name().map(|f| own.join(f));
-                    if let Some(to) = to.filter(|_| std::fs::create_dir_all(&own).is_ok()) {
-                        if std::fs::copy(&p, &to).is_ok() {
+                    match crate::templates::add(&p, &own) {
+                        Ok(to) => {
                             n += 1;
+                            if to.file_name() != p.file_name() {
+                                renamed.push(to.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+                            }
                         }
+                        Err(e) => failed.push(format!("{} ({e})", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())),
                     }
                 }
-                self.toast(format!("Added {n} template{} (kept in {})", if n == 1 { "" } else { "s" }, own.display()));
+                let mut said = format!("Added {n} template{} (kept in {})", if n == 1 { "" } else { "s" }, own.display());
+                if !renamed.is_empty() {
+                    said += &format!(" · another of the same name was there, so it's “{}”", renamed.join("”, “"));
+                }
+                if !failed.is_empty() {
+                    said += &format!(" · couldn't add {}", failed.join(", "));
+                }
+                self.toast(said);
                 if let Some(nd) = &mut self.new_doc {
                     nd.scanned = None;
                 }
@@ -2299,12 +2320,7 @@ impl App {
                     self.find.more |= more;
                     self.on_found(page, hits);
                 }
-                Resp::Chars { generation, page, chars } => {
-                    if self.page_chars.len() > 64 {
-                        self.page_chars.clear();
-                    }
-                    self.page_chars.insert((generation, page), chars);
-                }
+                Resp::Chars { generation, page, chars } => self.took_chars(generation, page, chars),
                 Resp::PageText { generation, page, text, runs } if generation == self.generation => {
                     self.scale_win.found.insert(page, measure::find_scales(&text));
                     self.scale_win.found_at.insert(page, measure::find_scales_at(&runs));
@@ -3211,6 +3227,14 @@ impl App {
         }
     }
 
+    /// Keeps what's typed into the form field being filled in.
+    fn commit_field_edit(&mut self) {
+        let Some(e) = self.field_edit.take() else { return };
+        if let Some(name) = self.form.get(e.at).map(|f| f.name.clone()) {
+            self.set_field(&name, e.text);
+        }
+    }
+
     /// Gives form field `name` value `v` (one undo step) and shows the pages with it.
     fn set_field(&mut self, name: &str, v: String) {
         if self.read_only {
@@ -3643,7 +3667,11 @@ impl App {
         self.selected = vec![id];
     }
 
+    /// Ends any typing under way: a note, a dimension's value, a form field.
+    /// (Called before the document is saved, parked or closed, and before undo.)
     fn commit_edit(&mut self) {
+        self.commit_dim_edit();
+        self.commit_field_edit();
         if let Some(id) = self.editing.take() {
             if self.find(id).is_some_and(|a| text_of(a).trim().is_empty()) {
                 self.annots.retain(|a| a.id != id);
@@ -3699,6 +3727,34 @@ impl App {
             Some(_) => vec![id],
             None => vec![],
         }
+    }
+
+    /// A page's characters, in: kept (a few pages' worth), and no longer on their way.
+    fn took_chars(&mut self, generation: u64, page: usize, chars: Arc<Vec<(char, Rect)>>) {
+        if self.page_chars.len() > 64 {
+            self.page_chars.clear();
+        }
+        self.chars_asked.remove(&(generation, page));
+        self.page_chars.insert((generation, page), chars);
+    }
+
+    /// Whether to ask for a page's characters: not kept, nor on their way (then marked so).
+    fn ask_chars(&mut self, key: (u64, usize)) -> bool {
+        !self.page_chars.contains_key(&key) && self.chars_asked.insert(key)
+    }
+
+    /// Every markup on `page` to select, with what's grouped with it (a break
+    /// line's erased area, which can't be picked on its own).
+    fn all_on(&self, page: usize) -> Vec<u64> {
+        let mut out = Vec::new();
+        for a in self.annots.iter().filter(|a| a.page == page && !a.style.flat) {
+            for id in self.with_group(a.id, false) {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
     }
 
     fn select_more(&mut self, ids: Vec<u64>) {
@@ -3865,7 +3921,7 @@ impl App {
         let mut mids: HashMap<usize, Rect> = HashMap::new();
         for a in self.annots.iter().filter(|a| self.selected.contains(&a.id)) {
             let r = mids.entry(a.page).or_insert(Rect::NOTHING);
-            *r = r.union(a.extent());
+            *r = r.union(a.turn_extent());
         }
         self.edit_selected(|a| {
             let c = mids[&a.page].center();
@@ -4300,8 +4356,9 @@ impl App {
                     ui.close();
                 }
                 if ui.add(egui::Button::new("Select all on this page").shortcut_text("Ctrl+A")).clicked() {
-                    let page = self.current_page();
-                    self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
+                    // The page clicked on, not the one in the middle of the view.
+                    let page = at.and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
+                    self.selected = self.all_on(page);
                     ui.close();
                 }
                 ui.separator();
@@ -4651,7 +4708,7 @@ impl App {
             if pressed(Key::A) && !self.pages.is_empty() && !self.overview {
                 let page = self.current_page();
                 self.set_tool(Tool::Select);
-                self.selected = self.annots.iter().filter(|a| a.page == page && !a.style.flat).map(|a| a.id).collect();
+                self.selected = self.all_on(page);
             }
             if pressed(Key::Num0) {
                 self.fit_width();
@@ -4890,7 +4947,7 @@ impl App {
         if self.tool == Tool::Highlight {
             if let Some(pg) = self.hover.and_then(|h| self.page_at(h)) {
                 let key = (self.generation, pg);
-                if self.chars_asked.insert(key) {
+                if self.ask_chars(key) {
                     if let Some(w) = &self.worker {
                         w.send(Req::Chars { generation: self.generation, page: pg });
                     }
@@ -13138,10 +13195,30 @@ mod tests {
         app.turn_selected(Turn::FlipHorizontal);
         let after = app.find(t).unwrap().text_box().unwrap();
         assert_eq!(after.size(), before.size());
-        assert!((after.center().x - (100.0 + 500.0 - before.center().x)).abs() < 0.01);
+        // About the middle of the line and the note's middle.
+        assert!((after.center().x - 100.0).abs() < 0.01, "{after:?}");
         // One undo step each.
         app.undo();
         assert_eq!(app.find(t).unwrap().text_box().unwrap(), before);
+    }
+
+    #[test]
+    fn a_wide_callout_turned_and_turned_back_is_where_it_was() {
+        let mut app = app();
+        let c = callout(&mut app, pos2(150.0, 200.0), pos2(220.0, 190.0));
+        if let Some(Kind::Callout { box_w, .. }) = app.find_mut(c).map(|a| &mut a.kind) {
+            *box_w = 160.0;
+        }
+        let before = app.find(c).unwrap().clone();
+        app.selected = vec![c];
+        for (there, back) in [(Turn::Clockwise, Turn::Counterclockwise), (Turn::Counterclockwise, Turn::Clockwise)] {
+            app.turn_selected(there);
+            app.turn_selected(back);
+            let now = app.find(c).unwrap();
+            let (Kind::Callout { anchor, .. }, Kind::Callout { anchor: was, .. }) = (&now.kind, &before.kind) else { panic!() };
+            assert!((*anchor - *was).length() < 0.01, "tip at {anchor:?}, was {was:?}");
+            assert!((now.text_box().unwrap().center() - before.text_box().unwrap().center()).length() < 0.01);
+        }
     }
 
     #[test]
@@ -13281,6 +13358,12 @@ mod tests {
         assert!((moved.min.y - 350.0).abs() < 1.0, "{moved:?}");
         app.delete_selected();
         assert!(app.annots.is_empty());
+        // Ctrl+A takes the erased area along too.
+        app.undo();
+        app.selected = app.all_on(0);
+        assert_eq!(app.selected.len(), 2);
+        app.delete_selected();
+        assert!(app.annots.is_empty(), "nothing left erased");
     }
 
     #[test]
@@ -13346,6 +13429,26 @@ mod tests {
         let (other, _) = app.dim_edit.clone().unwrap();
         app.commit_dim_edit();
         assert!(app.find(other).is_none());
+        // Still being typed when its document goes to the background: kept, and done with.
+        drag(&mut app, a, c, PLAIN);
+        let (typed, _) = app.dim_edit.clone().unwrap();
+        app.dim_edit.as_mut().unwrap().1 = "3'-0\"".into();
+        let parked = app.park();
+        assert!(app.dim_edit.is_none(), "no typing carried into the next document");
+        assert_eq!(parked.annots.iter().find(|a| a.id == typed).map(|a| a.label()), Some("3'-0\""));
+    }
+
+    #[test]
+    fn page_characters_let_go_are_asked_for_again() {
+        let mut app = app();
+        assert!(app.ask_chars((1, 0)));
+        assert!(!app.ask_chars((1, 0)), "once while on its way");
+        app.took_chars(1, 0, Arc::new(Vec::new()));
+        assert!(!app.ask_chars((1, 0)), "kept");
+        for page in 1..70 {
+            app.took_chars(1, page, Arc::new(Vec::new()));
+        }
+        assert!(app.ask_chars((1, 0)), "let go from the cache: asked again");
     }
 
     #[test]

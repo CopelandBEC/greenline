@@ -24,9 +24,42 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Template> {
     for d in dirs {
         walk(d, d, 0, &mut out);
     }
-    out.sort_by(|a, b| (a.group.to_lowercase(), a.name.to_lowercase()).cmp(&(b.group.to_lowercase(), b.name.to_lowercase())));
+    out.sort_by_key(|t| (t.group.to_lowercase(), t.name.to_lowercase()));
     out.dedup_by(|a, b| a.path == b.path);
     out
+}
+
+/// Copies the PDF at `src` into `dir` (one's own templates) under its own name,
+/// or `Name (2).pdf` and so on when another file has that name: a template
+/// already there is never replaced. The same file added again is left as it is.
+/// Where it's kept.
+pub fn add(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let bytes = std::fs::read(src)?;
+    std::fs::create_dir_all(dir)?;
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Template".into());
+    let ext = src.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "pdf".into());
+    for n in 1..1000 {
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") };
+        let to = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(mut f) => {
+                use std::io::Write;
+                if let Err(e) = f.write_all(&bytes) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&to);
+                    return Err(e);
+                }
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::read(&to).is_ok_and(|b| b == bytes) {
+                    return Ok(to);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many templates of that name"))
 }
 
 fn walk(root: &Path, d: &Path, depth: usize, out: &mut Vec<Template>) {
@@ -59,6 +92,22 @@ mod tests {
         }
         let got: Vec<(String, String)> = list(&[root.clone(), root.join("missing")]).into_iter().map(|t| (t.group, t.name)).collect();
         assert_eq!(got, [("".into(), "Cover".into()), ("11 x 17".into(), "Pad - Grid".into()), ("8.5 x 11".into(), "pad - blank".into())]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_template_of_the_same_name_is_kept_beside_not_over() {
+        let root = std::env::temp_dir().join(format!("greenline-templates-add-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (a, b, own) = (root.join("a"), root.join("b"), root.join("own"));
+        for (d, body) in [(&a, "first"), (&b, "second")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("Cover.pdf"), body).unwrap();
+        }
+        assert_eq!(add(&a.join("Cover.pdf"), &own).unwrap(), own.join("Cover.pdf"));
+        assert_eq!(add(&b.join("Cover.pdf"), &own).unwrap(), own.join("Cover (2).pdf"));
+        assert_eq!(add(&a.join("Cover.pdf"), &own).unwrap(), own.join("Cover.pdf"), "the same file again: as it was");
+        assert_eq!((std::fs::read_to_string(own.join("Cover.pdf")).unwrap(), std::fs::read_to_string(own.join("Cover (2).pdf")).unwrap()), ("first".into(), "second".into()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

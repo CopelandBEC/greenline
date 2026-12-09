@@ -1183,8 +1183,11 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
     let mut stamps: Vec<(usize, Vec<crate::native::Finish>)> = Vec::new();
     let n = doc.pages().len();
     // The markups an editable export carries (`carry`), by index into `annots`: those it makes annotations of.
+    // Flattened markups and erasures, and what's grouped with an erasure (a break line), go into the sheet.
+    let burned = crate::annot::burned_with_erasure(annots);
+    let flat = |i: usize| annots[i].style.flat || burned.contains(&i);
     let carried: Vec<usize> = match mode {
-        ExportMode::Editable => (0..annots.len()).filter(|&i| !annots[i].style.flat && (annots[i].page as PdfPageIndex) < n).collect(),
+        ExportMode::Editable => (0..annots.len()).filter(|&i| !flat(i) && (annots[i].page as PdfPageIndex) < n).collect(),
         ExportMode::Flatten => Vec::new(),
     };
     // Each one's place in that list, which its annotation is named for (ids needn't be unique: proposals').
@@ -1208,9 +1211,9 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
         // Flattened markups and erased areas are part of the sheet: burned in
         // first, in their order (an editable export too), the rest over them.
         let on_page = annots.iter().enumerate().filter(|(_, a)| a.page == pi);
-        for (i, a) in on_page.clone().filter(|(_, a)| a.style.flat).chain(on_page.filter(|(_, a)| !a.style.flat)) {
+        for (i, a) in on_page.clone().filter(|(i, _)| flat(*i)).chain(on_page.filter(|(i, _)| !flat(*i))) {
             match mode {
-                _ if a.style.flat => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
+                _ if flat(i) => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Flatten => emit_prims(&mut doc, page.objects_mut(), &m, a.prims(), &mut fonts, &mut images)?,
                 ExportMode::Editable => {
                     if stamps.last().is_none_or(|(p, _)| *p != pi) {
@@ -2547,6 +2550,39 @@ pub(crate) mod tests {
     /// A stamp moved to another page of another size comes back where it's
     /// shown there; scales find their page again when pages are swapped in
     /// another app, though no stamp is on them.
+    #[test]
+    fn an_editable_export_fixes_a_break_line_in_the_page_with_what_it_hides() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-breakline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&dir.join("src.pdf")).unwrap();
+        drop(doc);
+        let (line, hidden) = crate::annot::breakline(pos2(50.0, 300.0), pos2(350.0, 300.0), pos2(200.0, 500.0), vec2(400.0, 600.0)).unwrap();
+        let mut annots = vec![annot(0, Kind::Poly { pts: line, closed: false }), annot(0, Kind::Poly { pts: hidden, closed: true }), annot(0, Kind::Rect { rect: Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0)) })];
+        (annots[0].group, annots[1].group) = (Some(1), Some(1));
+        (annots[1].style.flat, annots[1].style.erase) = (true, true);
+        for (i, a) in annots.iter_mut().enumerate() {
+            a.id = i as u64 + 1;
+        }
+        assert_eq!(crate::annot::burned_with_erasure(&annots), [0].into());
+        let out = dir.join("out.pdf");
+        export(pdfium, &dir.join("src.pdf"), None, &out, &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        // Only the rectangle stays a markup; the line is drawn into the page.
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&out).unwrap()).expect("carried markups");
+        assert_eq!(c.annots.iter().map(|a| a.kind_name()).collect::<Vec<_>>(), ["Rectangle"]);
+        let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        assert_eq!(page.annotations().len(), 1);
+        let img = render_page_region(&page, 1.0, [0, 0], [400, 600]).unwrap();
+        assert!((40..360).any(|x| (290..310).any(|y| img.pixels[y * 400 + x].g() < 100)), "the line is in the page");
+        drop(page);
+        drop(doc);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn carried_markups_find_their_pages() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
