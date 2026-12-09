@@ -187,21 +187,23 @@ pub struct Doc {
     pub scales: Vec<Scale>,
     /// Its pages as the reviewer arranged them (none: the PDF's own order).
     pub pages: Option<Layout>,
+    /// Values typed into the PDF's form fields (`Sidecar::fields`).
+    pub fields: crate::forms::Values,
 }
 
 impl Doc {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         // Canonical, as the app opens it, so both find the same markups file.
         let path = dunce::canonicalize(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        let (annots, scales, pages) = match sidecar::load(&path)? {
-            Some(s) => (s.annots, s.scales, s.pages),
+        let (annots, scales, pages, fields) = match sidecar::load(&path)? {
+            Some(s) => (s.annots, s.scales, s.pages, s.fields),
             // No markups of its own: those an editable export carries, as the app takes them in.
             None => match crate::pdf::pdfium().ok().and_then(|p| crate::pages::carried(p, &crate::pages::Held::open(&path).ok()?)) {
-                Some(c) => (c.annots, c.scales, None),
-                None => (Vec::new(), Vec::new(), None),
+                Some(c) => (c.annots, c.scales, None, Default::default()),
+                None => (Vec::new(), Vec::new(), None, Default::default()),
             },
         };
-        Ok(Self { path, annots, scales, pages })
+        Ok(Self { path, annots, scales, pages, fields })
     }
 
     /// Whether a proposal's pages count in this document's arrangement.
@@ -359,7 +361,7 @@ fn overlay(a: &Args, doc: &Doc, pages: &[Vec2], page: usize, units: Units) -> an
 
 fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Value> {
     let units = a.units().map_err(anyhow::Error::msg)?;
-    let d = crate::pages::open(pdfium, &doc.path, doc.pages.as_ref())?;
+    let d = crate::pages::open_held(pdfium, &crate::pages::Held::open(&doc.path)?.filled(pdfium, &doc.fields)?, doc.pages.as_ref())?;
     let pages = page_sizes(&d);
     match cmd {
         "info" => {
@@ -608,7 +610,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
             not_source(&out, &doc.path)?;
             let author = a.get("author").map(str::to_string).unwrap_or_else(|| "Greenline".into());
             let images = render::load_images(&annots)?;
-            let missing = render::export(pdfium, &doc.path, doc.pages.as_ref(), &out, &annots, &images, mode, &author, &scales)?;
+            let missing = render::export_with(pdfium, &doc.path, doc.pages.as_ref(), &doc.fields, &out, &annots, &images, mode, &author, &scales)?;
             Ok(json!({ "file": out, "markups": annots.len(), "characters_without_font": missing }))
         }
         "shrink" => {
@@ -619,7 +621,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
             if !(50.0..=1200.0).contains(&dpi) {
                 anyhow::bail!("--dpi must be 50 to 1200");
             }
-            let r = render::shrink(pdfium, &doc.path, doc.pages.as_ref(), &out, dpi)?;
+            let r = render::shrink_with(pdfium, &doc.path, doc.pages.as_ref(), &doc.fields, &out, dpi)?;
             Ok(json!({ "file": out, "bytes_before": r.before, "bytes_after": r.after, "images_recompressed": r.recompressed, "images_kept": r.kept, "check_pages": r.check_pages }))
         }
         _ => unreachable!(),

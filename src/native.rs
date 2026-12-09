@@ -423,7 +423,7 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
 /// The PDF in `bytes`, its dictionaries only: only they are read or changed
 /// here, so the drawings' streams (most of a set) are left unread, but for the
 /// streams other objects are kept in. (Emptied, lopdf would read them in after.)
-fn load_light(bytes: &[u8]) -> lopdf::Result<lopdf::Document> {
+pub(crate) fn load_light(bytes: &[u8]) -> lopdf::Result<lopdf::Document> {
     load_keeping(bytes, &[])
 }
 

@@ -24,6 +24,10 @@ pub struct Sidecar {
     /// Markups and scales count pages in this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<Layout>,
+    /// Values typed into the PDF's own form fields, by full field name
+    /// (the PDF itself is never changed: they're filled in as it's opened).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: crate::forms::Values,
 }
 
 /// ~/.local/share/greenline on Linux, %APPDATA%\\Greenline on Windows.
@@ -180,8 +184,8 @@ pub fn lock(pdf: &Path) -> anyhow::Result<Option<std::fs::File>> {
 }
 
 /// Writes the markups file `f` for `pdf`.
-pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>) -> anyhow::Result<()> {
-    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned() };
+pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>, fields: &crate::forms::Values) -> anyhow::Result<()> {
+    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned(), fields: fields.clone() };
     write(f, &s)
 }
 

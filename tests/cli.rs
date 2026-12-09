@@ -191,7 +191,7 @@ fn pages_count_in_the_order_the_reviewer_arranged() {
     let real = dunce::canonicalize(&env.pdf).unwrap();
     let stem = format!("sheet-{:016x}.json", greenline::sidecar::fnv(real.as_os_str().as_encoded_bytes()));
     let layout = insert_pages(&Layout::identity(1), 0, vec![Src::Blank { width: 396.0, height: 612.0 }]);
-    let sidecar = greenline::sidecar::Sidecar { pdf: real, annots: Vec::new(), scales: Vec::new(), accepted: Vec::new(), pages: Some(layout) };
+    let sidecar = greenline::sidecar::Sidecar { pdf: real, annots: Vec::new(), scales: Vec::new(), accepted: Vec::new(), pages: Some(layout), fields: Default::default() };
     let data = env.dir.join("data/greenline");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join(stem), serde_json::to_vec(&sidecar).unwrap()).unwrap();

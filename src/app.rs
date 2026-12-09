@@ -6,7 +6,8 @@ use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::proposals::{self, Proposals};
 use crate::quickbar::{Action, Dock};
-use crate::render::{ExportMode, Layer, Req, Resp, Worker};
+use crate::forms;
+use crate::render::{ExportMode, FormField, Layer, Req, Resp, Worker};
 use crate::sidecar;
 use crate::stamps;
 use egui::emath::GuiRounding;
@@ -153,6 +154,14 @@ struct PageTex {
     flat: u64,
 }
 
+/// A text or list field of the PDF's form being filled in on the sheet:
+/// which (index into `App::form`) and what's typed so far.
+struct FieldEdit {
+    at: usize,
+    text: String,
+    focus: bool,
+}
+
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
 /// (pixels at that scale) and the scale's bits.
 type TileKey = (usize, [i32; 2], u32);
@@ -265,6 +274,8 @@ struct Parked {
     annots: Vec<Annot>,
     scales: Vec<Scale>,
     layout: Option<Layout>,
+    fields: crate::forms::Values,
+    form: Vec<FormField>,
     scale_found: HashMap<usize, Vec<(String, f64)>>,
     scale_found_at: HashMap<usize, Vec<(String, f64, Rect)>>,
     scale_asked: HashSet<usize>,
@@ -391,7 +402,8 @@ struct InsertWin {
 
 /// An undo step: the markups and scales before a change, and the pages'
 /// arrangement and sizes when it rearranged them.
-type Step = (Vec<Annot>, Vec<Scale>, Option<PageStep>);
+/// Markups, scales, the arrangement if it changed, and the form values if they did.
+type Step = (Vec<Annot>, Vec<Scale>, Option<PageStep>, Option<crate::forms::Values>);
 
 /// What an undo step that rearranged pages puts back: the arrangement and page
 /// sizes, and the proposed markups and scales the change took out of the
@@ -585,6 +597,12 @@ pub struct App {
     scales: Vec<Scale>,
     /// Its pages as arranged (moved, deleted, added); none for the PDF's own order.
     layout: Option<Layout>,
+    /// Values typed into the PDF's own form fields (`Sidecar::fields`).
+    fields: crate::forms::Values,
+    /// The PDF's form fields where they sit on the arranged pages (from the worker).
+    form: Vec<FormField>,
+    /// The text or list field being filled in: its name and widget (index into `form`).
+    field_edit: Option<FieldEdit>,
     /// Pages picked in the overview (Ctrl/Shift+click), to move or delete together.
     page_sel: BTreeSet<usize>,
     /// Pages being dragged to a new place in the sidebar or overview.
@@ -847,6 +865,9 @@ impl App {
             annots: Vec::new(),
             scales: Vec::new(),
             layout: None,
+            fields: Default::default(),
+            form: Vec::new(),
+            field_edit: None,
             page_sel: BTreeSet::new(),
             page_drag: None,
             page_op: None,
@@ -1015,6 +1036,8 @@ impl App {
         swap(&mut self.annots, &mut p.annots);
         swap(&mut self.scales, &mut p.scales);
         swap(&mut self.layout, &mut p.layout);
+        swap(&mut self.fields, &mut p.fields);
+        swap(&mut self.form, &mut p.form);
         swap(&mut self.scale_win.found, &mut p.scale_found);
         swap(&mut self.scale_win.found_at, &mut p.scale_found_at);
         swap(&mut self.scale_win.asked, &mut p.scale_asked);
@@ -1351,7 +1374,7 @@ impl App {
                 continue;
             };
             self.saver.flush();
-            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref()) {
+            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref(), &p.fields) {
                 Ok(()) => p.dirty = false,
                 Err(e) => failed = Some(format!("AUTOSAVE FAILED for {}: {e}", pdf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             }
@@ -1588,6 +1611,9 @@ impl App {
         self.annots = Vec::new();
         self.scales = Vec::new();
         self.layout = None;
+        self.fields = Default::default();
+        self.form = Vec::new();
+        self.field_edit = None;
         self.accepted = Vec::new();
         self.building = None;
         self.find.hits.clear();
@@ -1612,6 +1638,7 @@ impl App {
                 self.scales = s.scales;
                 self.accepted = s.accepted;
                 self.layout = s.pages;
+                self.fields = s.fields;
             }
             Ok(None) => restore = true,
             // Never autosave over a markups file we couldn't read (but an editable
@@ -1625,7 +1652,7 @@ impl App {
         self.read_only_why = why.unwrap_or_default();
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
-        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), restore });
+        w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone(), restore });
         self.props = Proposals::default();
         self.props_path = Some(proposals::file_for(&path));
         self.markups_file = Some(sidecar::file_for(&path));
@@ -1661,7 +1688,13 @@ impl App {
             self.toast(format!("{name}: {} pages", self.pages.len()));
             return;
         }
-        self.toast(if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) });
+        let said = if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) };
+        let fields = self.form.iter().filter(|f| !f.read_only).map(|f| &f.name).collect::<HashSet<_>>().len();
+        if fields > 0 {
+            // Clicks fill it in (a drawing tool would put a markup there).
+            self.set_tool(Tool::Select);
+        }
+        self.toast(if fields > 0 { format!("{said} · a form: click a field to fill it in") } else { said });
     }
 
     fn file_name(&self) -> String {
@@ -1712,7 +1745,7 @@ impl App {
             self.status = "Making a smaller copy… (carry on meanwhile)".into();
             self.status_until = f64::INFINITY;
         } else if let Some(w) = &self.worker {
-            w.send(Req::Shrink { src, layout: self.layout.clone(), out, dpi });
+            w.send(Req::Shrink { src, layout: self.layout.clone(), fields: self.fields.clone(), out, dpi });
             self.status = "Making a smaller copy…".into();
             self.status_until = f64::INFINITY;
         }
@@ -1837,7 +1870,7 @@ impl App {
         }
         let (Some(w), Some(src)) = (&self.worker, &self.path) else { return };
         let annots: Vec<Annot> = self.annots.iter().filter(|a| a.text_size().is_none() || !text_of(a).trim().is_empty()).cloned().collect();
-        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), out, annots, mode, author, scales: self.scales.clone() });
+        w.send(Req::Export { src: src.clone(), layout: self.layout.clone(), fields: self.fields.clone(), out, annots, mode, author, scales: self.scales.clone() });
         self.status = "Exporting…".into();
         self.status_until = f64::INFINITY;
     }
@@ -2114,7 +2147,7 @@ impl App {
     /// The shown document's markups as they are now, to write to `markups_file`.
     fn sidecar_now(&self) -> Option<(PathBuf, sidecar::Sidecar)> {
         let (Some(p), Some(f)) = (&self.path, &self.markups_file) else { return None };
-        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone() }))
+        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone(), fields: self.fields.clone() }))
     }
 
     /// Autosave: hands the markups to the saver thread and carries on. A failure
@@ -2198,10 +2231,14 @@ impl App {
         let msgs: Vec<Resp> = w.rx.try_iter().collect();
         for m in msgs {
             match m {
-                Resp::Opened { generation, pages, source, carried } if generation == self.generation => self.on_opened(ctx, pages, source, carried),
+                Resp::Opened { generation, pages, source, carried, form } if generation == self.generation => {
+                    self.form = form;
+                    self.on_opened(ctx, pages, source, carried)
+                }
                 // A document that finished loading after its tab went to the background.
-                Resp::Opened { generation, pages, source, carried } => {
+                Resp::Opened { generation, pages, source, carried, form } => {
                     if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
+                        p.form = form;
                         if let Some(l) = &mut p.layout {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
@@ -2236,7 +2273,15 @@ impl App {
                         });
                     }
                 }
-                Resp::Relaid { generation, pages } if generation == self.generation => self.relaid(pages),
+                Resp::Relaid { generation, pages, form } if generation == self.generation => {
+                    self.form = form;
+                    self.relaid(pages)
+                }
+                Resp::Relaid { generation, form, .. } => {
+                    if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
+                        p.form = form;
+                    }
+                }
                 Resp::RelayoutFailed { generation, error } => self.relayout_failed(generation, error),
                 Resp::Probed(file, r) => self.probed(file, r),
                 Resp::Exported(r) => self.exported(r),
@@ -2472,6 +2517,15 @@ impl App {
         }
         let c = self.page_doc_rect(page).min + r.center().to_vec2();
         self.offset = c.to_vec2() - self.canvas.size() / (2.0 * self.zoom);
+    }
+
+    /// Brings box `r` on `page` into view if it's off the canvas, the zoom kept.
+    fn goto_rect(&mut self, page: usize, r: Rect) {
+        let d = r.translate(self.page_doc_rect(page).min.to_vec2());
+        let seen = Rect::from_min_size(self.offset.to_pos2(), self.canvas.size() / self.zoom);
+        if !seen.contains_rect(d) {
+            self.offset = d.center().to_vec2() - self.canvas.size() / (2.0 * self.zoom);
+        }
     }
 
     /// One page's matches for the current search.
@@ -3121,8 +3175,216 @@ impl App {
     // -----------------------------------------------------------------------
     // Annotation editing
 
+    /// The value form field `f` shows: typed here, or the file's own.
+    fn field_value(&self, f: &FormField) -> String {
+        self.fields.get(&f.name).cloned().unwrap_or_else(|| f.value.clone())
+    }
+
+    /// The form field that can be filled in under `p` on `page` (the smallest, if they overlap).
+    fn field_at(&self, page: usize, p: Pos2) -> Option<usize> {
+        let area = |r: Rect| r.width() * r.height();
+        (0..self.form.len()).filter(|&i| self.form[i].page == page && !self.form[i].read_only && self.form[i].rect.contains(p)).min_by(|&a, &b| area(self.form[a].rect).total_cmp(&area(self.form[b].rect)))
+    }
+
+    /// Form field `i` clicked: a box ticks or clears, a button is chosen, text
+    /// and lists open to be filled in.
+    fn use_field(&mut self, i: usize) {
+        let Some(f) = self.form.get(i).cloned() else { return };
+        match &f.kind {
+            forms::Kind::Check => {
+                let on = f.on.clone().unwrap_or_else(|| "Yes".into());
+                let v = if self.field_value(&f) == on { forms::OFF.to_string() } else { on };
+                self.set_field(&f.name, v);
+            }
+            forms::Kind::Radio => {
+                if let Some(on) = f.on.clone() {
+                    self.set_field(&f.name, on);
+                }
+            }
+            forms::Kind::Text { .. } | forms::Kind::Choice { .. } => {
+                if self.read_only {
+                    self.toast(format!("Not filled in: {}", self.read_only_why));
+                    return;
+                }
+                self.field_edit = Some(FieldEdit { at: i, text: self.field_value(&f), focus: true });
+            }
+        }
+    }
+
+    /// Gives form field `name` value `v` (one undo step) and shows the pages with it.
+    fn set_field(&mut self, name: &str, v: String) {
+        if self.read_only {
+            self.toast(format!("Not filled in: {}", self.read_only_why));
+            return;
+        }
+        let Some(own) = self.form.iter().find(|f| f.name == name).map(|f| f.value.clone()) else { return };
+        if self.fields.get(name).unwrap_or(&own) == &v {
+            return;
+        }
+        self.undo.push((self.annots.clone(), self.scales.clone(), None, Some(self.fields.clone())));
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        // The file's own value needs no keeping.
+        if v == own {
+            self.fields.remove(name);
+        } else {
+            self.fields.insert(name.to_string(), v);
+        }
+        self.changed();
+        self.refill();
+    }
+
+    /// Opens the document again with the form values as they are now (a new
+    /// generation, as for pages arranged anew); the pages showing fields are
+    /// rendered again, shown as they were until then.
+    fn refill(&mut self) {
+        if self.path.is_none() || self.pages.is_empty() {
+            return;
+        }
+        let (layout, sizes) = (self.layout_now(), self.pages.clone());
+        let taken = self.set_layout(layout, sizes);
+        self.put_back_proposals(taken);
+        let pages: HashSet<usize> = self.form.iter().map(|f| f.page).collect();
+        // Never a `flat_key` (0 or odd): these are rendered again.
+        const STALE: u64 = 2;
+        for (p, t) in self.base.iter_mut() {
+            if pages.contains(p) {
+                t.flat = STALE;
+            }
+        }
+        for (k, t) in self.patch.iter_mut() {
+            if pages.contains(&k.0) {
+                t.flat = STALE;
+            }
+        }
+        if let Some(o) = self.other.as_mut().filter(|o| o.doc.is_none()) {
+            for (p, t) in o.view.base.iter_mut() {
+                if pages.contains(p) {
+                    t.flat = STALE;
+                }
+            }
+            for (k, t) in o.view.patch.iter_mut() {
+                if pages.contains(&k.0) {
+                    t.flat = STALE;
+                }
+            }
+        }
+    }
+
+    /// The text or list field being filled in, over its place on the sheet.
+    /// Enter, Tab or a click elsewhere keeps what's typed (Tab goes on to the
+    /// next field); Esc leaves it as it was.
+    fn field_editor(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.field_edit.as_mut() else { return };
+        let Some(f) = self.form.get(e.at).cloned() else {
+            self.field_edit = None;
+            return;
+        };
+        let focus = std::mem::take(&mut e.focus);
+        let mut text = e.text.clone();
+        let at = e.at;
+        let r = Rect::from_two_pos(self.page_to_screen(f.page, f.rect.min), self.page_to_screen(f.page, f.rect.max));
+        let single = !matches!(f.kind, forms::Kind::Text { multiline: true, .. });
+        let fs = if single { (r.height() * 0.6).clamp(10.0, 16.0) } else { 13.0 };
+        let accent = SEL;
+        // Some(true): keep it; Some(false): as it was. And whether to go on to the next.
+        let mut done: Option<bool> = None;
+        let mut next = false;
+        let area = egui::Area::new(egui::Id::new("greenline-field"))
+            .fixed_pos(r.left_top())
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE.fill(ui.visuals().extreme_bg_color).stroke(Stroke::new(1.5, accent)).corner_radius(2.0).inner_margin(egui::Margin::symmetric(3, 2)).show(ui, |ui| {
+                    let w = (r.width() - 6.0).max(80.0);
+                    ui.set_min_width(w);
+                    ui.set_max_width(w.max(160.0));
+                    let edit = |ui: &mut Ui, text: &mut String, max_len: Option<usize>, password: bool, multiline: bool| {
+                        let te = if multiline { egui::TextEdit::multiline(text).desired_rows(((r.height() / 18.0) as usize).clamp(2, 8)) } else { egui::TextEdit::singleline(text) };
+                        te.id(egui::Id::new(("greenline-field", at)))
+                            .desired_width(w)
+                            .password(password)
+                            .char_limit(max_len.unwrap_or(usize::MAX))
+                            .font(FontId::proportional(fs))
+                            .frame(egui::Frame::NONE)
+                            .show(ui)
+                            .response
+                    };
+                    match &f.kind {
+                        forms::Kind::Text { multiline, max_len, password } => {
+                            let resp = edit(ui, &mut text, *max_len, *password, *multiline);
+                            if focus {
+                                resp.request_focus();
+                            }
+                            if resp.lost_focus() {
+                                let (tab, esc) = ui.input(|i| (i.key_pressed(Key::Tab), i.key_pressed(Key::Escape)));
+                                done = Some(!esc);
+                                next = tab && !esc;
+                            }
+                        }
+                        forms::Kind::Choice { options, editable, .. } => {
+                            if *editable {
+                                let resp = edit(ui, &mut text, None, false, false);
+                                if focus {
+                                    resp.request_focus();
+                                }
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
+                                    done = Some(true);
+                                    next = ui.input(|i| i.key_pressed(Key::Tab));
+                                }
+                                ui.separator();
+                            }
+                            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                for (value, label) in options {
+                                    let label = if label.is_empty() { value } else { label };
+                                    if ui.selectable_label(text == *value, label.as_str()).clicked() {
+                                        text = value.clone();
+                                        done = Some(true);
+                                    }
+                                }
+                            });
+                        }
+                        _ => done = Some(false),
+                    }
+                });
+            });
+        if done.is_none() {
+            // Esc on a list (nothing has the keyboard), or a click elsewhere.
+            let (esc, pressed, at_pointer) = ctx.input(|i| (i.key_pressed(Key::Escape), i.pointer.any_pressed(), i.pointer.interact_pos()));
+            if esc {
+                done = Some(false);
+            } else if pressed && at_pointer.is_some_and(|p| !area.response.rect.contains(p)) {
+                done = Some(true);
+            }
+        }
+        match done {
+            None => {
+                if let Some(e) = self.field_edit.as_mut() {
+                    e.text = text;
+                }
+            }
+            Some(keep) => {
+                self.field_edit = None;
+                if keep {
+                    self.set_field(&f.name, text);
+                }
+                if next {
+                    // The next field in the file's order that takes typing.
+                    let n = self.form.len();
+                    let typed = |g: &FormField| !g.read_only && matches!(g.kind, forms::Kind::Text { .. } | forms::Kind::Choice { .. });
+                    if let Some(j) = (1..n).map(|k| (at + k) % n).find(|&j| typed(&self.form[j]) && self.form[j].name != f.name) {
+                        let g = self.form[j].clone();
+                        self.goto_rect(g.page, g.rect);
+                        self.field_edit = Some(FieldEdit { at: j, text: self.field_value(&g), focus: true });
+                    }
+                }
+            }
+        }
+    }
+
     fn snapshot(&mut self) {
-        self.undo.push((self.annots.clone(), self.scales.clone(), None));
+        self.undo.push((self.annots.clone(), self.scales.clone(), None, None));
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -3646,7 +3908,7 @@ impl App {
 
     /// Puts back the markups, scales (and arrangement) of an undo or redo step;
     /// the step that takes them back again.
-    fn restore(&mut self, (annots, scales, pages): Step) -> Step {
+    fn restore(&mut self, (annots, scales, pages, fields): Step) -> Step {
         // A gesture under way holds pages by their number: cancel it before they change.
         if pages.is_some() {
             if !matches!(self.drag, Drag::None | Drag::Ignore) {
@@ -3666,7 +3928,12 @@ impl App {
             self.put_back_proposals(step.proposals);
             PageStep { layout, sizes, proposals: taken }
         });
-        (annots, scales, pages)
+        let fields = fields.map(|f| {
+            let old = std::mem::replace(&mut self.fields, f);
+            self.refill();
+            old
+        });
+        (annots, scales, pages, fields)
     }
 
     fn set_tool(&mut self, t: Tool) {
@@ -4562,6 +4829,9 @@ impl App {
     /// Esc: cancels a gesture, then closes the find bar, drops a placement or a
     /// scale tool, clears the selection, and finally returns to Select.
     fn escape(&mut self) {
+        if self.field_edit.take().is_some() {
+            return;
+        }
         // Pages being dragged stay where they are.
         if self.page_drag.take().is_some() {
             return;
@@ -4699,6 +4969,13 @@ impl App {
                     match over {
                         Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
+                        Some((pg, p)) if !mods.ctrl && self.field_at(pg, p).is_some() => {
+                            if let Some(f) = self.field_at(pg, p).map(|i| &self.form[i]) {
+                                let r = Rect::from_two_pos(self.page_to_screen(pg, f.rect.min), self.page_to_screen(pg, f.rect.max));
+                                ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(1.5, SEL), egui::StrokeKind::Outside);
+                            }
+                            CursorIcon::PointingHand
+                        }
                         // Ctrl+click on empty space drops a leader on the selected callout.
                         Some((pg, _)) if mods.ctrl && (self.sole_callout(pg).is_some() || self.sole_outline(pg).is_some()) => CursorIcon::Crosshair,
                         _ => CursorIcon::Default,
@@ -4864,7 +5141,7 @@ impl App {
             }
             Drag::Move { before, moved, .. } => {
                 if moved {
-                    self.undo.push((before, self.scales.clone(), None));
+                    self.undo.push((before, self.scales.clone(), None, None));
                     self.redo.clear();
                     self.changed();
                 }
@@ -4876,7 +5153,7 @@ impl App {
                     self.toast("That would make the polygon's outline cross itself".into());
                     return;
                 }
-                self.undo.push((before, self.scales.clone(), None));
+                self.undo.push((before, self.scales.clone(), None, None));
                 self.redo.clear();
                 self.changed();
                 // The next placement of this stamp uses the size just chosen.
@@ -4959,6 +5236,12 @@ impl App {
                     } else {
                         self.select_more(ids);
                     }
+                }
+            }
+            Tool::Select if self.hit(page, p).is_none() && self.field_at(page, p).is_some() => {
+                self.selected.clear();
+                if let Some(i) = self.field_at(page, p) {
+                    self.use_field(i);
                 }
             }
             Tool::Select => {
@@ -5806,6 +6089,7 @@ impl App {
         let whole = annot.is_none() && scale.is_none();
         let markups_file = self.markups_file.clone();
         let (mut annots_now, mut scales_now, mut accepted_now) = (self.annots.clone(), self.scales.clone(), self.accepted.clone());
+        let fields_now = self.fields.clone();
         let mut next_id = self.next_id;
         let mut next_group = self.next_group();
         // Set once the markups file has the accepted work, whatever happens to the proposals write.
@@ -5869,7 +6153,7 @@ impl App {
                 if let Some(f) = &markups_file {
                     // After any autosave still on its way, so it can't land on top.
                     self.saver.flush();
-                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref())?;
+                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref(), &fields_now)?;
                     saved = true;
                 }
             }
@@ -7777,6 +8061,7 @@ impl App {
             return Some("Click the next point · double-click or Enter finishes · Backspace takes back a point · Esc cancels");
         }
         Some(match self.tool {
+            Tool::Select if self.selected.is_empty() && self.form.iter().any(|f| !f.read_only) => "Click a form field to fill it in · Tab goes on to the next",
             Tool::Select if self.selected.is_empty() => return None,
             Tool::Select => "Drag to move · handles resize · Ctrl+R rotates · Q matches format · right-click for more",
             Tool::Callout => "Callout: press on what it points at and drag to where the note goes · a click makes a quick note",
@@ -7918,7 +8203,7 @@ impl App {
         let taken = self.set_layout(new, sizes);
         let done = if epoch != self.picture_epoch { format!("{done} (the image still being added was let go: drop it again)") } else { done };
         let (annots, scales, layout, sizes) = before;
-        self.undo.push((annots, scales, Some(PageStep { layout, sizes, proposals: taken })));
+        self.undo.push((annots, scales, Some(PageStep { layout, sizes, proposals: taken }), None));
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -8007,7 +8292,7 @@ impl App {
         let from = std::mem::replace(&mut self.generation, self.last_generation);
         self.layout = (!new.is_identity()).then_some(new);
         if let (Some(w), Some(path)) = (&self.worker, &self.path) {
-            w.send(Req::Relayout { from, generation: self.generation, path: path.clone(), layout: self.layout.clone() });
+            w.send(Req::Relayout { from, generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone() });
         }
         (self.page_y, self.doc_w, self.doc_h) = layout(&sizes);
         self.pages = sizes;
@@ -9340,6 +9625,7 @@ impl eframe::App for App {
         }
         self.text_editor(&ctx);
         self.dim_editor(&ctx);
+        self.field_editor(&ctx);
         self.scale_window(&ctx);
         self.goto_overlay(&ctx);
         self.find_bar(&ctx);
@@ -12995,6 +13281,47 @@ mod tests {
         assert!((moved.min.y - 350.0).abs() < 1.0, "{moved:?}");
         app.delete_selected();
         assert!(app.annots.is_empty());
+    }
+
+    #[test]
+    fn form_fields_are_filled_in_by_clicking_and_undone() {
+        let mut app = app();
+        let field = |name: &str, kind: forms::Kind, value: &str, at: Rect, on: Option<&str>| FormField { name: name.into(), kind, value: value.into(), read_only: false, page: 0, rect: at, on: on.map(Into::into) };
+        let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        app.form = vec![
+            field("agree", forms::Kind::Check, "Off", r(20.0, 120.0, 12.0, 12.0), Some("Yes")),
+            field("size", forms::Kind::Radio, "S", r(20.0, 160.0, 12.0, 12.0), Some("S")),
+            field("size", forms::Kind::Radio, "S", r(60.0, 160.0, 12.0, 12.0), Some("L")),
+            field("name", forms::Kind::Text { multiline: false, max_len: None, password: false }, "", r(20.0, 72.0, 280.0, 20.0), None),
+        ];
+        let at = |app: &App, x: f32, y: f32| app.page_to_screen(0, pos2(x, y));
+        // A box ticks, and clears back to the file's own value (nothing kept).
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert_eq!(app.fields.get("agree").map(String::as_str), Some("Yes"));
+        assert!(app.dirty);
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert!(!app.fields.contains_key("agree"));
+        // A button is chosen.
+        app.click(at(&app, 65.0, 165.0), false, PLAIN);
+        assert_eq!(app.fields.get("size").map(String::as_str), Some("L"));
+        // Text opens to be typed into; what's kept is one undo step.
+        app.click(at(&app, 100.0, 80.0), false, PLAIN);
+        assert_eq!(app.field_edit.as_ref().map(|e| e.at), Some(3));
+        app.field_edit = None;
+        app.set_field("name", "Carmen Ruiz".into());
+        assert_eq!(app.fields.get("name").map(String::as_str), Some("Carmen Ruiz"));
+        app.undo();
+        assert!(!app.fields.contains_key("name"));
+        assert_eq!(app.fields.get("size").map(String::as_str), Some("L"));
+        app.redo();
+        assert_eq!(app.fields.get("name").map(String::as_str), Some("Carmen Ruiz"));
+        // A markup over a field is picked, not the field; and a read-only document isn't filled in.
+        let id = rect(&mut app, 10.0, 60.0);
+        app.click(at(&app, 110.0, 80.0), false, PLAIN);
+        assert_eq!((app.selected.clone(), app.field_edit.is_none()), (vec![id], true));
+        app.read_only = true;
+        app.click(at(&app, 25.0, 125.0), false, PLAIN);
+        assert!(!app.fields.contains_key("agree"));
     }
 
     #[test]

@@ -27,11 +27,14 @@ Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF ann
 - **New document from a template** (`Ctrl+N` ▸ From a template): start from a copy of one of the PDFs in a templates folder, such as the firm's sketch pads. Set the folder in `F1`.
 - **Spell check** while typing notes. Right-click an underlined word for suggestions, or to add it to your dictionary. Building and envelope terms are known already. You can turn spell check off in `F1`.
 - **More colors**: the color wheel after the swatches has more named colors, your recent colors and a custom picker. Fills have them too.
+- **Break lines** (`Shift+L`): drag across a drawing, then click on the side to cut away. Greenline draws a standard break line and hides the drawing beyond it, out as far as you click. The hidden part is grouped with the line, so moving or deleting the line takes it along, and it stays hidden in exports.
+- **Fill in PDF forms**: open a PDF with fillable fields and click a field to type into it, tick a box or pick from a list. `Tab` goes on to the next field. What you fill in is saved with your markups (the PDF itself isn't changed), can be undone, and is in the PDF when you export it.
 - **Smaller fixes**: tighter margins around note text; clicking into a note keeps its box size; Shift snaps lines exactly straight or to 45°; `Shift+E` erases and `Shift+S` snapshots.
 
 **Known limitations**
 - Hatched fills, line types with symbols, see-through fills and text set to the middle or bottom of a box look as Greenline drew them, but Greenline doesn't yet pass them to Revu in a form Revu keeps: editing such a markup in Revu redraws it plainly. Plain dashed line types carry over.
 - A callout with several leaders arrives as a callout plus arrows grouped with it, so they move together.
+- Form fields filled in show on the pages, but not yet in the sidebar's page thumbnails. Signature fields and buttons that run scripts aren't filled in.
 - Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
 
 Press `F1` in the app for all shortcuts, your name on exported comments, appearance, and the pattern library folder.

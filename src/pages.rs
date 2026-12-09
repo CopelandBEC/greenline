@@ -7,7 +7,7 @@
 use egui::{vec2, Vec2};
 use pdfium_render::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Where an arranged page comes from.
@@ -244,12 +244,29 @@ pub fn open_held<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>) ->
 pub struct Held {
     file: std::sync::Arc<std::fs::File>,
     path: PathBuf,
+    /// The file with form fields filled in (`forms::fill`), read instead of it.
+    filled: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl Held {
     pub fn open(path: &Path) -> anyhow::Result<Held> {
         let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf() })
+        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf(), filled: None })
+    }
+
+    /// The held file as it is, every byte.
+    pub fn bytes(&self) -> anyhow::Result<Vec<u8>> {
+        use std::io::Read;
+        let len = self.file.metadata()?.len();
+        let mut out = Vec::with_capacity(len as usize);
+        At { file: self.file.clone(), pos: 0, len }.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// The same file read with `values` filled into its form fields (none: as it is).
+    pub fn filled(&self, pdfium: &Pdfium, values: &crate::forms::Values) -> anyhow::Result<Held> {
+        let filled = if values.is_empty() { None } else { Some(std::sync::Arc::new(filled(pdfium, self.bytes()?, values)?)) };
+        Ok(Held { filled, ..self.clone() })
     }
 
     /// The document as Greenline shows it: stamps standing for markups it
@@ -260,10 +277,52 @@ impl Held {
         Ok(doc)
     }
 
+    /// `load`, its form taken out (`forms::unform`): to copy pages from.
+    fn load_unformed<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
+        let bytes = match &self.filled {
+            Some(b) => b.to_vec(),
+            None => self.bytes()?,
+        };
+        let doc = pdfium.load_pdf_from_byte_vec(crate::forms::unform(bytes)?, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))?;
+        crate::carry::strip(&doc)?;
+        Ok(doc)
+    }
+
     /// The document as the file has it.
     fn load_whole<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
+        if let Some(b) = &self.filled {
+            return pdfium.load_pdf_from_reader(std::io::Cursor::new(Shared(b.clone())), None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()));
+        }
         let len = self.file.metadata()?.len();
         pdfium.load_pdf_from_reader(At { file: self.file.clone(), pos: 0, len }, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))
+    }
+}
+
+/// `bytes` with `values` in its form fields, their looks drawn by PDFium and
+/// written in, so a page copied out of the document (`arrange_in`), away from
+/// its form, still shows them, as do readers that don't draw fields themselves.
+fn filled(pdfium: &Pdfium, bytes: Vec<u8>, values: &crate::forms::Values) -> anyhow::Result<Vec<u8>> {
+    let fields = crate::forms::read(&bytes)?;
+    let bytes = crate::forms::fill(bytes, values)?;
+    let doc = pdfium.load_pdf_from_byte_slice(&bytes, None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // PDFium makes a field's look as it draws it: a tiny drawing of each page
+    // with a field filled in does.
+    let pages: BTreeSet<usize> = fields.iter().filter(|f| values.contains_key(&f.name)).flat_map(|f| f.widgets.iter().map(|w| w.page)).collect();
+    for p in pages {
+        let page = doc.pages().get(p as PdfPageIndex)?;
+        page.render_with_config(&PdfRenderConfig::new().set_fixed_size(4, 4).render_annotations(true).render_form_data(true))?;
+    }
+    let baked = doc.save_to_bytes().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    drop(doc);
+    Ok(baked)
+}
+
+/// Bytes shared with the `Held` they're from.
+struct Shared(std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -390,6 +449,7 @@ fn arrange_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, files
         Src::Source { page } => Some(page),
         _ => None,
     }).collect();
+    let has_form = doc.form().is_some();
     let mut doc = doc;
     for i in (0..n).rev() {
         if !kept.contains(&i) {
@@ -407,7 +467,8 @@ fn arrange_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, files
         match &p.src {
             Src::Source { page } if *page < n => {
                 if again.is_none() {
-                    again = Some(load()?);
+                    // Pages with form fields come over without them (PDFium crashes on fields copied in).
+                    again = Some(if has_form { src.load_unformed(pdfium)? } else { load()? });
                 }
                 let from = again.as_ref().unwrap();
                 doc.pages_mut().copy_page_from_document(from, *page as PdfPageIndex, at)?;
@@ -415,7 +476,16 @@ fn arrange_in<'a>(pdfium: &'a Pdfium, src: &Held, layout: Option<&Layout>, files
             Src::Source { .. } => blank(&mut doc, MISSING)?,
             Src::Blank { width, height } => blank(&mut doc, vec2(*width, *height))?,
             Src::File { file, page, .. } => {
-                let from = files.entry(file.clone()).or_insert_with(|| pdfium.load_pdf_from_file(&files_dir.join(file), None).ok());
+                let from = files.entry(file.clone()).or_insert_with(|| {
+                    let path = files_dir.join(file);
+                    let d = pdfium.load_pdf_from_file(&path, None).ok()?;
+                    if d.form().is_none() {
+                        return Some(d);
+                    }
+                    drop(d);
+                    let bytes = crate::forms::unform(std::fs::read(&path).ok()?).ok()?;
+                    pdfium.load_pdf_from_byte_vec(bytes, None).ok()
+                });
                 match from {
                     Some(f) if (*page as PdfPageIndex) < f.pages().len() => doc.pages_mut().copy_page_from_document(f, *page as PdfPageIndex, at)?,
                     // Its stored copy is gone: a blank page keeps the rest in place.
@@ -445,7 +515,26 @@ pub fn bind(lib: &Path) -> Result<Pdfium, PdfiumError> {
 /// and bookmarks to them still lead there. Arranged, it's read from a file
 /// written at `tmp`, returned for removing once the document is let go.
 /// Markups it carries stay as they are (`carry`): an export takes them out itself.
-pub fn open_to_write<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, tmp: &Path) -> anyhow::Result<(PdfDocument<'a>, Option<PathBuf>)> {
+/// With `values`, its form fields filled in (read from a filled copy written beside `tmp`).
+pub fn open_to_write<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>, values: &crate::forms::Values, tmp: &Path) -> anyhow::Result<(PdfDocument<'a>, Option<PathBuf>)> {
+    if !values.is_empty() {
+        let filled = tmp.with_extension("filled");
+        std::fs::write(&filled, self::filled(pdfium, std::fs::read(src)?, values)?)?;
+        let opened = open_to_write(pdfium, &filled, layout, &Default::default(), tmp);
+        return match opened {
+            // Arranged into a copy of its own: the filled one has done its work.
+            Ok((doc, Some(arranged))) => {
+                let _ = std::fs::remove_file(&filled);
+                Ok((doc, Some(arranged)))
+            }
+            // Read from the filled copy: it goes once the document is let go.
+            Ok((doc, None)) => Ok((doc, Some(filled))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&filled);
+                Err(e)
+            }
+        };
+    }
     match layout.filter(|l| fingerprint(Some(l)) != 0) {
         None => Ok((Held::open(src)?.load_whole(pdfium)?, None)),
         Some(l) => {
@@ -454,6 +543,17 @@ pub fn open_to_write<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>
             })?;
             let doc = pdfium.load_pdf_from_file(tmp, None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
             Ok((doc, Some(tmp.to_path_buf())))
+        }
+    }
+}
+
+/// Files removed when this goes.
+struct Gone<'a>(&'a mut Vec<PathBuf>);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        for f in self.0.iter() {
+            let _ = std::fs::remove_file(f);
         }
     }
 }
@@ -531,12 +631,24 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
             None => wanted.push((key, vec![(t, page)])),
         }
     }
-    for (key, pages) in &wanted {
-        let from = match key {
-            None => raw_open(b, src),
-            Some(file) => raw_open(b, &files_dir.join(file)),
+    // Copies of documents with a form, without it (`forms::unform`), removed when done.
+    let mut unformed: Vec<PathBuf> = Vec::new();
+    let _gone = Gone(&mut unformed);
+    for (k, (key, pages)) in wanted.iter().enumerate() {
+        let path = match key {
+            None => src.to_path_buf(),
+            Some(file) => files_dir.join(file),
         };
-        let Some(from) = from else { continue };
+        let Some(mut from) = raw_open(b, &path) else { continue };
+        // Pages with form fields come over without them: PDFium crashes on fields copied in.
+        if unsafe { b.FPDF_GetFormType(from.1) } > 0 {
+            drop(from);
+            let copy = out.with_extension(format!("unformed{k}"));
+            std::fs::write(&copy, crate::forms::unform(std::fs::read(&path)?)?)?;
+            _gone.0.push(copy.clone());
+            let Some(f) = raw_open(b, &copy) else { continue };
+            from = f;
+        }
         let there = unsafe { b.FPDF_GetPageCount(from.1) }.max(0) as usize;
         // Pages it lacks are made blank below.
         let pages: Vec<(usize, usize)> = pages.iter().copied().filter(|(_, pg)| *pg < there).collect();
@@ -752,7 +864,7 @@ mod tests {
 
         // Page 3 first, then 1 and a blank (page 2 deleted): the link still leads to page 3, now first.
         let l = insert_pages(&move_pages(&delete_pages(&Layout::identity(3), &[1]), &[1], 0), 2, vec![Src::Blank { width: 10.0, height: 20.0 }]);
-        let (doc, tmp) = open_to_write(pdfium, &src, Some(&l), &dir.join("arranged.pdf")).unwrap();
+        let (doc, tmp) = open_to_write(pdfium, &src, Some(&l), &Default::default(), &dir.join("arranged.pdf")).unwrap();
         let sizes: Vec<f32> = doc.pages().iter().map(|p| p.width().value).collect();
         assert_eq!(sizes, [300.0, 100.0, 10.0]);
         assert_eq!(dest(&doc, 1), 0);
@@ -770,7 +882,7 @@ mod tests {
         drop(doc);
 
         // In the PDF's own order: the PDF itself, nothing written.
-        let (doc, tmp) = open_to_write(pdfium, &src, Some(&Layout::identity(3)), &dir.join("same.pdf")).unwrap();
+        let (doc, tmp) = open_to_write(pdfium, &src, Some(&Layout::identity(3)), &Default::default(), &dir.join("same.pdf")).unwrap();
         assert_eq!(doc.pages().len(), 3);
         assert!(tmp.is_none() && !dir.join("same.pdf").exists());
         drop(doc);
@@ -830,7 +942,7 @@ mod tests {
         // Moved and turned, and written out: the same.
         let l = move_pages(&rotate_pages(&Layout::identity(2), &[0], 180), &[1], 0);
         let l = rotate_pages(&l, &[0], -90);
-        let (doc, tmp) = open_to_write(pdfium, &src, Some(&l), &dir.join("out.pdf")).unwrap();
+        let (doc, tmp) = open_to_write(pdfium, &src, Some(&l), &Default::default(), &dir.join("out.pdf")).unwrap();
         assert_eq!(sizes(&doc), [(400.0, 300.0), (100.0, 200.0)]);
         assert_eq!(doc.pages().get(1).unwrap().rotation().unwrap(), PdfPageRenderRotation::Degrees180);
         drop(doc);
