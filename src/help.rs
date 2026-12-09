@@ -211,22 +211,17 @@ pub fn page(ui: &mut Ui, page: &mut Page, query: &mut String) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         match page.section() {
-            Some(s) => section(ui, s, |_| true, true),
+            Some(s) => section(ui, s, &s.intro.iter().copied().collect::<Vec<_>>(), &s.rows.iter().collect::<Vec<_>>()),
             None => return true,
         }
         return false;
     }
-    let found = |t: &str| t.to_lowercase().contains(&q);
-    let mut any = false;
-    for s in SECTIONS {
-        let title = found(s.title);
-        let hit = |r: &Row| title || found(r.what) || r.keys.iter().any(|k| found(k));
-        if title || s.rows.iter().any(hit) || s.intro.iter().any(|p| found(p)) {
-            section(ui, s, hit, title);
-            ui.add_space(10.0);
-            any = true;
-        }
+    let found = search(&q);
+    for (s, paragraphs, rows) in &found {
+        section(ui, s, paragraphs, rows);
+        ui.add_space(10.0);
     }
+    let any = !found.is_empty();
     let settings = SETTINGS_WORDS.split(' ').any(|w| w.contains(&q) || q.contains(w));
     if !any && !settings {
         ui.weak(format!("Nothing in the help matches “{}”. Try another word, or Ctrl+K to find a command.", query.trim()));
@@ -244,32 +239,44 @@ pub fn page(ui: &mut Ui, page: &mut Page, query: &mut String) -> bool {
     false
 }
 
+/// What a search (`q`, lowercase) finds: each topic with something that
+/// matches, and its paragraphs and rows that do (all of them, if its title does).
+pub fn search(q: &str) -> Vec<(&'static Section, Vec<&'static str>, Vec<&'static Row>)> {
+    let found = |t: &str| t.to_lowercase().contains(q);
+    SECTIONS
+        .iter()
+        .filter_map(|s| {
+            let title = found(s.title);
+            let paragraphs: Vec<&str> = s.intro.iter().copied().filter(|p| title || found(p)).collect();
+            let rows: Vec<&Row> = s.rows.iter().filter(|r| title || found(r.what) || r.keys.iter().any(|k| found(k))).collect();
+            (!paragraphs.is_empty() || !rows.is_empty()).then_some((s, paragraphs, rows))
+        })
+        .collect()
+}
+
 fn heading(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).size(20.0).strong().color(crate::theme::accent(ui.visuals())));
     ui.add_space(4.0);
 }
 
-/// A topic: its title, its paragraphs (all of them, or those its search
-/// found), and its keys that `show` keeps.
-fn section(ui: &mut Ui, s: &Section, show: impl Fn(&Row) -> bool, all_intro: bool) {
+/// A topic: its title, and the paragraphs and keys shown (all of them, or
+/// those a search found).
+fn section(ui: &mut Ui, s: &Section, paragraphs: &[&str], rows: &[&Row]) {
     heading(ui, s.title);
     let width = ui.available_width().min(620.0);
-    for p in s.intro {
-        if all_intro || s.rows.iter().all(|r| !show(r)) {
-            ui.scope(|ui| {
-                ui.set_max_width(width);
-                ui.label(*p);
-            });
-            ui.add_space(6.0);
-        }
+    for p in paragraphs {
+        ui.scope(|ui| {
+            ui.set_max_width(width);
+            ui.label(*p);
+        });
+        ui.add_space(6.0);
     }
-    let rows: Vec<&Row> = s.rows.iter().filter(|r| show(r)).collect();
     if rows.is_empty() {
         return;
     }
     ui.add_space(6.0);
     let keys_w = 190.0;
-    for (n, r) in rows.into_iter().enumerate() {
+    for (n, r) in rows.iter().enumerate() {
         let fill = if n % 2 == 0 { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
         egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(6, 4)).corner_radius(4.0).show(ui, |ui| {
             // (Inside its margins: the row is `width` across, those included.)
@@ -321,6 +328,20 @@ mod tests {
             let Some(key) = name.rsplit_once('(').and_then(|(_, k)| k.strip_suffix(')')) else { continue };
             assert!(keys.iter().any(|k| k == key || k.contains(key)), "{name}: {key} isn't in the help");
         }
+    }
+
+    /// A search shows what matches, paragraphs and keys alike: "scale"
+    /// finds the Scale key and the paragraph on setting one.
+    #[test]
+    fn a_search_finds_paragraphs_and_keys() {
+        let found = search("scale");
+        let (_, paragraphs, rows) = found.iter().find(|(s, ..)| s.title == "Measuring").unwrap();
+        assert!(paragraphs.iter().any(|p| p.contains("calibrate")) && rows.iter().any(|r| r.keys == ["U"]));
+        // A title found shows its whole topic.
+        let found = search("text");
+        let (s, paragraphs, rows) = found.iter().find(|(s, ..)| s.title == "Text").unwrap();
+        assert_eq!((paragraphs.len(), rows.len()), (s.intro.len(), s.rows.len()));
+        assert!(search("zzz").is_empty());
     }
 
     /// Every topic is short enough to take in: a few paragraphs, a screenful of keys.
