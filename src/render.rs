@@ -3666,8 +3666,6 @@ mod sample {
             let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(size.0), PdfPoints::new(size.1))).unwrap();
             page.set_rotation(r);
         }
-        // A third, for markups made with Revu's own tools.
-        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(1224.0), PdfPoints::new(792.0))).unwrap();
         doc.save_to_file(&blank).unwrap();
         drop(doc);
 
@@ -3679,116 +3677,100 @@ mod sample {
             next += 1;
             annots.len() - 1
         };
-        // A label on the sheet (flattened): what the markup below it is, and what to try.
+        // A label on the sheet (flattened): what to do with the markup below it.
+        // Kept to one short action each: the file itself shows what Revu did,
+        // so testers are asked only what it can't (how it looked, what moved).
         let label = |annots: &mut Vec<Annot>, add: &mut dyn FnMut(&mut Vec<Annot>, usize, crate::annot::Rgb, Kind) -> usize, page: usize, at: Pos2, text: &str| {
             let i = add(annots, page, black, Kind::Text { pos: at, box_w: 260.0, text: text.into(), size: 7.0 });
             annots[i].style.flat = true;
             annots[i].fit_box_w();
         };
         let r = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), egui::vec2(w, h));
-        // Each sheet at 1/4" = 1'-0", with a detail (where item 12 is) at 1" = 1'-0".
-        let detail = r(40.0 + 3.0 * 290.0, 40.0 + 230.0 + 220.0 + 40.0 + 110.0 + 30.0, 200.0, 90.0);
-        let scales: Vec<crate::measure::Scale> = (0..2).flat_map(|p| [crate::measure::Scale::from_ratio(p, None, 48.0, "1/4\" = 1'-0\""), crate::measure::Scale::from_ratio(p, Some(detail), 12.0, "1\" = 1'-0\"")]).collect();
-        for page in 0..2 {
-            let (x0, y0) = (40.0, 40.0);
-            let col = |c: usize| x0 + c as f32 * 290.0;
-            label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), &format!("Greenline 2.3 sample, sheet {}{}: every markup is a separate annotation. Try editing each one in Revu, then save.", page + 1, if page == 1 { " (kept turned 90° inside the PDF, as scanned sets often are: it should look just like sheet 1)" } else { "" }));
-
-            label(&mut annots, &mut add, page, pos2(col(0), y0 + 10.0), "1. Text box. Change the wording, the font size, and the color.");
-            add(&mut annots, page, green, Kind::Text { pos: pos2(col(0), y0 + 30.0), box_w: 200.0, text: "Verify sill flashing extends past the jamb".into(), size: 12.0 });
-
-            label(&mut annots, &mut add, page, pos2(col(1), y0 + 10.0), "2. Filled text box: bold first word, two lines, centered. Edit the second line.");
-            let i = add(&mut annots, page, red, Kind::Text { pos: pos2(col(1), y0 + 30.0), box_w: 220.0, text: "NOTE: field verify\nall dimensions".into(), size: 11.0 });
-            annots[i].style.fill = Some(Fill { color: [255, 240, 160], alpha: 255 });
-            annots[i].style.runs = vec![Run { len: 5, fmt: Fmt { bold: true, ..Default::default() } }];
-            annots[i].style.align = HAlign::Center;
-
-            label(&mut annots, &mut add, page, pos2(col(2), y0 + 10.0), "3. Callout. Edit the words first, moving nothing; then move the box, then the tip.");
-            add(&mut annots, page, green, Kind::Callout { anchor: pos2(col(2) + 250.0, y0 + 140.0), pos: pos2(col(2), y0 + 30.0), box_w: 170.0, text: "Sealant joint at transition".into(), size: 12.0, leaders: vec![] });
-
-            label(&mut annots, &mut add, page, pos2(col(3), y0 + 10.0), "4. Callout with three leaders, all one callout. Move the box alone, then each tip.");
-            add(&mut annots, page, blue, Kind::Callout { anchor: pos2(col(3) + 60.0, y0 + 170.0), pos: pos2(col(3), y0 + 30.0), box_w: 150.0, text: "Typ. all anchors".into(), size: 12.0, leaders: vec![pos2(col(3) + 160.0, y0 + 180.0), pos2(col(3) + 240.0, y0 + 150.0)] });
-
-            let y1 = y0 + 230.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y1), "5. Dashed callout, open arrow, light green fill. Check the dashes and fill survive an edit.");
-            let i = add(&mut annots, page, green, Kind::Callout { anchor: pos2(col(0) + 240.0, y1 + 130.0), pos: pos2(col(0), y1 + 20.0), box_w: 160.0, text: "Coordinate with structural".into(), size: 11.0, leaders: vec![] });
-            annots[i].style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
-            annots[i].style.end = End::OpenArrow;
-            annots[i].style.fill = Some(Fill { color: [232, 240, 222], alpha: 255 });
-
-            label(&mut annots, &mut add, page, pos2(col(1), y1), "6. Callout with a dot end, right-aligned, one word underlined.");
-            let i = add(&mut annots, page, red, Kind::Callout { anchor: pos2(col(1) + 30.0, y1 + 140.0), pos: pos2(col(1) + 60.0, y1 + 20.0), box_w: 170.0, text: "Remove and replace damaged panel".into(), size: 11.0, leaders: vec![] });
-            annots[i].style.end = End::Dot;
-            annots[i].style.align = HAlign::Right;
-            annots[i].style.runs = vec![Run { len: 7, fmt: Fmt::default() }, Run { len: 3, fmt: Fmt { underline: true, ..Default::default() } }];
-
-            label(&mut annots, &mut add, page, pos2(col(2), y1), "7. Arrow and line. Drag their ends: does the arrowhead keep its shape? Then change it.");
-            add(&mut annots, page, blue, Kind::Arrow { a: pos2(col(2), y1 + 40.0), b: pos2(col(2) + 220.0, y1 + 90.0) });
-            add(&mut annots, page, black, Kind::Line { a: pos2(col(2), y1 + 120.0), b: pos2(col(2) + 220.0, y1 + 120.0) });
-
-            label(&mut annots, &mut add, page, pos2(col(3), y1), "8. Non-ASCII text: Ø, ±, ° and an em dash. Check they show.");
-            add(&mut annots, page, black, Kind::Text { pos: pos2(col(3), y1 + 20.0), box_w: 220.0, text: "Ø6\" sleeve ±1/4\" at 45° — typ.".into(), size: 12.0 });
-
-            label(&mut annots, &mut add, page, pos2(col(3), y1 + 70.0), "9. Half-transparent fill, text in the middle of a tall box. Edit the words: do the fill and the middle stay?");
-            let i = add(&mut annots, page, blue, Kind::Text { pos: pos2(col(3), y1 + 95.0), box_w: 200.0, text: "See detail 4/A501".into(), size: 11.0 });
-            annots[i].style.fill = Some(Fill { color: [0, 88, 220], alpha: 60 });
-            annots[i].style.valign = crate::annot::VAlign::Middle;
-            annots[i].style.box_h = Some(70.0);
-
-            let y2 = y1 + 220.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y2), "10. Shapes: cloud, filled rectangle, ellipse, highlight, polyline, hatched polygon, pen. Move, resize, reshape and recolor each; make the rectangle cloudy. Does the hatch stay?");
-            let y3 = y2 + 40.0;
-            add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
-            let i = add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
-            annots[i].style.fill = Some(Fill { color: [232, 240, 222], alpha: 255 });
-            add(&mut annots, page, blue, Kind::Ellipse { rect: r(col(1) + 20.0, y3, 100.0, 70.0) });
-            add(&mut annots, page, [255, 214, 0], Kind::Highlight { rect: r(col(1) + 150.0, y3, 110.0, 30.0) });
-            add(&mut annots, page, black, Kind::Poly { pts: vec![pos2(col(2), y3 + 70.0), pos2(col(2) + 60.0, y3), pos2(col(2) + 120.0, y3 + 70.0)], closed: false });
-            let i = add(&mut annots, page, green, Kind::Poly { pts: vec![pos2(col(2) + 150.0, y3 + 70.0), pos2(col(2) + 200.0, y3), pos2(col(2) + 260.0, y3 + 40.0)], closed: true });
-            annots[i].style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
-            add(&mut annots, page, red, Kind::Pen { pts: (0..30).map(|k| pos2(col(3) + k as f32 * 8.0, y3 + 30.0 + (k as f32 * 0.6).sin() * 20.0)).collect() });
-
-            let y4 = y3 + 110.0;
-            label(&mut annots, &mut add, page, pos2(col(0), y4), "11. Measurements at 1/4\" = 1'-0\" (this sheet's scale): a length, a run of three, an area. Drag an end: does Revu measure it again? Measure something new: does Revu use 1/4\" = 1'-0\"?");
-            let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 9.0 };
-            add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
-            add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
-            add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
-            label(&mut annots, &mut add, page, pos2(col(3), y4), "12. Detail at 1\" = 1'-0\" (the box): measured at its own scale, in Greenline and in Revu.");
-            add(&mut annots, page, black, Kind::Rect { rect: detail });
-            add(&mut annots, page, blue, m(vec![pos2(col(3) + 20.0, y4 + 60.0), pos2(col(3) + 92.0, y4 + 60.0)], false));
-
-            label(&mut annots, &mut add, page, pos2(col(0), y4 + 80.0), "Then save, and send the file back: opened in Greenline, the edits made here should come back as Greenline markups.");
-        }
-        // Sheet 3: what Revu writes for what Greenline doesn't pass to it yet
-        // (symbol line types), what its pen and arrowheads do, so Greenline
-        // can do the same.
-        let page = 2;
+        let m = |pts: Vec<Pos2>, area: bool| Kind::Measure { pts, area, name: String::new(), value: String::new(), typed: None, size: 9.0 };
         let (x0, y0) = (40.0, 40.0);
-        label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), "Sheet 3: made in Revu. Using Revu's own tools (not Greenline's), make each markup below inside its box. This shows how Revu saves them, so Greenline can keep them.");
-        let items = [
-            "13. A pen stroke drawn with Revu's own pen. Can you move its points? Does item 10's pen act the same?",
-            "14. Three lines with line types from your library: one with only dashes, one with symbols (fence, insulation...), and the symbol one your firm uses most. Write their names.",
-            "15. Three arrows with Revu's arrow tool, 0.5 pt, 1.5 pt and 4 pt wide, and a callout 4 pt wide.",
-            "16. A text box and a callout with a see-through fill (say 50%).",
-            "17. Anything Revu does to a Greenline markup that surprised you: copy the markup here and say what.",
-            "18. Back on sheet 1: give item 10's hatched polygon a hatch from your library, and item 5's callout a symbol line type.",
+        let col = |c: usize| x0 + c as f32 * 290.0;
+        let (y1, y2) = (y0 + 230.0, y0 + 450.0);
+        let (y3, y4) = (y2 + 40.0, y2 + 150.0);
+        // Both sheets at 1/4" = 1'-0", with a detail on sheet 1 (item 11) at 1" = 1'-0".
+        let detail = r(col(3), y4 + 30.0, 200.0, 90.0);
+        let scales = vec![
+            crate::measure::Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\""),
+            crate::measure::Scale::from_ratio(0, Some(detail), 12.0, "1\" = 1'-0\""),
+            crate::measure::Scale::from_ratio(1, None, 48.0, "1/4\" = 1'-0\""),
         ];
-        for (n, text) in items.iter().enumerate() {
-            let (c, row) = (n % 3, n / 3);
-            let at = pos2(x0 + c as f32 * 390.0, y0 + 20.0 + row as f32 * 340.0);
-            label(&mut annots, &mut add, page, at, text);
-            if n < 5 {
-                let i = add(&mut annots, page, [160, 160, 160], Kind::Rect { rect: r(at.x, at.y + 40.0, 350.0, 260.0) });
-                annots[i].width = 0.5;
-                annots[i].style.flat = true;
-            }
-        }
-        label(&mut annots, &mut add, page, pos2(x0 + 780.0, y0 + 20.0 + 340.0 + 60.0), "Write your Revu version here: ________   Then save normally (don't flatten) and send the file back.");
-        // Whether another app reads a callout's insets as Revu does (they're alike both ways since format 2).
-        let green = [0x6B, 0x9A, 0x1E];
-        label(&mut annots, &mut add, page, pos2(x0 + 780.0, y0 + 520.0), "19. If you have Acrobat: change this callout's words there and save, then open the file in Revu. Is the box still around its words, in both?");
-        add(&mut annots, page, green, Kind::Callout { anchor: pos2(x0 + 1080.0, y0 + 700.0), pos: pos2(x0 + 800.0, y0 + 580.0), box_w: 170.0, text: "Edit me in Acrobat".into(), size: 12.0, leaders: vec![] });
+
+        // Sheet 1: every kind of markup, each its own annotation.
+        let page = 0;
+        label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), "Greenline 2.3 test, sheet 1 of 2. In Revu, do what each note says, then save normally (don't flatten) and send the file back. If anything looks wrong, put a note next to it.");
+
+        label(&mut annots, &mut add, page, pos2(col(0), y0 + 10.0), "1. Change the words, the size and the color.");
+        add(&mut annots, page, green, Kind::Text { pos: pos2(col(0), y0 + 30.0), box_w: 220.0, text: "Ø6\" sleeve ±1/4\" at 45° — typ.".into(), size: 12.0 });
+
+        label(&mut annots, &mut add, page, pos2(col(1), y0 + 10.0), "2. Edit the second line. Do the see-through fill, bold word and centering stay?");
+        let i = add(&mut annots, page, blue, Kind::Text { pos: pos2(col(1), y0 + 30.0), box_w: 220.0, text: "NOTE: field verify\nall dimensions".into(), size: 11.0 });
+        annots[i].style.fill = Some(Fill { color: [0, 88, 220], alpha: 60 });
+        annots[i].style.runs = vec![Run { len: 5, fmt: Fmt { bold: true, ..Default::default() } }];
+        annots[i].style.align = HAlign::Center;
+        annots[i].style.valign = crate::annot::VAlign::Middle;
+        annots[i].style.box_h = Some(70.0);
+
+        label(&mut annots, &mut add, page, pos2(col(2), y0 + 10.0), "3. Edit the words without moving anything. Then move the box, then the tip.");
+        add(&mut annots, page, green, Kind::Callout { anchor: pos2(col(2) + 250.0, y0 + 140.0), pos: pos2(col(2), y0 + 30.0), box_w: 170.0, text: "Sealant joint at transition".into(), size: 12.0, leaders: vec![] });
+
+        label(&mut annots, &mut add, page, pos2(col(3), y0 + 10.0), "4. One callout, three tips. Move the box, then each tip.");
+        add(&mut annots, page, blue, Kind::Callout { anchor: pos2(col(3) + 60.0, y0 + 170.0), pos: pos2(col(3), y0 + 30.0), box_w: 150.0, text: "Typ. all anchors".into(), size: 12.0, leaders: vec![pos2(col(3) + 160.0, y0 + 180.0), pos2(col(3) + 240.0, y0 + 150.0)] });
+
+        label(&mut annots, &mut add, page, pos2(col(0), y1), "5. Edit the words. Do the dashes, fill, dot and underline stay?");
+        let i = add(&mut annots, page, red, Kind::Callout { anchor: pos2(col(0) + 240.0, y1 + 140.0), pos: pos2(col(0), y1 + 20.0), box_w: 170.0, text: "Remove and replace damaged panel".into(), size: 11.0, leaders: vec![] });
+        annots[i].style.line = Some(std::sync::Arc::new(crate::patterns::builtin_line_types().remove(0)));
+        annots[i].style.end = End::Dot;
+        annots[i].style.fill = Some(Fill { color: [255, 240, 160], alpha: 255 });
+        annots[i].style.align = HAlign::Right;
+        annots[i].style.runs = vec![Run { len: 7, fmt: Fmt::default() }, Run { len: 3, fmt: Fmt { underline: true, ..Default::default() } }];
+
+        label(&mut annots, &mut add, page, pos2(col(1), y1), "6. Drag each end. Does the arrowhead keep its shape?");
+        add(&mut annots, page, blue, Kind::Arrow { a: pos2(col(1), y1 + 40.0), b: pos2(col(1) + 220.0, y1 + 90.0) });
+        add(&mut annots, page, black, Kind::Line { a: pos2(col(1), y1 + 140.0), b: pos2(col(1) + 220.0, y1 + 140.0) });
+
+        // What Revu writes for its own pen (why Greenline's showed as a stamp)
+        // and its arrowheads at other widths (`annot::head_side` assumes they scale).
+        label(&mut annots, &mut add, page, pos2(col(2), y1), "7. In this box, with Revu's own tools: a pen stroke, and two arrows, 0.5 pt and 4 pt wide.");
+        let i = add(&mut annots, page, [160, 160, 160], Kind::Rect { rect: r(col(2), y1 + 25.0, 260.0, 150.0) });
+        annots[i].width = 0.5;
+        annots[i].style.flat = true;
+
+        // Whether another app reads a callout's insets as Revu does (alike both ways since format 2).
+        label(&mut annots, &mut add, page, pos2(col(3), y1), "8. Only if you have Acrobat: edit these words there and save, then open the file in Revu. Is the box still around the words?");
+        add(&mut annots, page, green, Kind::Callout { anchor: pos2(col(3) + 240.0, y1 + 150.0), pos: pos2(col(3), y1 + 30.0), box_w: 150.0, text: "Edit me in Acrobat".into(), size: 12.0, leaders: vec![] });
+
+        label(&mut annots, &mut add, page, pos2(col(0), y2), "9. Move, resize and recolor each shape. Make the rectangle cloudy. Reshape the hatched one: does the hatch stay? Edit the pen: does it act like yours from item 7?");
+        add(&mut annots, page, red, Kind::Cloud { rect: r(col(0), y3, 120.0, 70.0) });
+        let i = add(&mut annots, page, green, Kind::Rect { rect: r(col(0) + 150.0, y3, 100.0, 70.0) });
+        annots[i].style.fill = Some(Fill { color: [232, 240, 222], alpha: 255 });
+        add(&mut annots, page, blue, Kind::Ellipse { rect: r(col(1) + 20.0, y3, 100.0, 70.0) });
+        add(&mut annots, page, [255, 214, 0], Kind::Highlight { rect: r(col(1) + 150.0, y3, 110.0, 30.0) });
+        add(&mut annots, page, black, Kind::Poly { pts: vec![pos2(col(2), y3 + 70.0), pos2(col(2) + 60.0, y3), pos2(col(2) + 120.0, y3 + 70.0)], closed: false });
+        let i = add(&mut annots, page, green, Kind::Poly { pts: vec![pos2(col(2) + 150.0, y3 + 70.0), pos2(col(2) + 200.0, y3), pos2(col(2) + 260.0, y3 + 40.0)], closed: true });
+        annots[i].style.hatch = Some(crate::patterns::HatchFill { pattern: std::sync::Arc::new(crate::patterns::builtin_hatches().remove(0)), scale: 1.0 });
+        add(&mut annots, page, red, Kind::Pen { pts: (0..30).map(|k| pos2(col(3) + k as f32 * 8.0, y3 + 30.0 + (k as f32 * 0.6).sin() * 20.0)).collect() });
+
+        label(&mut annots, &mut add, page, pos2(col(0), y4), "10. Drag an end of each measurement: does it measure again? Then measure something new: does Revu use this sheet's 1/4\" = 1'-0\"?");
+        add(&mut annots, page, blue, m(vec![pos2(col(0), y4 + 40.0), pos2(col(0) + 240.0, y4 + 40.0)], false));
+        add(&mut annots, page, blue, m(vec![pos2(col(1), y4 + 30.0), pos2(col(1) + 120.0, y4 + 30.0), pos2(col(1) + 120.0, y4 + 100.0)], false));
+        add(&mut annots, page, green, m(vec![pos2(col(2), y4 + 30.0), pos2(col(2) + 144.0, y4 + 30.0), pos2(col(2) + 144.0, y4 + 102.0), pos2(col(2), y4 + 102.0)], true));
+        label(&mut annots, &mut add, page, pos2(col(3), y4), "11. A detail at 1\" = 1'-0\". Drag the measurement's end: is it measured at 1\" = 1'-0\"?");
+        add(&mut annots, page, black, Kind::Rect { rect: detail });
+        add(&mut annots, page, blue, m(vec![pos2(col(3) + 20.0, y4 + 60.0), pos2(col(3) + 92.0, y4 + 60.0)], false));
+
+        label(&mut annots, &mut add, page, pos2(col(0), y4 + 120.0), "Your Revu version: ____________");
+
+        // Sheet 2, turned inside the PDF: the turn is what's tested, so a few markups do.
+        let page = 1;
+        label(&mut annots, &mut add, page, pos2(x0, y0 - 20.0), "Sheet 2 of 2. This sheet is turned inside the PDF, as scanned sets often are, but should look just like sheet 1. Edit the words of the note and the callout, move each markup, and drag the measurement's end.");
+        add(&mut annots, page, green, Kind::Text { pos: pos2(col(0), y0 + 30.0), box_w: 200.0, text: "Verify sill flashing extends past the jamb".into(), size: 12.0 });
+        add(&mut annots, page, blue, Kind::Callout { anchor: pos2(col(1) + 60.0, y0 + 170.0), pos: pos2(col(1), y0 + 30.0), box_w: 150.0, text: "Typ. all anchors".into(), size: 12.0, leaders: vec![pos2(col(1) + 200.0, y0 + 160.0)] });
+        add(&mut annots, page, red, Kind::Cloud { rect: r(col(2), y0 + 30.0, 160.0, 90.0) });
+        add(&mut annots, page, blue, m(vec![pos2(col(0), y0 + 230.0), pos2(col(0) + 240.0, y0 + 230.0)], false));
         crate::measure::relabel(&mut annots, &scales, crate::measure::Units::Imperial);
         export(pdfium, &blank, None, &out, &annots, &HashMap::new(), ExportMode::Editable, "Greenline", &scales).unwrap();
         let _ = std::fs::remove_file(&blank);
