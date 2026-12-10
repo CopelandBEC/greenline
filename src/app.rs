@@ -6322,7 +6322,16 @@ impl App {
                 }
             }
             let annots: Vec<Annot> = match annot {
-                Some(aid) => b.annots.iter().position(|a| a.id == aid).map(|i| vec![b.annots.remove(i)]).unwrap_or_default(),
+                Some(aid) => {
+                    // A break line and its erased area go together, in the batch's order
+                    // (the erasure under the line), as they move and delete together.
+                    let pair = |a: &Annot| (a.style.breakline || a.style.erase).then_some((a.page, a.group?));
+                    let of = b.annots.iter().find(|a| a.id == aid).and_then(pair).filter(|k| b.annots.iter().any(|a| a.style.breakline && pair(a) == Some(*k)));
+                    let take = |a: &Annot| a.id == aid || of.is_some() && pair(a) == of;
+                    let (taken, kept): (Vec<Annot>, Vec<Annot>) = std::mem::take(&mut b.annots).into_iter().partition(|a| take(a));
+                    b.annots = kept;
+                    taken
+                }
                 None if whole => std::mem::take(&mut b.annots),
                 None => Vec::new(),
             };
@@ -12949,6 +12958,30 @@ mod tests {
         assert!(groups[0].is_some());
         assert_eq!(groups[0], groups[1], "the cloud and its callout stay grouped");
         assert_ne!(groups[0], Some(2), "without joining an existing group");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_break_line_is_accepted_with_its_erasure() {
+        let (mut app, dir) = reviewing("breakline");
+        let ops = serde_json::json!([
+            {"op": "breakline", "page": 1, "from": [100, 300], "to": [400, 300], "side": [250, 400], "group": "g"},
+            {"op": "cloud", "page": 1, "rect": [50, 50, 90, 90], "group": "g"}
+        ]);
+        let b = crate::ops::parse(&ops, &app.pages, 10, 5).unwrap();
+        let file = dir.join("doc.proposals.json");
+        let mut p: Proposals = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        p.batches.push(proposals::Proposal { id: "3".into(), agent: "test".into(), summary: String::new(), created: String::new(), annots: b.annots, scales: b.scales, accepted_groups: Default::default(), layout: 0 });
+        std::fs::write(&file, serde_json::to_vec(&p).unwrap()).unwrap();
+        app.poll_proposals(10.0);
+        let n = app.annots.len();
+        // The line alone, asked for: its erasure comes first, then the line; the cloud waits.
+        let line = app.props.batches.iter().find(|b| b.id == "3").unwrap().annots.iter().find(|a| a.style.breakline).unwrap().id;
+        app.settle("3", Some(line), None, true);
+        let added: Vec<_> = app.annots[n..].iter().map(|a| (a.style.erase, a.style.breakline)).collect();
+        assert_eq!(added, [(true, false), (false, true)]);
+        assert_eq!(app.annots[n].group, app.annots[n + 1].group);
+        assert_eq!(app.props.batches.iter().find(|b| b.id == "3").unwrap().annots.len(), 1, "the cloud is still proposed");
         std::fs::remove_dir_all(&dir).ok();
     }
 
