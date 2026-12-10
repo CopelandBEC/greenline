@@ -3,7 +3,7 @@
 //! displayed (origin top-left, y down, 72 per paper inch); pages count from 1.
 //! A batch is checked whole: one bad op and nothing is proposed.
 
-use crate::annot::{self, Annot, Fill, Kind, Rgb, COLORS};
+use crate::annot::{self, Annot, Fill, Kind, Rgb, Style, COLORS, MORE_COLORS};
 use crate::measure::{self, Scale, Units};
 use egui::{pos2, Pos2, Rect, Vec2};
 use serde_json::{Map, Value};
@@ -14,13 +14,14 @@ Points are [x, y] and rectangles [x0, y0, x1, y1] in page points: origin at the
 top-left of the page as displayed, y down, 72 points per paper inch (the same
 coordinates `text`, `paths`, `snap` and `render` report).
 
-Common fields: "color" (green, red, blue, black, orange, yellow or "#rrggbb";
-default green, highlight yellow), "width" (line width in points, default 2),
+Common fields: "color" (green, red, blue, black, orange, yellow, dark green, teal, cyan, navy,
+purple, magenta, pink, dark red, brown, gray, light gray, white or "#rrggbb"; default green,
+highlight yellow), "width" (line width in points, default 2),
 "size" (text size in points, default 12; 10 for measurement labels),
 "group" (any string: ops on one page with the same group select and move together),
 "bold", "italic", "underline" (true: the whole note of a callout or text box; or a list of
 words or phrases in the note, ["NOT", "air barrier"], for just those, wherever they appear),
-"fill" (a color as for "color", or "white": fills a cloud, rect, ellipse, polygon, area, callout or
+"fill" (a color as for "color": fills a cloud, rect, ellipse, polygon, area, callout or
 text box) with "opacity" (0 to 100, default 50),
 "line" (a line type: dashed, dotted, dash-dot, or a name from the pattern library; for
 shapes, lines, arrows, polylines and callouts),
@@ -52,6 +53,16 @@ share a name, write "library/name" (built-ins are "built-in/dashed").
   {"op": "area",      "page": 4, "rect": [...] | "points": [[x, y], ...], "name": "W1"}
         measurements: the value (12'-6", 15.00 sf) comes from the page's scale and is
         drawn after "name"
+  {"op": "dimension", "page": 4, "from": [x, y], "to": [x, y], "text": "12'-0\""}
+        a dimension line whose value is written in, for drawings not to scale: drawn as
+        "text" says, whatever the page's scale, and left out of takeoffs
+  {"op": "erase",     "page": 4, "rect": [...] | "points": [[x, y], ...]}
+        hides that part of the sheet under paper white (the PDF itself is untouched);
+        markups stay over it. Takes only "group"
+  {"op": "breakline", "page": 4, "from": [x, y], "to": [x, y], "side": [x, y]}
+        a break line from "from" to "to" (with the Z in its middle), and the drawing on
+        "side"'s side of it erased as far out as "side"; the two are grouped. Takes
+        "color", "width" and "group"
   {"op": "scale",     "page": 4, "preset": "1/4\" = 1'-0\""}
   {"op": "scale",     "page": 4, "ratio": 48, "label": "1/4\" = 1'-0\""}
   {"op": "scale",     "page": 4, "calibrate": {"from": [x, y], "to": [x, y], "length": "12'-6\""}}
@@ -125,6 +136,15 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
             continue;
         }
         let kind = f.kind(&name, page).map_err(ctx)?;
+        // An erasure is paper white, and a break line is drawn plain.
+        let plain: &[&str] = match name.as_str() {
+            "erase" => &["color", "width", "fill", "opacity", "line", "hatch", "hatch_scale"],
+            "breakline" => &["fill", "opacity", "line", "hatch", "hatch_scale"],
+            _ => &[],
+        };
+        if let Some(k) = plain.iter().find(|k| o.get(**k).is_some_and(|v| !v.is_null())) {
+            return Err(ctx(format!("\"{k}\" isn't for {}", if name == "erase" { "an erasure" } else { "a break line" })));
+        }
         let default_color = if name == "highlight" { COLORS[5].0 } else { COLORS[0].0 };
         let color = f.color(default_color).map_err(ctx)?;
         let width = f.num_or("width", 2.0).map_err(ctx)?;
@@ -132,6 +152,12 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
             return Err(ctx("\"width\" must be 0.25 to 12 points".into()));
         }
         let group = match o.get("group") {
+            // A break line and its erased area always move together.
+            None | Some(Value::Null) if name == "breakline" => {
+                let next = first_group + groups.len() as u64;
+                groups.push((page, format!("\0breakline {i}"), next));
+                Some(next)
+            }
             None | Some(Value::Null) => None,
             Some(g) => {
                 let key = g.as_str().map(str::to_string).unwrap_or_else(|| g.to_string());
@@ -244,6 +270,18 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
                 a.fit_text_to_box();
             }
             Some(_) => return Err(ctx("\"fit\" must be true or false".into())),
+        }
+        match name.as_str() {
+            "erase" => a.style = Style { erase: true, flat: true, ..Style::default() },
+            "breakline" => {
+                // The erased area first, then the line over it, as the app adds them.
+                let (_, hidden) = f.breakline(page).map_err(ctx)?;
+                let erase = Annot { kind: Kind::Poly { pts: hidden, closed: true }, style: Style { erase: true, flat: true, ..Style::default() }, ..a.clone() };
+                a.id += 1;
+                a.style.breakline = true;
+                batch.annots.push(erase);
+            }
+            _ => {}
         }
         batch.annots.push(a);
     }
@@ -360,8 +398,11 @@ impl Fields<'_> {
         if key == "fill" && s.eq_ignore_ascii_case("white") {
             return Ok(Some(annot::WHITE));
         }
-        COLORS.iter().find(|(_, name)| name.eq_ignore_ascii_case(s)).map(|(c, _)| Some(*c)).ok_or_else(|| {
-            let names: Vec<String> = COLORS.iter().map(|(_, n)| n.to_lowercase()).collect();
+        let named = || COLORS.iter().chain(MORE_COLORS.iter());
+        // "dark green", "dark-green" and "darkgreen" alike.
+        let norm = |n: &str| n.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        named().find(|(_, name)| norm(name) == norm(s)).map(|(c, _)| Some(*c)).ok_or_else(|| {
+            let names: Vec<String> = named().map(|(_, n)| n.to_lowercase()).collect();
             format!("unknown color \"{s}\": use {} or #rrggbb", names.join(", "))
         })
     }
@@ -433,8 +474,34 @@ impl Fields<'_> {
                 }
                 Kind::Measure { pts, area: true, name: self.opt_text("name"), value: String::new(), typed: None, size: self.size(10.0)? }
             }
+            "dimension" => {
+                let (a, b) = (self.point("from", page)?, self.point("to", page)?);
+                if (b - a).length() < 3.0 {
+                    return Err("the dimension line is too short (under 3 points)".into());
+                }
+                Kind::Measure { pts: vec![a, b], area: false, name: String::new(), value: String::new(), typed: Some(self.text("text")?.trim().to_string()), size: self.size(10.0)? }
+            }
+            "erase" => {
+                let pts = if self.o.contains_key("rect") { annot::rect_pts(self.rect("rect", page)?) } else { self.points("points", page, 3)? };
+                if measure::area_pt2(&pts) < 1.0 {
+                    return Err("the area to erase is empty".into());
+                }
+                if measure::not_simple(&pts) {
+                    return Err("the outline crosses or touches itself".into());
+                }
+                Kind::Poly { pts, closed: true }
+            }
+            "breakline" => Kind::Poly { pts: self.breakline(page)?.0, closed: false },
             "" | "?" => return Err("needs \"op\"".into()),
-            other => return Err(format!("unknown op \"{other}\": cloud, rect, ellipse, highlight, arrow, line, polyline, polygon, callout, text, length, area or scale")),
+            other => return Err(format!("unknown op \"{other}\": cloud, rect, ellipse, highlight, arrow, line, polyline, polygon, callout, text, length, area, dimension, erase, breakline or scale")),
+        })
+    }
+
+    /// A break line's points and the outline it erases (`annot::breakline`).
+    fn breakline(&self, page: usize) -> Result<(Vec<Pos2>, Vec<Pos2>), String> {
+        let (a, b, side) = (self.point("from", page)?, self.point("to", page)?, self.point("side", page)?);
+        annot::breakline(a, b, side, self.pages[page]).ok_or_else(|| {
+            if (b - a).length() < 4.0 { "the break line is too short (under 4 points)" } else { "\"side\" must be off the line, on the side to hide" }.to_string()
         })
     }
 
@@ -579,6 +646,42 @@ mod tests {
     }
 
     #[test]
+    fn dimensions_erasures_break_lines_and_more_colors() {
+        let ops = json!([
+            {"op": "scale", "page": 1, "ratio": 48},
+            {"op": "dimension", "page": 1, "from": [10, 10], "to": [82, 10], "text": "12'-0\"", "color": "dark green"},
+            {"op": "erase", "page": 1, "rect": [100, 100, 200, 150]},
+            {"op": "breakline", "page": 1, "from": [100, 300], "to": [400, 300], "side": [250, 200], "color": "Navy", "width": 1},
+            {"op": "breakline", "page": 1, "from": [100, 500], "to": [400, 500], "side": [250, 450], "group": "w1"},
+            {"op": "cloud", "page": 1, "rect": [100, 480, 200, 520], "group": "w1", "color": "light-gray"}
+        ]);
+        let mut b = parse(&ops, &pages(), 10, 3).unwrap();
+        relabel(&mut b, &[], Units::Imperial);
+        let a = &b.annots;
+        assert_eq!(a.len(), 7, "each break line adds its erasure too");
+        assert_eq!(a.iter().map(|x| x.id).collect::<Vec<_>>(), (10..17).collect::<Vec<_>>());
+        // Written in: reads as written whatever the scale, and isn't a takeoff.
+        assert_eq!(a[0].label(), "12'-0\"");
+        assert_eq!(a[0].color, [0x44, 0x69, 0x04]);
+        assert!(!measure::takeoff(&a[0]) && measure::measured(&a[0], &b.scales).is_none());
+        assert!(a[1].style.erase && a[1].style.flat && a[1].group.is_none());
+        // Erasure then line, grouped, the line plain and marked as a break line.
+        assert!(a[2].style.erase && a[2].style.flat && !a[2].style.breakline);
+        assert!(a[3].style.breakline && !a[3].style.erase && !a[3].style.flat);
+        assert!(matches!(&a[3].kind, Kind::Poly { pts, closed: false } if pts.len() == 6));
+        assert_eq!(a[3].color, [20, 40, 120]);
+        assert!(a[2].group.is_some() && a[2].group == a[3].group);
+        // Given a group, the break line keeps it: here with the cloud.
+        assert!(a[4].group.is_some() && a[4].group == a[5].group && a[5].group == a[6].group && a[4].group != a[2].group);
+        assert_eq!(a[6].color, [190, 190, 190]);
+        let bad = |ops: Value| parse(&ops, &pages(), 1, 1).unwrap_err();
+        assert!(bad(json!([{"op": "dimension", "page": 1, "from": [10, 10], "to": [82, 10]}])).contains("needs \"text\""));
+        assert!(bad(json!([{"op": "erase", "page": 1, "rect": [0, 0, 10, 10], "color": "red"}])).contains("isn't for an erasure"));
+        assert!(bad(json!([{"op": "breakline", "page": 1, "from": [0, 0], "to": [90, 0], "side": [45, 0]}])).contains("\"side\" must be off"));
+        assert!(bad(json!([{"op": "breakline", "page": 1, "from": [0, 9], "to": [90, 9], "side": [45, 40], "line": "dashed"}])).contains("isn't for a break line"));
+    }
+
+    #[test]
     fn repeated_pattern_names_need_their_library() {
         let a = 1;
         let b = 2;
@@ -604,7 +707,7 @@ mod tests {
         assert!(bad(json!([{"op": "arrow", "page": 1, "from": [0, 0], "to": [9, 9], "end": "blob"}])).contains("open_dot"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "align": "middle"}])).contains("left, center or right"));
         assert!(bad(json!([{"op": "text", "page": 1, "at": [0, 0], "text": "x", "box_height": 2}])).contains("at least"));
-        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "teal"}])).contains("unknown color"));
+        assert!(bad(json!([{"op": "rect", "page": 1, "rect": [0, 0, 10, 10], "color": "chartreuse"}])).contains("unknown color"));
         assert!(bad(json!([{"op": "scale", "page": 1, "preset": "1/5\" = 1'"}])).contains("unknown preset"));
         assert!(bad(json!([])).contains("no ops"));
         assert!(bad(json!([{"op": "scale", "page": 1, "ratio": 48}, {"op": "scale", "page": 1, "ratio": 96}])).contains("already has a scale"));

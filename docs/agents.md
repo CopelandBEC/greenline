@@ -52,6 +52,14 @@ Measurements need a scale on their page. Without one they read "no scale".
 
 Keep markups the way a senior reviewer would write them: a cloud around the problem, plus a callout that says what's wrong and what to do. Put the problem in the callout's first words. Use `"group"` to tie a cloud and its callout together. Red is for problems; the default green is for general notes and measurements.
 
+When the person asks for them, you can also propose:
+
+- **Written-in dimensions** (`dimension`): a dimension line showing the value you give, for sketches and drawings not to scale. It reads as written whatever the page's scale, and it isn't part of a takeoff (`measurements` leaves it out). Use `length` when the value should come from the scale.
+- **Erasures** (`erase`): paper white over part of the sheet, such as a detail being replaced. Markups stay over it, and the PDF itself isn't changed.
+- **Break lines** (`breakline`): a break line with the drawing past it erased, to cut a detail short. Give the line's two ends and a point on the side to hide, as far out as the erasure should go. The line and the erasure are grouped.
+
+Render with `--ops` to check what an erasure or break line hides before you apply it.
+
 ## Takeoffs
 
 For a window takeoff:
@@ -59,7 +67,7 @@ For a window takeoff:
 1. Find the window tags with `text`.
 2. Find each window's outline near its tag with `paths` and `snap`.
 3. Add an `area` op with `"rect"` and `"name"` set to the tag.
-4. Run `measurements --proposals --csv takeoff.csv`. Each row has width, height, area and perimeter, as text and as numbers.
+4. Run `measurements --proposals --csv takeoff.csv`. Each row has width, height, area and perimeter, as text and as numbers. Written-in dimensions aren't listed.
 
 The person accepts the markups in Greenline, and the CSV is ready for a spreadsheet.
 

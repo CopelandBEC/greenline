@@ -85,7 +85,7 @@ const TOOLS: &[Tool] = &[
     Tool { name: "list", doc: "Markups with geometry and measured values.", params: &[PDF, p("page", Ty::Page, false, "Only this page"), PROPOSALS, UNITS] },
     Tool {
         name: "measurements",
-        doc: "Every measurement's length, area, width and height; optionally a CSV file.",
+        doc: "Every measurement's length, area, width and height (written-in dimensions left out); optionally a CSV file.",
         params: &[PDF, PROPOSALS, p("csv", Ty::Str, false, "Write a CSV here"), UNITS],
     },
     Tool {

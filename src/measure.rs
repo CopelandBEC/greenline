@@ -198,9 +198,16 @@ pub fn not_simple(pts: &[Pos2]) -> bool {
     false
 }
 
+/// Whether `a` belongs in a takeoff: a measured length or area. A dimension
+/// whose value is written in is an annotation, not a measurement, so it's left out.
+pub fn takeoff(a: &Annot) -> bool {
+    matches!(a.kind, Kind::Measure { typed: None, .. })
+}
+
 /// Why a measurement has no value: no scale where it is, or an area outline that crosses itself.
+/// None for a written-in dimension, which reads as written.
 pub fn problem(a: &Annot, scales: &[Scale]) -> Option<&'static str> {
-    let Kind::Measure { pts, area, .. } = &a.kind else { return None };
+    let Kind::Measure { pts, area, typed: None, .. } = &a.kind else { return None };
     if *area && crosses_itself(pts) {
         Some("outline crosses itself")
     } else if scale_for(scales, a.page, pts).is_none() {
@@ -223,9 +230,9 @@ pub struct Measured {
     pub scale: String,
 }
 
-/// Real values of a measurement markup, if it has a scale.
+/// Real values of a measurement markup, if it has a scale (never for a written-in dimension).
 pub fn measured(a: &Annot, scales: &[Scale]) -> Option<Measured> {
-    let Kind::Measure { pts, area, .. } = &a.kind else { return None };
+    let Kind::Measure { pts, area, typed: None, .. } = &a.kind else { return None };
     if problem(a, scales).is_some() {
         return None;
     }
@@ -283,6 +290,7 @@ pub fn relabel(annots: &mut [Annot], scales: &[Scale], units: Units) -> bool {
 /// Measurements as CSV (UTF-8 with a byte-order mark, so Excel reads "m²"):
 /// each value as text and as a number in feet / square feet or metres /
 /// square metres. Width and height are of the points' bounds: a rectangle's sides.
+/// Written-in dimensions are left out (`takeoff`).
 pub fn csv(annots: &[&Annot], scales: &[Scale], units: Units) -> String {
     let (lu, au, lk, ak) = match units {
         Units::Imperial => ("ft", "sf", 1.0 / 12.0, 1.0 / 144.0),
@@ -290,7 +298,7 @@ pub fn csv(annots: &[&Annot], scales: &[Scale], units: Units) -> String {
     };
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let mut out = format!("\u{feff}No,Page,Name,Type,Length or perimeter,Area,Width,Height,Length ({lu}),Area ({au}),Width ({lu}),Height ({lu}),Scale\n");
-    for (n, a) in annots.iter().enumerate() {
+    for (n, a) in annots.iter().filter(|a| takeoff(a)).enumerate() {
         let Kind::Measure { name, .. } = &a.kind else { continue };
         let head = format!("{},{},{},{}", n + 1, a.page + 1, q(name.trim()), a.kind_name());
         out += &match measured(a, scales) {

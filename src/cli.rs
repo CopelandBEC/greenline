@@ -2,7 +2,7 @@
 //! measure and export, for agents and scripts. Output is JSON on standard
 //! output; errors go to standard error with exit code 1.
 
-use crate::annot::{Annot, Kind, COLORS};
+use crate::annot::{Annot, Kind};
 use crate::measure::{self, Scale, Units};
 use crate::pages::{Layout, Src};
 use crate::render::{self, ExportMode};
@@ -252,7 +252,7 @@ fn round2(v: f32) -> f64 {
 }
 
 fn color_name(c: [u8; 3]) -> String {
-    COLORS.iter().find(|(k, _)| *k == c).map(|(_, n)| n.to_lowercase()).unwrap_or_else(|| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+    crate::annot::color_name(c).map(str::to_lowercase).unwrap_or_else(|| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
 }
 
 /// Accepted markups and scales, plus every proposal's when `with_proposals`.
@@ -295,7 +295,7 @@ fn annot_json(a: &Annot, proposal: Option<&str>, scales: &[Scale], units: Units)
     let mut v = json!({
         "id": a.id,
         "page": a.page + 1,
-        "type": a.kind_name().to_lowercase(),
+        "type": kind_name(a),
         "color": color_name(a.color),
         "label": a.label(),
         "bounds": pdf::rect4(a.bounds()),
@@ -307,10 +307,15 @@ fn annot_json(a: &Annot, proposal: Option<&str>, scales: &[Scale], units: Units)
     if let Some(p) = proposal {
         v["proposal"] = json!(p);
     }
-    if matches!(a.kind, Kind::Measure { .. }) {
+    if measure::takeoff(a) {
         v["measured"] = measured_json(a, scales, units);
     }
     v
+}
+
+/// What `list` calls a markup: as the app does, and a break line's line by name.
+fn kind_name(a: &Annot) -> String {
+    if a.style.breakline { "break line".into() } else { a.kind_name().to_lowercase() }
 }
 
 fn scale_json(s: &Scale) -> Value {
@@ -510,7 +515,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
         }
         "measurements" => {
             let (all, scales) = markups(doc, a.has("proposals"), units)?;
-            let mut ms: Vec<&Annot> = all.iter().map(|(x, _)| x).filter(|x| matches!(x.kind, Kind::Measure { .. })).collect();
+            let mut ms: Vec<&Annot> = all.iter().map(|(x, _)| x).filter(|x| measure::takeoff(x)).collect();
             ms.sort_by_key(|x| (x.page, x.bounds().min.y as i64, x.bounds().min.x as i64));
             let mut v = json!({
                 "count": ms.len(),
@@ -553,7 +558,7 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
                     "dry_run": id.is_none(),
                     "markups": b.annots.len(),
                     "scales": b.scales.iter().map(scale_json).collect::<Vec<_>>(),
-                    "measurements": b.annots.iter().filter(|x| matches!(x.kind, Kind::Measure { .. })).map(|x| json!({ "page": x.page + 1, "label": x.label(), "measured": measured_json(x, scales, units) })).collect::<Vec<_>>(),
+                    "measurements": b.annots.iter().filter(|x| measure::takeoff(x)).map(|x| json!({ "page": x.page + 1, "label": x.label(), "measured": measured_json(x, scales, units) })).collect::<Vec<_>>(),
                     "note": if id.is_some() { "Proposed for review: the reviewer accepts or rejects it in Greenline (it shows up in the open window, or the next time this PDF is opened)." } else { "Checked only: nothing was proposed." },
                 })
             };

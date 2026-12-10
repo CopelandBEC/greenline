@@ -6202,7 +6202,8 @@ impl App {
         let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
         let out = src.with_file_name(format!("{stem}_measurements.csv"));
         let units = self.prefs.units;
-        let mut order: Vec<&Annot> = self.annots.iter().filter(|a| matches!(a.kind, Kind::Measure { .. })).collect();
+        // Written-in dimensions are annotations, not part of a takeoff.
+        let mut order: Vec<&Annot> = self.annots.iter().filter(|a| measure::takeoff(a)).collect();
         if order.is_empty() {
             self.toast("No measurements yet (D for length, E for area)".into());
             return;
