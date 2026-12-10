@@ -277,3 +277,58 @@ fn an_editable_export_carries_its_markups() {
     assert_eq!(listed["count"], 2, "{listed}");
     assert!(data.join("images").join(&seal).exists(), "the seal came along");
 }
+
+/// Written-in dimensions, erasures and break lines, proposed like any markup:
+/// the dimension reads as written and stays out of the takeoff, the erasure
+/// hides the drawing in the picture, and all of them come back from an
+/// editable export.
+#[test]
+fn an_agent_proposes_dimensions_erasures_and_break_lines() {
+    let env = Env::new("erase", true);
+    let pdf = env.pdf();
+    let ops = env.dir.join("ops.json");
+    std::fs::write(&ops, r#"[
+        {"op": "scale", "page": 1, "preset": "1/4\" = 1'-0\""},
+        {"op": "length", "page": 1, "points": [[300, 400], [444, 400]], "name": "Wall"},
+        {"op": "dimension", "page": 1, "from": [300, 450], "to": [444, 450], "text": "9'-6\" NTS", "color": "teal"},
+        {"op": "erase", "page": 1, "rect": [95, 95, 160, 195]},
+        {"op": "breakline", "page": 1, "from": [500, 100], "to": [500, 300], "side": [600, 200], "color": "dark green"}
+    ]"#).unwrap();
+    let dry = env.run(&["apply", pdf, ops.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(dry["measurements"].as_array().unwrap().len(), 1, "the dimension isn't a measurement: {dry}");
+    env.run(&["apply", pdf, ops.to_str().unwrap(), "--agent", "test", "--summary", "Erasing"]);
+
+    let listed = env.run(&["list", pdf, "--proposals"]);
+    let types: Vec<&str> = listed["markups"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["length", "dimension", "erased area", "erased area", "break line"], "{listed}");
+    let dim = &listed["markups"][1];
+    assert_eq!((dim["label"].as_str(), dim["color"].as_str(), dim.get("measured")), (Some("9'-6\" NTS"), Some("teal"), None));
+    assert_eq!(listed["markups"][4]["color"], "dark green");
+    assert_eq!(listed["markups"][3]["group"], listed["markups"][4]["group"]);
+
+    let csv = env.dir.join("takeoff.csv");
+    assert_eq!(env.run(&["measurements", pdf, "--proposals", "--csv", csv.to_str().unwrap()])["count"], 1);
+    assert_eq!(std::fs::read_to_string(&csv).unwrap().lines().count(), 2, "a header and the wall");
+
+    // The window's outline (x = 100) is drawn; erased, it's paper white.
+    let png = env.dir.join("p1.png");
+    let dark = |args: &[&str]| {
+        env.run(&[&["render", pdf, "--page", "1", "--dpi", "72", "--region", "90,90,170,200", "--out", png.to_str().unwrap()], args].concat());
+        let img = image::open(&png).unwrap().to_rgba8();
+        (0..img.height()).map(|y| img.get_pixel(10, y)[0]).min().unwrap() < 128
+    };
+    assert!(dark(&[]), "the outline is there to erase");
+    assert!(!dark(&["--proposals"]), "erased");
+
+    // An editable export: the erasure and its break line go into the sheet (flattened
+    // markups aren't carried), and the rest come back as markups.
+    let out = env.dir.join("erased.pdf");
+    env.run(&["export", pdf, "--proposals", "--editable", "--out", out.to_str().unwrap()]);
+    let back = env.run(&["list", out.to_str().unwrap()]);
+    let types: Vec<&str> = back["markups"].as_array().unwrap().iter().map(|m| m["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["length", "dimension"], "{back}");
+    assert_eq!(back["markups"][1]["label"], "9'-6\" NTS");
+    env.run(&["render", out.to_str().unwrap(), "--page", "1", "--dpi", "72", "--region", "90,90,170,200", "--out", png.to_str().unwrap()]);
+    let img = image::open(&png).unwrap().to_rgba8();
+    assert!((0..img.height()).all(|y| img.get_pixel(10, y)[0] >= 128), "erased in the exported sheet");
+}

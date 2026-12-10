@@ -2389,20 +2389,30 @@ impl App {
         }
     }
 
-    /// Page `page`'s flattened markups and erased areas, in drawing order.
-    fn flat_on(&self, page: usize) -> Vec<Annot> {
-        self.annots.iter().filter(|a| a.page == page && a.style.flat).cloned().collect()
+    /// Page `page`'s flattened markups and erased areas, in drawing order, each
+    /// with its proposal's id if it's proposed. With `proposed`, those of the
+    /// proposals for the pages as they are come after the accepted ones, where
+    /// accepting them would put them: the sheet as it's shown while reviewing.
+    fn flat_iter(&self, page: usize, proposed: bool) -> impl Iterator<Item = (&Annot, Option<&str>)> {
+        let accepted = self.annots.iter().filter(move |a| a.page == page && a.style.flat).map(|a| (a, None));
+        let batches = self.props.batches.iter().filter(move |b| proposed && self.proposed_now(b));
+        accepted.chain(batches.flat_map(move |b| b.annots.iter().filter(move |a| a.page == page && a.style.flat).map(move |a| (a, Some(b.id.as_str())))))
+    }
+
+    /// Page `page`'s flattened markups and erased areas, in drawing order (`flat_iter`).
+    fn flat_on(&self, page: usize, proposed: bool) -> Vec<Annot> {
+        self.flat_iter(page, proposed).map(|(a, _)| a.clone()).collect()
     }
 
     /// Names the flattened markups on page `page` as they are now (0: none), so a
     /// render with them drawn in is known from one with others, or none.
-    fn flat_key(&self, page: usize) -> u64 {
+    fn flat_key(&self, page: usize, proposed: bool) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let mut any = false;
-        for a in self.annots.iter().filter(|a| a.page == page && a.style.flat) {
+        for (a, batch) in self.flat_iter(page, proposed) {
             any = true;
-            (a.id, a.fingerprint()).hash(&mut h);
+            (batch, a.id, a.fingerprint()).hash(&mut h);
         }
         if any { h.finish() | 1 } else { 0 }
     }
@@ -2410,7 +2420,7 @@ impl App {
     /// Whether what's shown of page `page` (its whole-page render and the tiles
     /// over it) has its flattened markups as they are now drawn in.
     fn flat_rendered(&self, page: usize) -> bool {
-        let key = self.flat_key(page);
+        let key = self.flat_key(page, true);
         self.base.get(&page).is_some_and(|t| t.flat == key) && self.patch.iter().filter(|(k, _)| k.0 == page).all(|(_, t)| t.flat == key)
     }
 
@@ -2898,12 +2908,12 @@ impl App {
             if self.failed.contains(&i) {
                 continue;
             }
-            let flat_key = self.flat_key(i);
+            let flat_key = self.flat_key(i, true);
             // A render without the flattened markups there are now is redone (and shown till then).
             let have = self.base.get(&i).filter(|t| t.flat == flat_key).map(|t| t.scale);
             if have != Some(scale) && self.req_base.get(&i) != Some(&scale) {
                 let size = [(s.x * scale).round().max(1.0) as usize, (s.y * scale).round().max(1.0) as usize];
-                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base, flat: self.flat_on(i), flat_key });
+                wanted.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: i, scale, origin: [0, 0], size, layer: Layer::Base, flat: self.flat_on(i, true), flat_key });
                 self.req_base.insert(i, scale);
             }
         }
@@ -3272,9 +3282,9 @@ impl App {
             return;
         }
         for (key, size, _, _) in wanted {
-            let flat_key = self.flat_key(key.0);
+            let flat_key = self.flat_key(key.0, true);
             if self.patch.get(&key).is_none_or(|t| t.flat != flat_key) && !self.req_patch.contains_key(&key) {
-                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch, flat: self.flat_on(key.0), flat_key });
+                out.reqs.push(Req::Render { generation: self.generation, view: self.view_id, page: key.0, scale: need, origin: key.1, size, layer: Layer::Patch, flat: self.flat_on(key.0, true), flat_key });
                 self.req_patch.insert(key, need);
             }
         }
@@ -5816,7 +5826,8 @@ impl App {
     /// and its flattened markups), for the clipboard.
     fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>) {
         let Some(w) = &self.worker else { return };
-        let (flat, flat_key) = (self.flat_on(page), self.flat_key(page));
+        // The sheet as accepted: proposed erasures aren't part of it yet.
+        let (flat, flat_key) = (self.flat_on(page, false), self.flat_key(page, false));
         w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key });
         self.toast("Taking the snapshot…".into());
     }
@@ -6202,7 +6213,8 @@ impl App {
         let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
         let out = src.with_file_name(format!("{stem}_measurements.csv"));
         let units = self.prefs.units;
-        let mut order: Vec<&Annot> = self.annots.iter().filter(|a| matches!(a.kind, Kind::Measure { .. })).collect();
+        // Written-in dimensions are annotations, not part of a takeoff.
+        let mut order: Vec<&Annot> = self.annots.iter().filter(|a| measure::takeoff(a)).collect();
         if order.is_empty() {
             self.toast("No measurements yet (D for length, E for area)".into());
             return;
@@ -6310,7 +6322,16 @@ impl App {
                 }
             }
             let annots: Vec<Annot> = match annot {
-                Some(aid) => b.annots.iter().position(|a| a.id == aid).map(|i| vec![b.annots.remove(i)]).unwrap_or_default(),
+                Some(aid) => {
+                    // A break line and its erased area go together, in the batch's order
+                    // (the erasure under the line), as they move and delete together.
+                    let pair = |a: &Annot| (a.style.breakline || a.style.erase).then_some((a.page, a.group?));
+                    let of = b.annots.iter().find(|a| a.id == aid).and_then(pair).filter(|k| b.annots.iter().any(|a| a.style.breakline && pair(a) == Some(*k)));
+                    let take = |a: &Annot| a.id == aid || of.is_some() && pair(a) == of;
+                    let (taken, kept): (Vec<Annot>, Vec<Annot>) = std::mem::take(&mut b.annots).into_iter().partition(|a| take(a));
+                    b.annots = kept;
+                    taken
+                }
                 None if whole => std::mem::take(&mut b.annots),
                 None => Vec::new(),
             };
@@ -7308,10 +7329,12 @@ impl App {
             let sheet = Rect::from_min_max(self.page_to_screen(i, Pos2::ZERO), self.page_to_screen(i, self.pages[i].to_pos2()));
             let on_sheet = pp.with_clip_rect(sheet.intersect(self.canvas));
             let on_page = self.annots.iter().filter(|a| a.page == i);
-            // Drawn into the sheet's renders, under the PDF's own comments as in an export;
-            // painted here only until renders with them as they are now arrive.
+            // Drawn into the sheet's renders, under the PDF's own comments as in an export
+            // (proposed ones too, where accepting them would put them); painted here only
+            // until renders with them as they are now arrive.
             let flat_rendered = self.flat_rendered(i);
-            for a in on_page.clone().filter(|a| a.style.flat && !flat_rendered).chain(on_page.filter(|a| !a.style.flat)) {
+            let flat = self.flat_iter(i, true).map(|(a, _)| a).filter(|_| !flat_rendered);
+            for a in flat.chain(on_page.filter(|a| !a.style.flat)) {
                 let g = a.geom();
                 if !g.bounds.intersects(shown) {
                     continue;
@@ -7381,7 +7404,10 @@ impl App {
                     let r = Rect::from_min_max(self.page_to_screen(i, r.min), self.page_to_screen(i, r.max)).expand(4.0);
                     let hot = self.props_hover.as_ref().is_some_and(|(bid, id)| *bid == b.id && *id == a.id);
                     pp.rect_filled(r, 0.0, PROPOSED.gamma_multiply(if hot { 0.14 } else { 0.08 }));
-                    paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.geom().prims, k, 0.85, &self.textures);
+                    // A flattened one (an erasure) is in the sheet already, under the markups.
+                    if !a.style.flat {
+                        paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.geom().prims, k, 0.85, &self.textures);
+                    }
                     let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
                     pp.extend(Shape::dashed_line(&pts, Stroke::new(if hot { 2.5 } else { 1.2 }, PROPOSED), 5.0, 3.0));
                 }
@@ -10819,7 +10845,7 @@ mod tests {
         app.request_renders(&ctx, 100.0, &mut w, false);
         let (n, key, scale) = base(&w).expect("asked for again, with the erasure");
         assert!(n == 1 && key != 0);
-        assert_eq!(key, app.flat_key(0));
+        assert_eq!(key, app.flat_key(0, true));
         app.take_render(&ctx, 0, scale, [0, 0], Layer::Base, img(), key);
         assert!(app.flat_rendered(0), "drawn in: not painted again");
         let mut w = Wanted::default();
@@ -10827,8 +10853,21 @@ mod tests {
         assert!(base(&w).is_none(), "and not asked for again");
         // Undone: back to the sheet without it, so the render with it is redone too.
         app.undo();
-        assert_eq!((app.annots.len(), app.flat_key(0)), (e, 0));
+        assert_eq!((app.annots.len(), app.flat_key(0, true)), (e, 0));
         assert!(!app.flat_rendered(0));
+        // A proposed erasure is shown in the sheet too, where accepting it would put it;
+        // a snapshot (the sheet as accepted) leaves it out.
+        let ops = serde_json::json!([{"op": "erase", "page": 1, "rect": [90, 90, 150, 150]}, {"op": "cloud", "page": 1, "rect": [10, 10, 50, 50]}]);
+        let b = crate::ops::parse(&ops, &app.pages, 1, 1).unwrap();
+        app.props.batches.push(proposals::Proposal { id: "1".into(), agent: "test".into(), summary: String::new(), created: String::new(), annots: b.annots, scales: b.scales, accepted_groups: Default::default(), layout: crate::pages::fingerprint(app.layout.as_ref()) });
+        assert_eq!((app.flat_on(0, true).len(), app.flat_on(0, false).len(), app.flat_key(0, false)), (1, 0, 0));
+        let mut w = Wanted::default();
+        app.request_renders(&ctx, 100.0, &mut w, false);
+        let (n, key, _) = base(&w).expect("asked for with the proposed erasure");
+        assert!(n == 1 && key != 0 && key == app.flat_key(0, true));
+        // Rejected: gone from the sheet again.
+        app.props.batches.clear();
+        assert_eq!(app.flat_key(0, true), 0);
     }
 
     #[test]
@@ -12919,6 +12958,30 @@ mod tests {
         assert!(groups[0].is_some());
         assert_eq!(groups[0], groups[1], "the cloud and its callout stay grouped");
         assert_ne!(groups[0], Some(2), "without joining an existing group");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_break_line_is_accepted_with_its_erasure() {
+        let (mut app, dir) = reviewing("breakline");
+        let ops = serde_json::json!([
+            {"op": "breakline", "page": 1, "from": [100, 300], "to": [400, 300], "side": [250, 400], "group": "g"},
+            {"op": "cloud", "page": 1, "rect": [50, 50, 90, 90], "group": "g"}
+        ]);
+        let b = crate::ops::parse(&ops, &app.pages, 10, 5).unwrap();
+        let file = dir.join("doc.proposals.json");
+        let mut p: Proposals = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        p.batches.push(proposals::Proposal { id: "3".into(), agent: "test".into(), summary: String::new(), created: String::new(), annots: b.annots, scales: b.scales, accepted_groups: Default::default(), layout: 0 });
+        std::fs::write(&file, serde_json::to_vec(&p).unwrap()).unwrap();
+        app.poll_proposals(10.0);
+        let n = app.annots.len();
+        // The line alone, asked for: its erasure comes first, then the line; the cloud waits.
+        let line = app.props.batches.iter().find(|b| b.id == "3").unwrap().annots.iter().find(|a| a.style.breakline).unwrap().id;
+        app.settle("3", Some(line), None, true);
+        let added: Vec<_> = app.annots[n..].iter().map(|a| (a.style.erase, a.style.breakline)).collect();
+        assert_eq!(added, [(true, false), (false, true)]);
+        assert_eq!(app.annots[n].group, app.annots[n + 1].group);
+        assert_eq!(app.props.batches.iter().find(|b| b.id == "3").unwrap().annots.len(), 1, "the cloud is still proposed");
         std::fs::remove_dir_all(&dir).ok();
     }
 
