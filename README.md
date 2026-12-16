@@ -4,7 +4,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 
 ## Install
 
-**Windows:** run `Greenline-<version>-setup.exe` from the [latest release](../../releases/latest). Per-user install, no admin rights. The installer isn't code-signed yet (that's on its way), so SmartScreen may warn: **More info → Run anyway**. It adds Start-menu (optional desktop) shortcuts and "Open with → Greenline" for PDFs without changing your default PDF app.
+**Windows:** run `Greenline-<version>-setup.exe` from the [latest release](../../releases/latest). Per-user install, no admin rights. Installers from 2.3.1 on are code-signed by Copeland Building Envelope Consulting, Inc.; earlier ones aren't, so SmartScreen may warn on those: **More info → Run anyway**. It adds Start-menu (optional desktop) shortcuts and "Open with → Greenline" for PDFs without changing your default PDF app.
 
 **Linux:** `scripts/fetch-pdfium.sh && cargo build --release`, then run `target/release/greenline file.pdf` (and `target/release/greenline-cli` for the command line).
 
@@ -73,7 +73,7 @@ After changing dependencies, run `scripts/third-party-licenses.sh` (needs `cargo
 
 **2.3** makes Greenline's markups editable in Bluebeam Revu: an editable export writes text boxes, callouts, arrows, shapes, highlights and measurements as native annotations, with each sheet's drawing scale, and edits made in Revu come back when the file is opened in Greenline again. It also adds the tool panel and command finder, PDF forms, break lines, spell check, templates and the rest of the team's requests.
 
-**Next:** a code-signed Windows installer, and the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
+**Next:** the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box.
 
 ## Contributing
 
