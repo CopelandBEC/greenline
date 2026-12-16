@@ -31,9 +31,15 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `Ctrl+F` | Find text in the document: matches are highlighted on the sheets; `Enter` / `F3` next, `Shift` for previous, `Esc` closes |
 | Tabs | Opening another PDF opens it in a new tab (the strip appears once two are open); `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or middle-click closes, drag a tab to reorder; each keeps its own markups, view and undo |
 | `\` | Split screen: two places side by side, each with its own zoom. Click a pane to work there (scrolling over the other one scrolls it without switching); drag the line between them to give one more room, and double-click it to even them; pick a tab while a pane is active to show another document in it, and click the other document's tab (marked ⬌) or pane to switch back. Each side's file name shows above it; drag a tab onto a side to show it there, and ⇄ swaps the sides |
-| My toolbar | **Panels ▸ My toolbar…** puts a row of buttons you pick under the main toolbar: tools, and actions such as insert, delete or rotate a page, undo, flatten, split and export |
+| `Ctrl+Shift+T` | Tool panel: buttons for the tools and actions you use most, for working by mouse. Off until turned on; drag its grip to any edge or leave it floating, and right-click the grip to pick its buttons or show names |
+| `Ctrl+K` | Find a command: type a few letters ("rotate", "match", "seal") and press `Enter`; each command shows its shortcut |
+| `Ctrl+R` / `Ctrl+Shift+R`, `Ctrl+Shift+H` / `J` | Rotate the selected markups 90° either way; flip them across or up and down |
+| `Q` | Match format: select a markup, press `Q`, then click others (or drag a box round them) to give them its look |
+| `Shift+D` | Dimension, not to scale: a dimension line whose value you type |
+| `Shift+L` | Break line: drag across the drawing, then click the side to hide; the hidden part is grouped with the line |
+| Forms | Click a PDF's own form field to type into it, tick it or pick from its list; `Tab` goes to the next. Values are kept with your markups and go into exports |
 | Pages | Drag a thumbnail (sidebar or overview) to move the page; right-click one to insert a blank page or pages from another PDF before or after it, rotate it (90° either way or 180°), or delete it. In the overview, `Ctrl+click` / `Shift+click` / `Ctrl+A` pick several pages to drag or delete (`Del`) together. Markups go with their pages, `Ctrl+Z` undoes it, and exports follow the new order |
-| `Ctrl+N` | New blank document: Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages, saved where you choose |
+| `Ctrl+N` | New document: blank (Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages) or a copy of a template from your templates folder (Settings), saved where you choose |
 | Drop an image | A PNG or JPEG dropped on a sheet is placed there as a markup, full color (tool menu ▸ **Insert image…** too); resize it by its corners |
 | `I` | Stamps: seal and signature images (PNG/JPEG) and the date; place them, then copy the set to the same spot on other sheets |
 | `Ctrl+G` / `Ctrl+Shift+G` | Group / ungroup the selection (Alt+click picks one piece of a group) |
@@ -65,7 +71,9 @@ After changing dependencies, run `scripts/third-party-licenses.sh` (needs `cargo
 
 ## Roadmap
 
-**2.0** is out: polylines and polygons, fills, line types and hatches (Bluebeam `.blx`/`.bhx`), text search, bold/italic/underline (per word, too), blank documents, images as markups, tabs, split screen, moving, inserting and deleting pages, smaller copies of scanned sets, and a round of speed work.
+**2.3** makes Greenline's markups editable in Bluebeam Revu: an editable export writes text boxes, callouts, arrows, shapes, highlights and measurements as native annotations, with each sheet's drawing scale, and edits made in Revu come back when the file is opened in Greenline again. It also adds the tool panel and command finder, PDF forms, break lines, spell check, templates and the rest of the team's requests.
+
+**Next:** a signed Windows installer (no SmartScreen warning), and the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
 
 ## Contributing
 

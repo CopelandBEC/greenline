@@ -154,9 +154,14 @@ struct PageTex {
     scale: f32,
     origin: [i32; 2],
     size: [usize; 2],
-    /// The page's flattened markups drawn into it (`App::flat_key`; 0: none).
+    /// The page's flattened markups drawn into it (`App::flat_key`; 0: none),
+    /// or `STALE`.
     flat: u64,
 }
+
+/// A `PageTex::flat` that's never a `flat_key` (0 or odd): what it shows has
+/// changed (form fields filled in anew), so it's rendered again.
+const STALE: u64 = 2;
 
 /// A text or list field of the PDF's form being filled in on the sheet:
 /// which (index into `App::form`) and what's typed so far.
@@ -2873,7 +2878,7 @@ impl App {
             wanted.thumbs_missing.extend(thumbs_wanted.iter().copied().filter(|i| !self.thumbs.contains_key(i)));
             self.req_thumb.retain(|k| thumbs_wanted.contains(k));
             for &i in &thumbs_wanted {
-                if self.thumbs.contains_key(&i) || self.req_thumb.contains(&i) || self.failed.contains(&i) {
+                if self.thumbs.get(&i).is_some_and(|t| t.flat != STALE) || self.req_thumb.contains(&i) || self.failed.contains(&i) {
                     continue;
                 }
                 let (scale, size) = crate::render::thumb_size(self.pages[i]);
@@ -3416,9 +3421,13 @@ impl App {
         let taken = self.set_layout(layout, sizes);
         self.put_back_proposals(taken);
         let pages: HashSet<usize> = self.form.iter().map(|f| f.page).collect();
-        // Never a `flat_key` (0 or odd): these are rendered again.
-        const STALE: u64 = 2;
         for (p, t) in self.base.iter_mut() {
+            if pages.contains(p) {
+                t.flat = STALE;
+            }
+        }
+        // Thumbnails too: shown until their pages' new ones come.
+        for (p, t) in self.thumbs.iter_mut() {
             if pages.contains(p) {
                 t.flat = STALE;
             }
@@ -13606,8 +13615,13 @@ mod tests {
         app.click(at(&app, 100.0, 80.0), false, PLAIN);
         assert_eq!(app.field_edit.as_ref().map(|e| e.at), Some(3));
         app.field_edit = None;
+        // The page's thumbnail stays shown, and is asked for again with the field filled in.
+        let ctx = egui::Context::default();
+        app.path = Some(PathBuf::from("form.pdf"));
+        app.thumbs.insert(0, PageTex { tex: ctx.load_texture("t", egui::ColorImage::filled([4, 4], Color32::WHITE), TextureOptions::LINEAR), scale: 0.5, origin: [0, 0], size: [4, 4], flat: 0 });
         app.set_field("name", "Carmen Ruiz".into());
         assert_eq!(app.fields.get("name").map(String::as_str), Some("Carmen Ruiz"));
+        assert_eq!(app.thumbs.get(&0).map(|t| t.flat), Some(STALE));
         app.undo();
         assert!(!app.fields.contains_key("name"));
         assert_eq!(app.fields.get("size").map(String::as_str), Some("L"));

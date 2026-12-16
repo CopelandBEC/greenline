@@ -156,6 +156,12 @@ fn form_fields(doc: &PdfDocument, held: &crate::pages::Held, layout: Option<&cra
     out
 }
 
+/// The pages of `form` showing a field `values` fills in: their thumbnails
+/// differ from the file's (`thumbs`).
+fn filled_pages(form: &[FormField], values: &crate::forms::Values) -> HashSet<usize> {
+    form.iter().filter(|f| values.contains_key(&f.name)).map(|f| f.page).collect()
+}
+
 pub struct Worker {
     tx: mpsc::Sender<Req>,
     pub rx: mpsc::Receiver<Resp>,
@@ -274,7 +280,7 @@ fn run(
                         let form = form_fields(&d, &held, layout.as_ref());
                         docs.insert(generation, d);
                         sources.insert(generation, (held, layout.clone()));
-                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone(), filled: filled_pages(&form, &fields) });
                         Resp::Opened { generation, pages, source, carried, form }
                     }
                     Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
@@ -294,7 +300,7 @@ fn run(
                         let form = form_fields(&d, &held, layout.as_ref());
                         docs.insert(generation, d);
                         sources.insert(generation, (held, layout.clone()));
-                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone() });
+                        let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone(), filled: filled_pages(&form, &fields) });
                         Resp::Relaid { generation, pages, form }
                     }
                     Err(e) => Resp::RelayoutFailed { generation, error: e.to_string() },

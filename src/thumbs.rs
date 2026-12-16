@@ -31,7 +31,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Goes into every key: a change to how thumbnails are made starts afresh.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The cache is trimmed to three quarters of this, oldest used first, when it grows past it.
 const CAP: u64 = 160 << 20;
@@ -283,8 +283,10 @@ impl Drop for Helper {
 // The app's side
 
 pub enum Msg {
-    /// A document the worker opened (or arranged anew) as `generation`, and its pages' sizes.
-    Doc { generation: u64, path: PathBuf, layout: Option<Layout>, sizes: Vec<Vec2> },
+    /// A document the worker opened (or arranged anew) as `generation`, and its
+    /// pages' sizes. `filled`: pages showing form fields filled in (`forms`),
+    /// which only the worker's document has: neither kept nor made by helpers.
+    Doc { generation: u64, path: PathBuf, layout: Option<Layout>, sizes: Vec<Vec2>, filled: std::collections::HashSet<usize> },
     Close { generation: u64 },
     /// A thumbnail the viewer asks for (`Req::Render` of `Layer::Thumb`).
     Want { generation: u64, view: u64, page: usize, scale: f32, size: [usize; 2] },
@@ -316,11 +318,16 @@ struct Doc {
     layout: Option<Layout>,
     /// `file_id` of the source; none if it can't be read (nothing is kept then).
     file: Option<u64>,
+    /// Pages with form fields filled in: the worker's to make, each time.
+    filled: std::collections::HashSet<usize>,
     state: Vec<State>,
 }
 
 impl Doc {
     fn key(&self, page: usize) -> Option<u64> {
+        if self.filled.contains(&page) {
+            return None;
+        }
         page_key(self.file?, self.layout.as_ref(), page)
     }
 }
@@ -394,10 +401,10 @@ impl Thumbnailer {
     /// Takes in a message; false to stop.
     fn take(&mut self, m: Msg) -> bool {
         match m {
-            Msg::Doc { generation, path, layout, sizes } => {
+            Msg::Doc { generation, path, layout, sizes, filled } => {
                 let file = file_id(&path);
                 let state = vec![State::Unknown; sizes.len()];
-                self.docs.insert(generation, Doc { path, layout, file, state });
+                self.docs.insert(generation, Doc { path, layout, file, filled, state });
             }
             Msg::Close { generation } => {
                 self.docs.remove(&generation);
