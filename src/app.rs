@@ -8775,6 +8775,12 @@ impl App {
         if !self.can_arrange() {
             return;
         }
+        // The note being typed and the markup being dragged are settled first,
+        // so their copies are what the originals end up as.
+        self.commit_edit();
+        if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
+            self.end_drag();
+        }
         let mut pages: Vec<usize> = pages.iter().copied().filter(|&p| p < self.pages.len()).collect();
         pages.sort_unstable();
         pages.dedup();
