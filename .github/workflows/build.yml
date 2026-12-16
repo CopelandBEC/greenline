@@ -70,6 +70,7 @@ jobs:
             target/release/greenline.exe
             target/release/greenline-cli.exe
             vendor/pdfium.dll
+            vendor/PDFIUM-LICENSE
 
   # Tagged releases only: signs the programs and the DLL with Azure Artifact Signing
   # (Smart App Control checks each one), then builds the installer again so Inno Setup
@@ -94,7 +95,7 @@ jobs:
           name: Greenline-${{ needs.windows.outputs.version }}-windows
       - name: Drop the unsigned installer
         shell: bash
-        run: rm -rf dist && ls -l target/release/greenline.exe target/release/greenline-cli.exe vendor/pdfium.dll
+        run: rm -rf dist && ls -l target/release/greenline.exe target/release/greenline-cli.exe vendor/pdfium.dll vendor/PDFIUM-LICENSE
       - name: Azure login
         uses: azure/login@v3
         with:

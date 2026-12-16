@@ -10,11 +10,19 @@ foreach ($v in 'SIGN_ENDPOINT', 'SIGN_ACCOUNT', 'SIGN_PROFILE') {
   if (-not [Environment]::GetEnvironmentVariable($v)) { throw "$v is not set" }
 }
 
+# Inno Setup hands over the uninstaller under a temporary name that isn't .exe;
+# the signing client picks its signer by extension, so sign a .exe copy instead.
+$target = $File
+if ([IO.Path]::GetExtension($File) -ne '.exe') {
+  $target = Join-Path ([IO.Path]::GetTempPath()) ("greenline-sign-" + [guid]::NewGuid() + ".exe")
+  Copy-Item -LiteralPath $File -Destination $target
+}
+
 $params = @{
   Endpoint                          = $env:SIGN_ENDPOINT
   CodeSigningAccountName            = $env:SIGN_ACCOUNT
   CertificateProfileName            = $env:SIGN_PROFILE
-  Files                             = $File
+  Files                             = $target
   FileDigest                        = 'SHA256'
   TimestampRfc3161                  = 'http://timestamp.acs.microsoft.com'
   TimestampDigest                   = 'SHA256'
@@ -33,8 +41,13 @@ $params = @{
 Invoke-ArtifactSigning @params
 
 # Don't trust the exit status alone: a file Inno Setup packs must come out signed.
-$sig = Get-AuthenticodeSignature -FilePath $File
+# (Checked on the .exe copy: Windows reads signatures by extension too.)
+$sig = Get-AuthenticodeSignature -LiteralPath $target
 if ($sig.Status -ne 'Valid') {
   throw "$File is not validly signed after signing: $($sig.Status) $($sig.StatusMessage)"
+}
+if ($target -ne $File) {
+  Copy-Item -LiteralPath $target -Destination $File -Force
+  Remove-Item -LiteralPath $target
 }
 Write-Host "Signed $File by $($sig.SignerCertificate.Subject)"
