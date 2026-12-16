@@ -34,6 +34,7 @@ pub enum Action {
     Group,
     Ungroup,
     InsertPage,
+    DuplicatePage,
     DeletePage,
     RotateClockwise,
     RotateCounterclockwise,
@@ -65,7 +66,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 54] = [
+    pub const ALL: [Action; 55] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -102,6 +103,7 @@ impl Action {
         Action::Duplicate,
         Action::Delete,
         Action::InsertPage,
+        Action::DuplicatePage,
         Action::DeletePage,
         Action::RotateClockwise,
         Action::RotateCounterclockwise,
@@ -152,6 +154,7 @@ impl Action {
             Action::Group => "Group (Ctrl+G)",
             Action::Ungroup => "Ungroup (Ctrl+Shift+G)",
             Action::InsertPage => "Insert a blank page after this one",
+            Action::DuplicatePage => "Duplicate this page with its markups",
             Action::DeletePage => "Delete this page",
             Action::RotateClockwise => "Rotate this page 90° clockwise",
             Action::RotateCounterclockwise => "Rotate this page 90° counterclockwise",
@@ -212,6 +215,7 @@ impl Action {
             Action::Group => "🔗",
             Action::Ungroup => "✂",
             Action::InsertPage => "➕",
+            Action::DuplicatePage => "📄",
             Action::DeletePage => "🗑",
             Action::RotateClockwise => "↻",
             Action::RotateCounterclockwise => "↺",
@@ -251,6 +255,7 @@ impl Action {
             Action::Breakline => "Break line",
             Action::Flatten => "Flatten",
             Action::InsertPage => "Insert page",
+            Action::DuplicatePage => "Duplicate page",
             Action::DeletePage => "Delete page",
             Action::RotateClockwise => "Rotate page right",
             Action::RotateCounterclockwise => "Rotate page left",
@@ -344,7 +349,7 @@ impl Action {
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
             Undo | Redo | Flatten | BringToFront | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | Delete => 1,
-            InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
+            InsertPage | DuplicatePage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
         }
     }
@@ -378,6 +383,7 @@ impl Action {
             FlipHorizontal | FlipVertical => "mirror flip markups",
             Duplicate => "copy clone",
             Delete => "remove erase markups",
+            DuplicatePage => "page sheet copy clone repeat",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
             Split => "side by side compare two",
             Overview => "all pages grid",

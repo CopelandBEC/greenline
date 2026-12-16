@@ -392,6 +392,8 @@ enum PageOp {
     Blank(usize, bool),
     FromFile(usize, bool),
     Delete(Vec<usize>),
+    /// Copies of the pages, with their markups, after the last of them.
+    Duplicate(Vec<usize>),
     /// Turn the pages clockwise by this many degrees (90, 180, -90).
     Rotate(Vec<usize>, i32),
 }
@@ -6717,7 +6719,7 @@ impl App {
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
             Action::ExportEditable => self.path.is_some(),
-            Action::InsertPage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
+            Action::InsertPage | Action::DuplicatePage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
             Action::DeletePage => pages && self.pages.len() > 1,
             Action::Export => self.path.is_some(),
             Action::Stamps => true,
@@ -6751,6 +6753,10 @@ impl App {
             Action::DeletePage => {
                 let pages = self.action_pages();
                 self.delete_pages(&pages);
+            }
+            Action::DuplicatePage => {
+                let pages = self.action_pages();
+                self.duplicate_pages(&pages);
             }
             Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => {
                 let deg = match a {
@@ -8413,6 +8419,12 @@ impl App {
     /// `arrange`, with `adjust` making changes of its own to the markups and
     /// scales (counted in the old order) within the same undo step.
     fn arrange_with(&mut self, new: Layout, sizes: Vec<Vec2>, done: String, adjust: impl FnOnce(&mut Self)) {
+        self.arrange_then(new, sizes, done, adjust, |_| {});
+    }
+
+    /// `arrange_with`, and then `add` adding markups and scales counted in the
+    /// new order (on pages that are new), within the same undo step.
+    fn arrange_then(&mut self, new: Layout, sizes: Vec<Vec2>, done: String, adjust: impl FnOnce(&mut Self), add: impl FnOnce(&mut Self)) {
         self.commit_edit();
         if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
             self.end_drag();
@@ -8428,6 +8440,7 @@ impl App {
         let to = |p: usize| moved_to(&map, len, p);
         self.annots.retain_mut(|a| to(a.page).map(|n| a.page = n).is_some());
         self.scales.retain_mut(|x| to(x.page).map(|n| x.page = n).is_some());
+        add(self);
         let ids: HashSet<u64> = self.annots.iter().map(|a| a.id).collect();
         self.selected.retain(|id| ids.contains(id));
         self.changed();
@@ -8755,6 +8768,62 @@ impl App {
         self.arrange(new, sizes, format!("Inserted a blank page {}", at + 1));
     }
 
+    /// Copies of `pages`, in their order, after the last of them: the same
+    /// sheet turned the same way, with copies of its markups (groups kept
+    /// apart from the originals') and scales. One undo step.
+    fn duplicate_pages(&mut self, pages: &[usize]) {
+        if !self.can_arrange() {
+            return;
+        }
+        // The note being typed and the markup being dragged are settled first,
+        // so their copies are what the originals end up as.
+        self.commit_edit();
+        if matches!(self.drag, Drag::Move { .. } | Drag::Handle { .. }) {
+            self.end_drag();
+        }
+        let mut pages: Vec<usize> = pages.iter().copied().filter(|&p| p < self.pages.len()).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let Some(&last) = pages.last() else { return };
+        let old = self.layout_now();
+        let at = last + 1;
+        let mut new = crate::pages::insert_pages(&old, at, pages.iter().map(|&p| old.pages[p].src.clone()).collect());
+        for (k, &p) in pages.iter().enumerate() {
+            new.pages[at + k].rotate = old.pages[p].rotate;
+        }
+        let mut sizes = self.pages.clone();
+        sizes.splice(at..at, pages.iter().map(|&p| self.pages[p]));
+        // Pages before `at` keep their places, so the copy of page p is at `at` + its rank.
+        let copy_of = |p: usize| pages.iter().position(|&q| q == p).map(|k| at + k);
+        let annots: Vec<Annot> = self.annots.iter().filter(|a| copy_of(a.page).is_some()).cloned().collect();
+        let scales: Vec<Scale> = self.scales.iter().filter_map(|x| copy_of(x.page).map(|page| Scale { page, ..x.clone() })).collect();
+        let marks = annots.len();
+        let what = if pages.len() == 1 { format!("Duplicated page {} as page {}", pages[0] + 1, at + 1) } else { format!("Duplicated {} pages as pages {}–{}", pages.len(), at + 1, at + pages.len()) };
+        let with = match marks {
+            0 => String::new(),
+            1 => " with its markup".into(),
+            m => format!(" with {m} markups"),
+        };
+        self.page_sel.clear();
+        self.arrange_then(new, sizes, format!("{what}{with}"), |_| {}, |app| {
+            let mut groups = HashMap::new();
+            let mut next_group = app.next_group();
+            for a in annots {
+                let page = copy_of(a.page).unwrap_or(a.page);
+                let id = app.next_id;
+                app.next_id += 1;
+                let group = a.group.map(|g| {
+                    *groups.entry((g, a.page)).or_insert_with(|| {
+                        next_group += 1;
+                        next_group - 1
+                    })
+                });
+                app.annots.push(Annot { id, page, group, ..a });
+            }
+            app.scales.extend(scales);
+        });
+    }
+
     /// Asks for a PDF to insert pages from, before or after page `i`.
     fn ask_insert(&mut self, i: usize, after: bool) {
         if !self.can_arrange() {
@@ -8882,6 +8951,10 @@ impl App {
         if ui.button("Insert pages from file after…").clicked() {
             op = Some(PageOp::FromFile(i, true));
         }
+        let label = if pages.len() == 1 { "Duplicate page".to_string() } else { format!("Duplicate {} pages", pages.len()) };
+        if ui.button(label).on_hover_text("Copies after it, with its markups").clicked() {
+            op = Some(PageOp::Duplicate(pages.clone()));
+        }
         ui.separator();
         for (deg, name) in [(90, "Rotate 90° clockwise"), (180, "Rotate 180°"), (-90, "Rotate 90° counterclockwise")] {
             let name = if pages.len() == 1 { name.to_string() } else { format!("{name} ({} pages)", pages.len()) };
@@ -8908,6 +8981,7 @@ impl App {
             Some(PageOp::Blank(i, after)) => self.insert_blank(i, after),
             Some(PageOp::FromFile(i, after)) => self.ask_insert(i, after),
             Some(PageOp::Delete(pages)) => self.delete_pages(&pages),
+            Some(PageOp::Duplicate(pages)) => self.duplicate_pages(&pages),
             Some(PageOp::Rotate(pages, deg)) => self.rotate_pages(&pages, deg),
             None => {}
         }
@@ -10954,6 +11028,49 @@ mod tests {
         app.undo();
         assert_eq!(app.annots.len(), 3, "one undo step");
         assert!(app.annots.iter().all(|a| a.group.is_none()));
+    }
+
+    #[test]
+    fn duplicating_a_page_copies_its_sheet_markups_and_scales_after_it() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0), vec2(800.0, 600.0), vec2(600.0, 800.0)]);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        app.rotate_pages(&[1], 90);
+        let a = app.add(1, Kind::Rect { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 40.0)) });
+        let b = app.add(1, Kind::Text { pos: pos2(100.0, 100.0), box_w: 80.0, text: "Repair".into(), size: 12.0 });
+        app.add(2, Kind::Text { pos: pos2(100.0, 100.0), box_w: 80.0, text: "Other".into(), size: 12.0 });
+        app.selected = vec![a, b];
+        app.group_selected();
+        app.scales.push(Scale::from_ratio(1, None, 48.0, "1/4\" = 1'-0\""));
+        let before = app.annots.len();
+        app.page_op = Some(PageOp::Duplicate(vec![1]));
+        app.page_op();
+        let l = app.layout.clone().unwrap();
+        assert_eq!(app.pages.len(), 4);
+        assert_eq!(l.pages[2].src, l.pages[1].src, "the same sheet");
+        assert_ne!(l.pages[2].id, l.pages[1].id, "a page of its own");
+        assert_eq!(l.pages[2].rotate, 90, "turned the same way");
+        assert_eq!(app.pages[2], app.pages[1]);
+        let on = |app: &App, p: usize| app.annots.iter().filter(|a| a.page == p).cloned().collect::<Vec<_>>();
+        let (orig, copy) = (on(&app, 1), on(&app, 2));
+        assert_eq!(copy.len(), 2);
+        assert_eq!(on(&app, 3).len(), 1, "the next page moved along");
+        for (o, c) in orig.iter().zip(&copy) {
+            assert_eq!((o.bounds(), o.kind_name()), (c.bounds(), c.kind_name()));
+            assert_ne!(o.id, c.id);
+        }
+        assert!(copy[0].group.is_some() && copy[0].group == copy[1].group, "the copies stay grouped");
+        assert_ne!(copy[0].group, orig[0].group, "apart from the originals");
+        assert!(app.scales.iter().any(|x| x.page == 1) && app.scales.iter().any(|x| x.page == 2));
+        app.undo();
+        assert_eq!((app.pages.len(), app.annots.len(), app.scales.len()), (3, before, 1), "one undo step");
+        // In the overview, several picked pages are copied, in order, after the last of them.
+        app.overview = true;
+        app.page_sel = [0, 2].into_iter().collect();
+        app.run_action(Action::DuplicatePage);
+        let l = app.layout.clone().unwrap();
+        assert_eq!(app.pages.len(), 5);
+        assert_eq!((&l.pages[3].src, &l.pages[4].src), (&l.pages[0].src, &l.pages[2].src));
+        assert_eq!(on(&app, 4).len(), 1);
     }
 
     fn measures(app: &App) -> Vec<(Vec<Pos2>, bool, String)> {
