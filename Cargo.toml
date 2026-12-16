@@ -8,10 +8,10 @@ description = "Lean native PDF markup for drawing-set review"
 
 [dependencies]
 eframe = { version = "=0.36.2", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts"] }
-pdfium-render = { version = "=0.9.4", default-features = false, features = ["pdfium_latest", "thread_safe", "image_025"] }
+pdfium-render = { version = "=0.9.7", default-features = false, features = ["pdfium_latest", "thread_safe", "image_025", "dates"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
-rfd = "=0.17.2"
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
+rfd = "=0.18.0"
 egui = { version = "=0.36.2", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 quick-xml = { version = "=0.41.0", default-features = false }
