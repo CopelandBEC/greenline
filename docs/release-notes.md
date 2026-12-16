@@ -1,7 +1,7 @@
 Greenline 2.3.0 — fast PDF markup for drawing, spec and deck review.
 
 **Install (Windows 10/11, 64-bit):** download `Greenline-2.3.0-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
-The installer and the programs it installs are now code-signed by Copeland Building Envelope Consulting, Inc., so Windows no longer warns that they're from an unknown publisher.
+Because the installer isn't code-signed yet, Windows may show "Windows protected your PC": click **More info → Run anyway**.
 
 **New in 2.3: markups you can edit in Bluebeam Revu**
 

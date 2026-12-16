@@ -76,8 +76,10 @@ jobs:
   # (Smart App Control checks each one), then builds the installer again so Inno Setup
   # signs the setup program and its uninstaller. The Azure credentials live in the
   # "release" environment, so pull request and branch builds never see them.
+  # Off until the repository variable SIGN_RELEASES is "true" (signing set up):
+  # until then tags publish the unsigned build.
   sign:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SIGN_RELEASES == 'true'
     needs: windows
     runs-on: windows-latest
     environment: release
@@ -157,15 +159,18 @@ jobs:
             vendor/pdfium.dll
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # With signing on, only the signed build is published: a failed signing fails the release.
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') && !cancelled()
+      && needs.linux.result == 'success' && needs.windows.result == 'success'
+      && (needs.sign.result == 'success' || (needs.sign.result == 'skipped' && vars.SIGN_RELEASES != 'true'))
     needs: [linux, windows, sign]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Only the signed build is published.
       - uses: actions/download-artifact@v8
         with:
-          name: Greenline-${{ needs.windows.outputs.version }}-windows-signed
+          name: Greenline-${{ needs.windows.outputs.version }}-windows${{ needs.sign.result == 'success' && '-signed' || '' }}
           path: artifact
       - name: Publish
         env:
