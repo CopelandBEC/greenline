@@ -7,6 +7,8 @@
 #ifndef AppVersion
   #define AppVersion "2.3.0-rc.2"
 #endif
+; Release builds pass /DSign and /Sartifact=<command> (see installer/sign.ps1)
+; so the setup program and the uninstaller it writes are code-signed.
 ; Windows file versions are numbers only: the version without a pre-release tag.
 #ifndef AppNumVersion
   #define AppNumVersion "2.3.0"
@@ -39,6 +41,10 @@ WizardStyle=modern
 ChangesAssociations=yes
 ChangesEnvironment=yes
 CloseApplications=yes
+#ifdef Sign
+SignTool=artifact
+SignedUninstaller=yes
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
