@@ -60,6 +60,25 @@ fn form_fields_are_found_filled_in_and_kept_on_pages_moved() {
     };
     let blank = render(1, 0);
     assert_eq!((ink(&blank, field), ink(&blank, boxed)), (0, 0));
+    // The sidebar's thumbnail of a page, and the field's place on it.
+    let (thumb_scale, thumb_px) = greenline::render::thumb_size(vec2(612.0, 792.0));
+    let on_thumb = |r: egui::Rect| egui::Rect::from_min_max((r.min.to_vec2() * thumb_scale).to_pos2(), (r.max.to_vec2() * thumb_scale).to_pos2());
+    let thumb = |generation: u64, page: usize| {
+        {
+            let mut k = w.keep.lock().unwrap();
+            k.thumbs = [page].into_iter().collect();
+            k.thumbs_generation = generation;
+        }
+        w.send(Req::Render { generation, view: 7, page, scale: thumb_scale, origin: [0, 0], size: thumb_px, layer: Layer::Thumb, flat: Vec::new(), flat_key: 0 });
+        loop {
+            match w.rx.recv_timeout(Duration::from_secs(20)).expect("the thumbnail") {
+                Resp::Rendered { layer: Layer::Thumb, generation: g, page: p, image, .. } if (g, p) == (generation, page) => return image,
+                _ => continue,
+            }
+        }
+    };
+    // (Kept on disk, under the page: a filled-in page mustn't find it.)
+    assert_eq!(ink(&thumb(1, 0), on_thumb(field)), 0);
 
     // Filled in, and its only page twice over: the second is copied into the
     // arrangement, away from the form, and still shows them.
@@ -76,6 +95,7 @@ fn form_fields_are_found_filled_in_and_kept_on_pages_moved() {
         // (PDFium draws its own check mark: small at a pixel a point.)
         assert!(ink(&image, boxed) > 4, "page {page}: the box is ticked");
         assert!(image.pixels.iter().all(|c| *c != Color32::TRANSPARENT));
+        assert!(ink(&thumb(2, page), on_thumb(field)) > 0, "page {page}: the name shows in its thumbnail");
     }
 
     // Exported, the values are the file's own (the page twice over too).
