@@ -4,7 +4,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 
 ## Install
 
-**Windows:** run `Greenline-<version>-setup.exe` from the [latest release](../../releases/latest). Per-user install, no admin rights. Releases from 2.3.0 on are code-signed by Copeland Building Envelope Consulting, Inc. Earlier installers aren't, so SmartScreen may warn on those: **More info → Run anyway**. It adds Start-menu (optional desktop) shortcuts and "Open with → Greenline" for PDFs without changing your default PDF app.
+**Windows:** run `Greenline-<version>-setup.exe` from the [latest release](../../releases/latest). Per-user install, no admin rights. The installer isn't code-signed yet (that's on its way), so SmartScreen may warn: **More info → Run anyway**. It adds Start-menu (optional desktop) shortcuts and "Open with → Greenline" for PDFs without changing your default PDF app.
 
 **Linux:** `scripts/fetch-pdfium.sh && cargo build --release`, then run `target/release/greenline file.pdf` (and `target/release/greenline-cli` for the command line).
 
@@ -65,7 +65,7 @@ An agent with a shell (Claude Code, Codex) uses the command line directly and do
 
 ## Build and release
 
-CI (`.github/workflows/build.yml`) tests on Linux and Windows, builds `greenline.exe`, and packages the Inno Setup installer (`installer/greenline.iss`) as a workflow artifact. Pushing a `v*` tag also publishes a GitHub release with the installer, using `docs/release-notes.md`. Bump `version` in `Cargo.toml`, `greenline.rc` and the installer default together. A tag with a pre-release part (`v2.0.0-rc.1`) publishes as a GitHub pre-release; Windows file versions drop that part (`2.0.0`).
+CI (`.github/workflows/build.yml`) tests on Linux and Windows, builds `greenline.exe`, and packages the Inno Setup installer (`installer/greenline.iss`) as a workflow artifact. Pushing a `v*` tag also publishes a GitHub release with the installer, using `docs/release-notes.md`; once the repository variable `SIGN_RELEASES` is `true`, the programs and installer are signed first and only a signed build is published. Bump `version` in `Cargo.toml`, `greenline.rc` and the installer default together. A tag with a pre-release part (`v2.0.0-rc.1`) publishes as a GitHub pre-release; Windows file versions drop that part (`2.0.0`).
 
 After changing dependencies, run `scripts/third-party-licenses.sh` (needs `cargo install --locked --features cli cargo-about`) to regenerate `THIRD-PARTY-LICENSES.html`, which the installer ships alongside our licences, PDFium's and Montserrat's.
 
@@ -73,7 +73,7 @@ After changing dependencies, run `scripts/third-party-licenses.sh` (needs `cargo
 
 **2.3** makes Greenline's markups editable in Bluebeam Revu: an editable export writes text boxes, callouts, arrows, shapes, highlights and measurements as native annotations, with each sheet's drawing scale, and edits made in Revu come back when the file is opened in Greenline again. It also adds the tool panel and command finder, PDF forms, break lines, spell check, templates and the rest of the team's requests.
 
-**Next:** the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
+**Next:** a code-signed Windows installer, and the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
 
 ## Contributing
 
