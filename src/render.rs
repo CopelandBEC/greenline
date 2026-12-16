@@ -1819,6 +1819,8 @@ pub(crate) mod tests {
             // The callout one annotation, its extra leaders in it.
             assert_eq!(dicts.iter().map(|d| s(d, "Subtype")).collect::<Vec<_>>(), ["FreeText", "FreeText"]);
             assert!(dicts.iter().all(|d| d.get(b"AP").is_ok() && d.get(b"P").unwrap().as_reference().unwrap() == page_id));
+            // Dated, as Revu's and Acrobat's comment lists show them (pdfium-render's `dates` feature).
+            assert!(dicts.iter().all(|d| s(d, "CreationDate").starts_with("D:20")), "a creation date");
             let names: Vec<String> = dicts.iter().map(|d| s(d, "NM")).collect();
             let k = 2 * page;
             let want = [format!(":{k}"), format!(":{}", k + 1)];
