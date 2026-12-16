@@ -73,7 +73,7 @@ After changing dependencies, run `scripts/third-party-licenses.sh` (needs `cargo
 
 **2.3** makes Greenline's markups editable in Bluebeam Revu: an editable export writes text boxes, callouts, arrows, shapes, highlights and measurements as native annotations, with each sheet's drawing scale, and edits made in Revu come back when the file is opened in Greenline again. It also adds the tool panel and command finder, PDF forms, break lines, spell check, templates and the rest of the team's requests.
 
-**Next:** a signed Windows installer (no SmartScreen warning), and the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
+**Next:** the requests coming in from reviewers using it day to day, such as callout leaders from any side of the box and duplicating a page with its markups.
 
 ## Contributing
 
