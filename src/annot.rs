@@ -1424,7 +1424,15 @@ fn arrow_path_prims(out: &mut Vec<Prim>, path: &[Pos2], tip: Pos2, w: f32, c: Rg
     pts.push(stop);
     out.push(Prim::Stroke { pts, closed: false, width: w, color: c });
     match end {
-        End::Arrow => out.push(Prim::Fill { pts: vec![tip, base + n * hw, base - n * hw], color: c, alpha: 255, outline: None }),
+        End::Arrow => {
+            // Filled and outlined a line width wide, as Revu draws it (with mitred
+            // corners): the same triangle grown by half a width all round, from the
+            // middle (its sides are alike, so a third of its height in).
+            let mid = tip - dir * (hl * 2.0 / 3.0);
+            let k = 1.0 + (w * 0.5) / (hl / 3.0).max(0.01);
+            let grow = |p: Pos2| mid + (p - mid) * k;
+            out.push(Prim::Fill { pts: vec![grow(tip), grow(base + n * hw), grow(base - n * hw)], color: c, alpha: 255, outline: None });
+        }
         End::OpenArrow => out.push(Prim::Stroke { pts: vec![base + n * hw, tip, base - n * hw], closed: false, width: w, color: c }),
         End::Dot | End::OpenDot => {
             let ring: Vec<Pos2> = (0..24).map(|k| tip + Vec2::angled(k as f32 * std::f32::consts::TAU / 24.0) * r).collect();
@@ -1691,6 +1699,25 @@ mod tests {
         assert!(s.is_plain());
         s.end = End::OpenDot;
         assert_eq!(serde_json::to_value(&s).unwrap()["end"], "open_dot");
+    }
+
+    /// A filled arrowhead as Revu draws one once edited (Revu 20 and 21, sample 3):
+    /// sides 9 line widths long, filled and outlined a line width wide with mitred
+    /// corners, so its point lies a line width past the tip.
+    #[test]
+    fn arrowheads_are_drawn_as_revu_draws_them() {
+        for w in [0.5, 1.5, 4.0] {
+            let tip = pos2(400.0, 100.0);
+            let a = Annot { id: 1, page: 0, color: [0, 0, 0], width: w, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, style: Style::default() };
+            let head = a.prims().into_iter().find_map(|p| if let Prim::Fill { pts, .. } = p { Some(pts) } else { None }).unwrap();
+            let far = head.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+            assert!((far - (tip.x + w)).abs() < 0.01, "{w}: point at {far}");
+            // Revu's path: 7.8 widths long, 9 across; the outline adds half a width all round.
+            let back = head.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+            let across = head.iter().map(|p| p.y).fold(f32::MIN, f32::max) - head.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+            assert!(((far - back) - (7.794 * w + 1.5 * w)).abs() < 0.05, "{w}: {} long", far - back);
+            assert!((across - (9.0 * w + 1.732 * w)).abs() < 0.05, "{w}: {across} across");
+        }
     }
 
     #[test]
