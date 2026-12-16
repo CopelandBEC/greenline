@@ -2683,6 +2683,58 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A sheet's text drawn in a font the PDF doesn't embed takes the bounds of
+    /// the font each computer stands in for it, so a sheet is told again by its
+    /// texts and their places, not their bounds; an export that kept them (2.3.0-rc.2
+    /// and earlier) is still told by them.
+    #[test]
+    fn scaled_sheets_are_told_again_whatever_the_fonts() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        // The same title at two sizes: the same text at the same place, bounds as another font's would differ.
+        let looks: Vec<(u64, u64)> = [12.0, 13.0]
+            .into_iter()
+            .map(|size| {
+                let mut doc = pdfium.create_new_pdf().unwrap();
+                let font = doc.fonts_mut().helvetica();
+                let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+                page.objects_mut().create_text_object(PdfPoints::new(50.0), PdfPoints::new(100.0), "A-101 WALL SECTION", font, PdfPoints::new(size)).unwrap();
+                (crate::carry::look(&page), crate::carry::legacy_look(&page))
+            })
+            .collect();
+        assert_eq!(looks[0].0, looks[1].0, "told by its text and place");
+        assert_ne!(looks[0].1, looks[1].1, "as earlier exports told it, the bounds counted");
+
+        // An earlier export's page, told by its look with the bounds: its scales still come back.
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        let font = doc.fonts_mut().helvetica();
+        let mut page = doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        page.objects_mut().create_text_object(PdfPoints::new(50.0), PdfPoints::new(100.0), "A-101 WALL SECTION", font, PdfPoints::new(12.0)).unwrap();
+        drop(page);
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let scales = vec![crate::measure::Scale::from_ratio(0, None, 48.0, "1/4")];
+        export(pdfium, &f("src.pdf"), None, &f("out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).unwrap();
+        assert_eq!(carried(&f("out.pdf")).scales, scales);
+        let mut doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        let a = doc.attachments();
+        let i = a.as_range().find(|&i| a.get(i).unwrap().name() == crate::carry::MARKUPS).unwrap();
+        let mut c: crate::carry::Carried = serde_json::from_slice(&a.get(i).unwrap().save_to_bytes().unwrap()).unwrap();
+        let legacy = crate::carry::legacy_look(&doc.pages().get(0).unwrap());
+        assert_ne!(c.pages[0].look, Some(legacy));
+        c.pages[0].look = Some(legacy);
+        doc.attachments_mut().delete_at_index(i).unwrap();
+        doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&c).unwrap()).unwrap();
+        doc.save_to_file(&f("legacy.pdf")).unwrap();
+        drop(doc);
+        assert_eq!(carried(&f("legacy.pdf")).scales, scales, "found by the look written then");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn carried_markups_find_their_pages() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());

@@ -79,15 +79,28 @@ pub struct PageAt {
 /// What a page is drawn with, to tell it again: each object's kind, place and
 /// clip (inside forms too, as CAD sheets often are), a path's points, an
 /// image's stored data, a text's text. 0: drawn with nothing (a blank page).
+/// A text's bounds aren't in it: they come from the font PDFium stands in for
+/// one the PDF doesn't embed (Helvetica: Arial on Windows, another font
+/// elsewhere), so they differ from one computer to the next.
 pub fn look(page: &PdfPage) -> u64 {
+    look_with(page, false)
+}
+
+/// `look` as 2.3.0-rc.2 and earlier wrote it, texts' bounds included: those
+/// exports' pages are told by it, on a computer whose fonts are like theirs.
+pub(crate) fn legacy_look(page: &PdfPage) -> u64 {
+    look_with(page, true)
+}
+
+fn look_with(page: &PdfPage, text_bounds: bool) -> u64 {
     let mut bytes = Vec::new();
     for o in page.objects().iter() {
-        look_into(&o, &mut bytes, 0);
+        look_into(&o, &mut bytes, 0, text_bounds);
     }
     if bytes.is_empty() { 0 } else { crate::sidecar::fnv(&bytes).max(1) }
 }
 
-fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
+fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize, text_bounds: bool) {
     bytes.push(o.object_type() as u8);
     // How it's placed (a form mirrored keeps its bounds).
     if let Ok(m) = o.matrix() {
@@ -95,7 +108,7 @@ fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
             bytes.extend(((v * 1000.0).round() as i64).to_le_bytes());
         }
     }
-    if let Ok(q) = o.bounds() {
+    if let Some(q) = o.bounds().ok().filter(|_| text_bounds || o.as_text_object().is_none()) {
         let r = q.to_rect();
         for v in [r.left(), r.bottom(), r.right(), r.top()] {
             bytes.extend(((v.value * 10.0).round() as i32).to_le_bytes());
@@ -133,7 +146,7 @@ fn look_into(o: &PdfPageObject, bytes: &mut Vec<u8>, depth: usize) {
     }
     if let Some(form) = o.as_x_object_form_object().filter(|_| depth < 8) {
         for inner in form.iter() {
-            look_into(&inner, bytes, depth + 1);
+            look_into(&inner, bytes, depth + 1, text_bounds);
         }
     }
 }
@@ -522,7 +535,7 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
             copies.entry(p).or_default().push(*q);
         }
     }
-    let mut looks: HashMap<usize, u64> = HashMap::new();
+    let mut looks: HashMap<usize, (u64, u64)> = HashMap::new();
     let mut fits = |p: usize, q: usize| -> bool {
         let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(q), sv.rotation.get(q)) else { return false };
         let Some(want) = then.look else { return false };
@@ -534,7 +547,9 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
         if !held.get(&q).unwrap_or(&empty).is_subset(had.get(&p).unwrap_or(&empty)) || want == 0 && p != q {
             return false;
         }
-        want == *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or(u64::MAX, |pg| look(&pg)))
+        // As this version tells it, or as an earlier one did (texts' bounds in it).
+        let (now, legacy) = *looks.entry(q).or_insert_with(|| doc.pages().get(q as PdfPageIndex).map_or((u64::MAX, u64::MAX), |pg| (look(&pg), legacy_look(&pg))));
+        want == now || want == legacy
     };
     let mut out = HashMap::new();
     let pages: BTreeSet<usize> = c.scales.iter().map(|s| s.page).collect();

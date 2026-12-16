@@ -1,26 +1,13 @@
-Greenline 2.3.0-rc.2 — fast PDF markup for drawing, spec and deck review.
+Greenline 2.3.0 — fast PDF markup for drawing, spec and deck review.
 
-This is the second release candidate for 2.3.0: feature-complete, and still being tested with Bluebeam Revu. For day-to-day work, 2.2.0 remains the current stable release.
-
-**Install (Windows 10/11, 64-bit):** download `Greenline-2.3.0-rc.2-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
+**Install (Windows 10/11, 64-bit):** download `Greenline-2.3.0-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 Because the installer isn't code-signed yet, Windows may show "Windows protected your PC": click **More info → Run anyway**.
-
-**Changed since rc.1**
-- **Callouts in Revu:** a callout's box now shows where it should, and its text can be edited straight away. In rc.1 Revu put the box at the other end of the callout, so you had to move the tip first, and the box came back to Greenline out of place.
-- **Callouts with several leaders** arrive in Revu as one callout, so the box can be moved without its leaders.
-- **Highlights can be moved and resized in Revu.** They arrive as see-through rectangles; Revu holds a PDF text highlight to the text under it.
-- **Hatches, see-through fills and text set to the middle or bottom of its box** now carry over to Revu and come back, as do hatches picked from Revu's own library.
-- **Arrowheads and end dots** are drawn in Revu's proportions (a little smaller on thin lines, larger on heavy ones), so editing an arrow in Revu no longer changes its head.
-- **Callout boxes are written so that apps following the PDF standard place them the same way Revu does**, not only Revu.
-- Files exported as editable with rc.1 still open, and their markups come back as before.
-- **Help (`F1`)** is now a short guide, a page per topic with its shortcuts, and a search box. Settings have a page of their own.
-- Everything listed under "Also new in 2.3" below is new since rc.1.
 
 **New in 2.3: markups you can edit in Bluebeam Revu**
 
 Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF annotations that Bluebeam Revu and Adobe Acrobat can edit, not just move. Until someone edits them, they look exactly as they did in Greenline.
 - **Text boxes and callouts:** change the wording, text size, color, fill and box; drag a callout's tips.
-- **Arrows and lines:** move the ends, change the arrowheads.
+- **Arrows and lines:** move the ends, change the arrowheads. Arrowheads are drawn as Revu draws them, so editing an arrow there leaves its head as it was.
 - **Shapes** (clouds, rectangles, ellipses, highlights, polylines, polygons and freehand pen): reshape, recolor, and change line widths, fills and hatches.
 - **Measurements:** arrive as Revu measurements and are recalculated as they're edited.
 - **Drawing scales come too.** Each sheet or detail scaled in Greenline keeps its scale in Revu and Acrobat, so new measurements made there use the same scale.
@@ -49,6 +36,8 @@ Export a PDF as editable (`Ctrl+Alt+E`), and its markups become standard PDF ann
 - Highlights arrive in Revu and Acrobat as see-through rectangles, so they can be moved; they aren't tied to the text under them there.
 - Reshaping a hatched shape in Revu can drop a hatch Revu doesn't have in its library. Greenline keeps the hatch when the file comes back.
 - Signature fields, password fields and buttons that run scripts aren't filled in (a password would otherwise be kept in the markups file and the export).
+- Editing a polyline length or an area measurement in Revu can hide its value on the sheet there. Revu still measures it, and Greenline shows it again when the file comes back. Straight measurements keep theirs.
+- A measurement edited in Revu shows its value in Revu's own format (13.33 ft rather than 13'-4", say). Back in Greenline, it reads as before.
 - Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
 
 Press `F1` in the app for the help guide and settings.
