@@ -3997,7 +3997,8 @@ impl App {
             return None;
         }
         let tol = HIT_PX / self.zoom;
-        Self::handles(a).into_iter().find(|(_, hp)| (*hp - p).length() <= tol).map(|(h, _)| (a.id, h))
+        // The nearest (handles of a small box overlap); the first listed on a tie.
+        Self::handles(a).into_iter().map(|(h, hp)| (h, (hp - p).length())).filter(|(_, d)| *d <= tol).min_by(|x, y| x.1.total_cmp(&y.1)).map(|(h, _)| (a.id, h))
     }
 
     fn apply_handle(a: &mut Annot, h: Handle, p: Pos2) {
@@ -5226,8 +5227,16 @@ impl App {
             let icon = match self.tool {
                 Tool::Select => {
                     let over = hover.and_then(|h| self.markup_page_at(h).map(|pg| (pg, self.screen_to_page(pg, h))));
+                    let handle = over.and_then(|(pg, p)| self.hit_handle(pg, p)).map(|(_, h)| h);
                     match over {
-                        Some((pg, p)) if self.hit_handle(pg, p).is_some() => CursorIcon::Crosshair,
+                        // A note's sides and corners show which way they size it.
+                        Some(_) if handle.is_some() => match handle.unwrap() {
+                            Handle::Box { y: 0, .. } => CursorIcon::ResizeHorizontal,
+                            Handle::Box { x: 0, .. } => CursorIcon::ResizeVertical,
+                            Handle::Box { x, y } if x == y => CursorIcon::ResizeNwSe,
+                            Handle::Box { .. } => CursorIcon::ResizeNeSw,
+                            _ => CursorIcon::Crosshair,
+                        },
                         Some((pg, p)) if self.hit(pg, p).is_some() => CursorIcon::Move,
                         Some((pg, p)) if !mods.ctrl && self.field_at(pg, p).is_some() => {
                             if let Some(f) = self.field_at(pg, p).map(|i| &self.form[i]) {
@@ -5407,6 +5416,11 @@ impl App {
                 }
             }
             Drag::Handle { id, before, .. } => {
+                // A press on a handle that moved nothing (a double-click) is no undo step.
+                let same = |a: Option<&Annot>, b: Option<&Annot>| a.map(serde_json::to_value).transpose().ok() == b.map(serde_json::to_value).transpose().ok();
+                if same(self.find(id), before.iter().find(|a| a.id == id)) {
+                    return;
+                }
                 // A polygon's outline mustn't end up crossing itself.
                 if self.find(id).is_some_and(|a| matches!(&a.kind, Kind::Poly { pts, closed: true } if measure::not_simple(pts))) {
                     self.annots = before;
@@ -12123,6 +12137,20 @@ mod tests {
         let b = app.find(c).unwrap().text_box().unwrap();
         assert_eq!((b.min, b.max), (pos2(150.0, 250.0), r.max));
         assert!(app.find(c).unwrap().leader_path().is_some());
+    }
+
+    /// On a box too small for its handles to stand apart, the nearest is picked.
+    #[test]
+    fn the_nearest_handle_is_picked() {
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 30.0, text: "x".into(), size: 4.0 });
+        app.selected = vec![id];
+        let r = app.find(id).unwrap().text_box().unwrap();
+        assert!(r.height() * app.zoom < 2.0 * HIT_PX, "small enough for handles to overlap");
+        let corner = app.hit_handle(0, r.left_top()).map(|(_, h)| h);
+        assert!(matches!(corner, Some(Handle::Box { x: -1, y: -1 })), "{corner:?}");
+        let corner = app.hit_handle(0, r.right_top()).map(|(_, h)| h);
+        assert!(matches!(corner, Some(Handle::Box { x: 1, y: -1 })), "{corner:?}");
     }
 
     /// A note's box given a height (its bottom edge dragged) keeps its size,
