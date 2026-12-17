@@ -185,11 +185,9 @@ const MAX_TILES: usize = 160;
 enum Handle {
     /// Rect corner; holds the fixed opposite corner.
     Corner(Pos2),
-    BoxWidth,
-    /// A note box's bottom edge: sets its height.
-    BoxHeight,
-    /// A note box's bottom-right corner: width and height.
-    BoxSize,
+    /// A note box's side or corner: `x` -1 its left edge, 1 its right, 0
+    /// neither; `y` -1 its top, 1 its bottom, 0 neither. The other sides stay put.
+    Box { x: i8, y: i8 },
     Anchor,
     /// Tip of a callout's extra leader, by index in its `leaders`.
     Leader(usize),
@@ -3963,18 +3961,34 @@ impl App {
             },
             Kind::Callout { anchor, leaders, .. } => {
                 let r = a.text_box().unwrap();
-                let mut hs = vec![(Handle::Anchor, *anchor), (Handle::BoxWidth, pos2(r.max.x, r.center().y)), (Handle::BoxHeight, pos2(r.center().x, r.max.y)), (Handle::BoxSize, r.max)];
+                let mut hs = vec![(Handle::Anchor, *anchor)];
+                hs.extend(Self::box_handles(r));
                 hs.extend(leaders.iter().enumerate().map(|(i, tip)| (Handle::Leader(i), *tip)));
                 hs
             }
             Kind::Text { .. } => {
-                let r = a.text_box().unwrap();
-                vec![(Handle::BoxWidth, pos2(r.max.x, r.center().y)), (Handle::BoxHeight, pos2(r.center().x, r.max.y)), (Handle::BoxSize, r.max)]
+                Self::box_handles(a.text_box().unwrap())
             }
             Kind::Arrow { a: p, b } | Kind::Line { a: p, b } => vec![(Handle::A, *p), (Handle::B, *b)],
             Kind::Pen { .. } => vec![],
             Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => pts.iter().enumerate().map(|(i, p)| (Handle::Vertex(i), *p)).collect(),
         }
+    }
+
+    /// A note box's eight handles: its sides' middles and its corners, the
+    /// right, bottom and bottom-right first (picked first where a small box's overlap).
+    fn box_handles(r: Rect) -> Vec<(Handle, Pos2)> {
+        [(1, 0), (0, 1), (1, 1), (-1, 0), (0, -1), (-1, -1), (1, -1), (-1, 1)]
+            .into_iter()
+            .map(|(x, y): (i8, i8)| {
+                let at = |k: i8, lo: f32, mid: f32, hi: f32| match k {
+                    -1 => lo,
+                    0 => mid,
+                    _ => hi,
+                };
+                (Handle::Box { x, y }, pos2(at(x, r.min.x, r.center().x, r.max.x), at(y, r.min.y, r.center().y, r.max.y)))
+            })
+            .collect()
     }
 
     fn hit_handle(&self, page: usize, p: Pos2) -> Option<(u64, Handle)> {
@@ -3987,14 +4001,8 @@ impl App {
     }
 
     fn apply_handle(a: &mut Annot, h: Handle, p: Pos2) {
-        // A note box's height: set by hand, it keeps its size (no shrinking to the text).
-        if let (Some(r), Some(size), Handle::BoxHeight | Handle::BoxSize) = (a.text_box(), a.text_size(), h) {
-            if matches!(h, Handle::BoxSize) {
-                Self::apply_handle(a, Handle::BoxWidth, p);
-            }
-            let min_h = 2.0 * annot::pad(size) + annot::line_h(size);
-            a.style.box_h = Some((p.y - r.min.y).max(min_h));
-            a.wrap_w = a.text_box().map(|r| r.width());
+        if let (Some(r), Some(size), Handle::Box { x, y }) = (a.text_box(), a.text_size(), h) {
+            Self::apply_box_handle(a, r, size, x, y, p);
             return;
         }
         match (&mut a.kind, h) {
@@ -4010,10 +4018,6 @@ impl App {
                     *tip = p;
                 }
             }
-            (Kind::Callout { pos, box_w, size, .. } | Kind::Text { pos, box_w, size, .. }, Handle::BoxWidth) => {
-                *box_w = (p.x - pos.x).max(4.0 * *size);
-                a.wrap_w = Some(*box_w);
-            }
             (Kind::Arrow { a, .. } | Kind::Line { a, .. }, Handle::A) => *a = p,
             (Kind::Arrow { b, .. } | Kind::Line { b, .. }, Handle::B) => *b = p,
             (Kind::Poly { pts, .. } | Kind::Measure { pts, .. }, Handle::Vertex(i)) => {
@@ -4022,6 +4026,45 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Drags side `x`, `y` (as in `Handle::Box`) of note `a`'s box `r` to `p`;
+    /// the sides across from it stay where they are. A height set by hand is
+    /// kept (no shrinking to the text); a box is at least four letters wide,
+    /// and its top comes down no further than its text needs.
+    fn apply_box_handle(a: &mut Annot, r: Rect, size: f32, x: i8, y: i8, p: Pos2) {
+        let min_w = 4.0 * size;
+        if x != 0 {
+            let (left, w) = if x < 0 {
+                let left = p.x.min(r.max.x - min_w);
+                (left, r.max.x - left)
+            } else {
+                (r.min.x, (p.x - r.min.x).max(min_w))
+            };
+            if let Kind::Callout { pos, box_w, .. } | Kind::Text { pos, box_w, .. } = &mut a.kind {
+                pos.x = left;
+                *box_w = w;
+            }
+            a.wrap_w = Some(w);
+        }
+        if y != 0 {
+            let line = 2.0 * annot::pad(size) + annot::line_h(size);
+            let h = if y < 0 {
+                // As tall as its text at the width it has now, at least.
+                let mut bare = a.clone();
+                bare.style.box_h = None;
+                let need = bare.text_box().map_or(line, |b| b.height());
+                let top = p.y.min(r.max.y - need);
+                if let Kind::Callout { pos, .. } | Kind::Text { pos, .. } = &mut a.kind {
+                    pos.y = top;
+                }
+                r.max.y - top
+            } else {
+                (p.y - r.min.y).max(line)
+            };
+            a.style.box_h = Some(h);
+            a.wrap_w = a.text_box().map(|r| r.width());
         }
     }
 
@@ -12042,6 +12085,46 @@ mod tests {
         assert!(app.editing.is_none());
     }
 
+    /// A note's box takes a drag on any side or corner, the sides across from
+    /// it staying put; the top stops where the text needs it.
+    #[test]
+    fn a_note_box_resizes_from_every_side() {
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 200.0, text: "Seal the head flashing".into(), size: 12.0 });
+        let handle = |app: &App, x: i8, y: i8| App::handles(app.find(id).unwrap()).into_iter().find(|(h, _)| matches!(h, Handle::Box { x: hx, y: hy } if *hx == x && *hy == y)).unwrap();
+        assert_eq!(App::handles(app.find(id).unwrap()).len(), 8, "every side's middle and every corner");
+        let r = app.find(id).unwrap().text_box().unwrap();
+        // The left edge out by 50: wider, the right edge where it was.
+        let (h, at) = handle(&app, -1, 0);
+        assert_eq!(at, pos2(r.min.x, r.center().y));
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(50.0, 0.0));
+        let b = app.find(id).unwrap().text_box().unwrap();
+        assert_eq!((b.min.x, b.max.x, b.min.y), (50.0, r.max.x, r.min.y));
+        // The left edge past the right: four letters wide at least.
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(1000.0, 0.0));
+        let b = app.find(id).unwrap().text_box().unwrap();
+        assert_eq!((b.width(), b.max.x), (48.0, r.max.x));
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(r.min.x, 0.0));
+        // The top up by 60: taller, the bottom where it was.
+        let (h, _) = handle(&app, 0, -1);
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(0.0, r.min.y - 60.0));
+        let b = app.find(id).unwrap().text_box().unwrap();
+        assert_eq!((b.min.y, b.max.y, b.width()), (r.min.y - 60.0, r.max.y, r.width()));
+        // Down past the text: it stops where the text needs it.
+        App::apply_handle(app.find_mut(id).unwrap(), h, pos2(0.0, r.max.y));
+        let b = app.find(id).unwrap().text_box().unwrap();
+        assert_eq!(b.max.y, r.max.y);
+        assert!((b.height() - r.height()).abs() < 0.01, "{} vs {}", b.height(), r.height());
+        // A callout's top-left corner: its bottom-right stays, its leader still reaches the box.
+        let c = app.add(0, Kind::Callout { anchor: pos2(500.0, 500.0), pos: pos2(200.0, 300.0), box_w: 150.0, text: "Flashing".into(), size: 12.0, leaders: vec![] });
+        let r = app.find(c).unwrap().text_box().unwrap();
+        let (h, _) = App::handles(app.find(c).unwrap()).into_iter().find(|(h, _)| matches!(h, Handle::Box { x: -1, y: -1 })).unwrap();
+        App::apply_handle(app.find_mut(c).unwrap(), h, pos2(150.0, 250.0));
+        let b = app.find(c).unwrap().text_box().unwrap();
+        assert_eq!((b.min, b.max), (pos2(150.0, 250.0), r.max));
+        assert!(app.find(c).unwrap().leader_path().is_some());
+    }
+
     /// A note's box given a height (its bottom edge dragged) keeps its size,
     /// and fitting finds the biggest text that wraps into it.
     #[test]
@@ -12051,7 +12134,7 @@ mod tests {
         app.selected = vec![id];
         let r = app.find(id).unwrap().text_box().unwrap();
         // Drag the bottom edge down to make it 150 tall.
-        let (h, _) = App::handles(app.find(id).unwrap()).into_iter().find(|(h, _)| matches!(h, Handle::BoxHeight)).unwrap();
+        let (h, _) = App::handles(app.find(id).unwrap()).into_iter().find(|(h, _)| matches!(h, Handle::Box { x: 0, y: 1 })).unwrap();
         App::apply_handle(app.find_mut(id).unwrap(), h, pos2(r.center().x, r.min.y + 150.0));
         let a = app.find_mut(id).unwrap();
         a.fit_box_w();

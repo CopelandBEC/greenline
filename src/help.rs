@@ -89,7 +89,7 @@ pub const SECTIONS: &[Section] = &[
         title: "Text",
         intro: &[
             "Double-click a note (or select it and press Enter) to type in it. Esc or Ctrl+Enter finishes.",
-            "Drag a note's right edge for its width, and its bottom edge or corner for its height. Left ⏷ in the toolbar sets its alignment: left, center or right, and top, middle or bottom. ⏷ ▸ Fit text to box sizes the text to fill it.",
+            "Drag any side or corner of a note to size its box. Left ⏷ in the toolbar sets its alignment: left, center or right, and top, middle or bottom. ⏷ ▸ Fit text to box sizes the text to fill it.",
             "Misspelled words are underlined as you type; right-click one for suggestions.",
         ],
         rows: &[
