@@ -528,6 +528,19 @@ impl Annot {
         }
     }
 
+    /// Fit box to text (Alt+Z): a note's box drawn tight around its text, as
+    /// tall as its lines and as wide as the widest, its text staying as it wraps.
+    /// False if it isn't a note.
+    pub fn fit_box_to_text(&mut self) -> bool {
+        if self.text_box().is_none() {
+            return false;
+        }
+        self.style.box_h = None;
+        self.fit_box_w();
+        self.wrap_w = self.text_box().map(|r| r.width());
+        true
+    }
+
     /// Shrink a text box to its widest wrapped line.
     pub fn fit_box_w(&mut self) {
         // A box sized by hand keeps its size.

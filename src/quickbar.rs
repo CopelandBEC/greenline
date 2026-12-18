@@ -53,6 +53,7 @@ pub enum Action {
     FlipHorizontal,
     FlipVertical,
     Duplicate,
+    FitBox,
     Delete,
     Pages,
     Markups,
@@ -66,7 +67,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 55] = [
+    pub const ALL: [Action; 56] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -101,6 +102,7 @@ impl Action {
         Action::FlipHorizontal,
         Action::FlipVertical,
         Action::Duplicate,
+        Action::FitBox,
         Action::Delete,
         Action::InsertPage,
         Action::DuplicatePage,
@@ -173,6 +175,7 @@ impl Action {
             Action::FlipHorizontal => "Flip the selected markups horizontally (Ctrl+Shift+H)",
             Action::FlipVertical => "Flip the selected markups vertically (Ctrl+Shift+J)",
             Action::Duplicate => "Duplicate the selected markups (Ctrl+D)",
+            Action::FitBox => "Fit box to text: notes' boxes tight around their text (Alt+Z)",
             Action::Delete => "Delete the selected markups (Del)",
             Action::Pages => "Page thumbnails (S)",
             Action::Markups => "Markup list (M)",
@@ -234,6 +237,7 @@ impl Action {
             Action::FlipHorizontal => "⇄",
             Action::FlipVertical => "⇵",
             Action::Duplicate => "🗐",
+            Action::FitBox => "⊡",
             Action::Delete => "✖",
             Action::Pages => "◧",
             Action::Markups => "☰",
@@ -265,6 +269,7 @@ impl Action {
             Action::FlipHorizontal => "Flip across",
             Action::FlipVertical => "Flip up/down",
             Action::Duplicate => "Duplicate",
+            Action::FitBox => "Fit box to text",
             Action::Delete => "Delete",
             Action::Review => "Review",
             Action::Open => "Open",
@@ -348,7 +353,7 @@ impl Action {
         use Action::*;
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
-            Undo | Redo | Flatten | BringToFront | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | Delete => 1,
+            Undo | Redo | Flatten | BringToFront | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
         }
@@ -382,6 +387,7 @@ impl Action {
             TurnClockwise | TurnCounterclockwise => "rotate turn markups",
             FlipHorizontal | FlipVertical => "mirror flip markups",
             Duplicate => "copy clone",
+            FitBox => "shrink tight size note text box callout",
             Delete => "remove erase markups",
             DuplicatePage => "page sheet copy clone repeat",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
