@@ -517,7 +517,9 @@ impl Survey {
 /// page's annotations isn't it (pages drawn alike, from a template, are told apart
 /// by their markups), and a blank page is found only where it was. A page
 /// changed in another app (or saved over by one) isn't found, and its scales
-/// are let go rather than put on the wrong sheet. (Pages drawn exactly alike
+/// are let go rather than put on the wrong sheet, unless it's still where it
+/// was, the same size, with its own annotations on it (`kept`): something drawn
+/// on it there (a mark flattened in Revu) doesn't make it another sheet. (Pages drawn exactly alike
 /// with no markups can't be told apart at all.)
 fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usize>> {
     // Which annotations each exported page had, and which each page has now.
@@ -556,9 +558,16 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
     // Whether page q has some of exported page p's annotations, and whether any of them are left at all.
     let holds = |p: usize, q: usize| held.get(&q).is_some_and(|on| had.get(&p).is_some_and(|own| !on.is_disjoint(own)));
     let left = |p: usize| had.get(&p).is_some_and(|own| own.iter().any(|k| sv.at.contains_key(k)));
+    // Still where it was, the same size, holding its own annotations and no other page's:
+    // it, though something has been drawn on it since (a stamp or signature flattened in Revu).
+    let kept = |p: usize| {
+        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(p), sv.rotation.get(p)) else { return false };
+        let own = held.get(&p).is_some_and(|on| had.get(&p).is_some_and(|all| on.is_subset(all)));
+        then.look.is_some() && own && holds(p, p) && (upright(*size, *rot) - then.upright()).length() <= 0.5
+    };
     for p in pages {
-        let mut to: Vec<usize> = if fits(p, p) && (holds(p, p) || !left(p)) {
-            std::iter::once(p).chain(copies.get(&p).into_iter().flatten().copied().filter(|&q| q != p)).filter(|&q| fits(p, q)).collect()
+        let mut to: Vec<usize> = if fits(p, p) && (holds(p, p) || !left(p)) || kept(p) {
+            std::iter::once(p).chain(copies.get(&p).into_iter().flatten().copied().filter(|&q| q != p)).filter(|&q| fits(p, q) || q == p && kept(p)).collect()
         } else {
             // Moved, or its annotations were: the pages like it with its annotations, else the one page like it.
             let like: Vec<usize> = (0..sv.sizes.len()).filter(|&q| fits(p, q)).collect();

@@ -283,7 +283,7 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
 }
 
 /// A measure dictionary (`/Measure`, `/Subtype /RL`) for scale `s` at `k` PDF
-/// points per view point: lengths in feet and inches to 1/8" and areas in
+/// points per view point: lengths in feet and inches (' and ") to 1/8" and areas in
 /// square feet, or metres and square metres, as Greenline shows them.
 pub fn measure(s: &Scale, k: f32, units: crate::measure::Units) -> Dictionary {
     let format = |unit: &str, c: f64, f: &str, d: i64| {
@@ -304,7 +304,17 @@ pub fn measure(s: &Scale, k: f32, units: crate::measure::Units) -> Dictionary {
     match units {
         crate::measure::Units::Imperial => {
             md.set("X", vec![format("ft", per / 12.0, "D", 100)]);
-            md.set("D", vec![format("ft", 1.0, "T", 1), format("in", 12.0, "F", 8)]);
+            // Shown as Greenline shows them (1'-11 1/8"): nothing before either label
+            // (`/PS`, a space by default), a dash after the feet (`/SS`), nothing after the inches.
+            let around = |o: Object, after: &str| match o {
+                Object::Dictionary(mut n) => {
+                    n.set("PS", string(""));
+                    n.set("SS", string(after));
+                    Object::Dictionary(n)
+                }
+                o => o,
+            };
+            md.set("D", vec![around(format("'", 1.0, "T", 1), "-"), around(format("\"", 12.0, "F", 8), "")]);
             md.set("A", vec![format("sq ft", 1.0, "D", 100)]);
         }
         crate::measure::Units::Metric => {
@@ -369,28 +379,38 @@ fn fill(d: &mut Dictionary, key: &str, a: &Annot, format: u32) {
 /// A hatch as Revu keeps one: a tiling pattern (`/Pattern`, a stream `finish`
 /// makes an object of its own) drawn in the markup's color, with its name
 /// (`/PatternName`) and color (`/PatternColor`). Its tile is the hatch's on
-/// the page as shown, from the outline's top left, as Greenline draws it.
+/// the page as shown, from the outline's top left, as Greenline draws it,
+/// drawn in the page's own orientation (y up, turned as the page is), so its
+/// `/Matrix` only places it: Revu sets the matrix back to none once the markup
+/// is edited there, which would mirror a tile drawn y down and flipped there.
 fn hatch(d: &mut Dictionary, h: &crate::patterns::HatchFill, c: crate::annot::Rgb, outline: &[Pos2], m: &ViewToUser) {
     let tile = h.pattern.tile * h.scale.max(0.01);
     if !(tile.x > 0.1 && tile.y > 0.1) {
         return;
     }
     let origin = outline.iter().fold(egui::Rect::NOTHING, |r, p| r.union(egui::Rect::from_min_max(*p, *p))).min;
-    // Pattern space is the tile in view points from `origin`, mapped to the page as `m` maps it.
-    let (o, x, y) = (m.map(origin), m.map(origin + egui::vec2(1.0, 0.0)), m.map(origin + egui::vec2(0.0, 1.0)));
-    let matrix = [x.x - o.x, x.y - o.y, y.x - o.x, y.y - o.y, o.x, o.y];
+    // A tile's point (view points from its top left) in PDF space from `origin`; the tile there, and pattern space from its corner.
+    let o = m.map(origin);
+    let pdf = |x: f32, y: f32| m.map(origin + egui::vec2(x, y)) - o;
+    let at = [pdf(0.0, 0.0), pdf(tile.x, 0.0), pdf(0.0, tile.y), pdf(tile.x, tile.y)];
+    let lo = egui::vec2(at.iter().map(|v| v.x).fold(f32::MAX, f32::min), at.iter().map(|v| v.y).fold(f32::MAX, f32::min));
+    let hi = egui::vec2(at.iter().map(|v| v.x).fold(f32::MIN, f32::max), at.iter().map(|v| v.y).fold(f32::MIN, f32::max));
+    let step = hi - lo;
+    let q = |x: f32, y: f32| pdf(x, y) - lo;
+    let per = m.scale();
+    let matrix = [1.0, 0.0, 0.0, 1.0, o.x + lo.x, o.y + lo.y];
     let (r, g, b) = unit(c);
     let mut ops = format!("{} {} {} RG {} {} {} rg 1 J 1 j\n", num(r), num(g), num(b), num(r), num(g), num(b));
     // Each element drawn in the tiles around too, as it may run over the tile's edge.
     let around = [-1.0f32, 0.0, 1.0];
     if !h.pattern.lines.is_empty() {
-        ops += &format!("{} w\n", num(h.pattern.line_width));
-        for [p, q] in &h.pattern.lines {
+        ops += &format!("{} w\n", num(h.pattern.line_width * per));
+        for [p, q2] in &h.pattern.lines {
             for dx in around {
                 for dy in around {
-                    let at = |p: &Pos2| ((p.x + dx) * tile.x, (p.y + dy) * tile.y);
-                    let ((x0, y0), (x1, y1)) = (at(p), at(q));
-                    ops += &format!("{} {} m {} {} l\n", num(x0), num(y0), num(x1), num(y1));
+                    let at = |p: &Pos2| q((p.x + dx) * tile.x, (p.y + dy) * tile.y);
+                    let (a, b) = (at(p), at(q2));
+                    ops += &format!("{} {} m {} {} l\n", num(a.x), num(a.y), num(b.x), num(b.y));
                 }
             }
         }
@@ -398,11 +418,11 @@ fn hatch(d: &mut Dictionary, h: &crate::patterns::HatchFill, c: crate::annot::Rg
     }
     // Dots grow with the pattern (`patterns::hatch_segments`): round dots of no length.
     for (p, size) in &h.pattern.dots {
-        ops += &format!("{} w\n", num(size * h.scale));
+        ops += &format!("{} w\n", num(size * h.scale * per));
         for dx in around {
             for dy in around {
-                let (px, py) = ((p.x + dx) * tile.x, (p.y + dy) * tile.y);
-                ops += &format!("{} {} m {} {} l\n", num(px), num(py), num(px), num(py));
+                let a = q((p.x + dx) * tile.x, (p.y + dy) * tile.y);
+                ops += &format!("{} {} m {} {} l\n", num(a.x), num(a.y), num(a.x), num(a.y));
             }
         }
         ops += "S\n";
@@ -412,9 +432,9 @@ fn hatch(d: &mut Dictionary, h: &crate::patterns::HatchFill, c: crate::annot::Rg
     pd.set("PatternType", 1);
     pd.set("PaintType", 1);
     pd.set("TilingType", 1);
-    pd.set("BBox", vec![real(0.0), real(0.0), real(tile.x), real(tile.y)]);
-    pd.set("XStep", real(tile.x));
-    pd.set("YStep", real(tile.y));
+    pd.set("BBox", vec![real(0.0), real(0.0), real(step.x), real(step.y)]);
+    pd.set("XStep", real(step.x));
+    pd.set("YStep", real(step.y));
     pd.set("Matrix", matrix.into_iter().map(real).collect::<Vec<_>>());
     pd.set("Resources", Dictionary::new());
     d.set("Pattern", Object::Stream(lopdf::Stream::new(pd, ops.into_bytes())));
@@ -2171,6 +2191,17 @@ mod tests {
         assert!((ours.tile - diagonal.tile * 2.0).length() < 0.01 && ours.lines.len() == 1 && ours.line_width == diagonal.line_width, "{ours:?}");
         let [p, q] = ours.lines[0];
         assert!((p - pos2(0.0, 1.0)).length() < 0.01 && (q - pos2(1.0, 0.0)).length() < 0.01, "{p:?} {q:?}");
+        // Drawn the page's way up, so Revu setting its /Matrix back to none (as it does once the markup is edited) leaves it unmirrored, on a turned page too.
+        for turned in [m, ViewToUser::from_parts([0.0, 0.0, 0.0, 1.0, 1.0, 0.0]), ViewToUser::from_parts([800.0, 600.0, 0.0, -1.0, -1.0, 0.0])] {
+            let written = exported(&rect, &On { m: &turned, rotate: 0, scales: &[], format: FORMAT }).unwrap();
+            let mut pattern = written.get(b"Pattern").unwrap().as_stream().unwrap().clone();
+            assert_eq!(nums(&pattern.dict, "Matrix").unwrap()[..4], [1.0, 0.0, 0.0, 1.0]);
+            pattern.dict.set("Matrix", reals(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+            let reset = hatch_back(&pattern, "Diagonal".into(), &turned).unwrap();
+            assert!((reset.tile - diagonal.tile * 2.0).length() < 0.01 && reset.line_width == diagonal.line_width, "{reset:?}");
+            let [p, q] = reset.lines[0];
+            assert!((p - pos2(0.0, 1.0)).length() < 0.01 && (q - pos2(1.0, 0.0)).length() < 0.01, "not mirrored: {p:?} {q:?}");
+        }
         let h = b.style.hatch.unwrap();
         assert_eq!((h.pattern.name.as_str(), h.pattern.tile, h.pattern.lines.len(), h.pattern.line_width), ("Vertical", egui::vec2(18.0, 18.0), 2, 1.0));
         assert!(h.pattern.lines.iter().all(|[p, q]| (p.x - q.x).abs() < 0.001 && [0.25, 0.75].iter().any(|x| (p.x - x).abs() < 0.001)), "{:?}", h.pattern.lines);
