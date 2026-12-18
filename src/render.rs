@@ -2334,7 +2334,7 @@ pub(crate) mod tests {
         // 144 points along: 8 feet at 1/4" = 1'-0".
         assert!((num(x, "C") * 144.0 - 8.0).abs() < 1e-4, "{}", num(x, "C"));
         let d = md.get(b"D").unwrap().as_array().unwrap();
-        assert_eq!(d.iter().map(|n| text(n.as_dict().unwrap(), "U")).collect::<Vec<_>>(), ["ft", "in"]);
+        assert_eq!(d.iter().map(|n| text(n.as_dict().unwrap(), "U")).collect::<Vec<_>>(), ["'", "\""]);
         assert_eq!(text(md.get(b"A").unwrap().as_array().unwrap()[0].as_dict().unwrap(), "U"), "sq ft");
         // The detail measures at its own scale.
         let detail = dicts[3].get(b"Measure").unwrap().as_dict().unwrap();
@@ -2765,6 +2765,24 @@ pub(crate) mod tests {
         assert_eq!(carried(&f("out.pdf")).scales, scales, "found where they were");
         export(pdfium, &f("src.pdf"), None, &f("scaled.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
         assert_eq!(carried(&f("scaled.pdf")).scales, scales, "carried without markups too");
+
+        // A mark flattened onto the first page in another app (a stamp or signature in Revu):
+        // the page is where it was, the same size, still with its markup, so its scale stays.
+        let flatten_onto = |from: &str, to: &str| {
+            let doc = pdfium.load_pdf_from_file(&f(from), None).unwrap();
+            let mut page = doc.pages().get(0).unwrap();
+            let mark = path_object(&doc, &[pos2(200.0, 500.0), pos2(300.0, 550.0)], false, Some(([200, 0, 0], 2.0)), None).unwrap();
+            page.objects_mut().add_path_object(mark).unwrap();
+            drop(page);
+            doc.save_to_file(&f(to)).unwrap();
+        };
+        flatten_onto("out.pdf", "flattened.pdf");
+        let c = carried(&f("flattened.pdf"));
+        assert_eq!(c.annots.len(), 1, "its markup still there");
+        assert_eq!(c.scales, scales, "a mark flattened on a page keeps its scale");
+        // With no markup of its own to tell it by, a page drawn on since isn't told for sure: its scale goes.
+        flatten_onto("scaled.pdf", "flattened_bare.pdf");
+        assert_eq!(carried(&f("flattened_bare.pdf")).scales, [scales[1].clone()]);
 
         // The stamp moved to the taller page, at the same place in PDF space.
         let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
