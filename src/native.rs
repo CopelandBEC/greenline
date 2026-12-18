@@ -304,15 +304,17 @@ pub fn measure(s: &Scale, k: f32, units: crate::measure::Units) -> Dictionary {
     match units {
         crate::measure::Units::Imperial => {
             md.set("X", vec![format("ft", per / 12.0, "D", 100)]);
-            // Shown as Greenline shows them (1'-11 1/8"): ' and ", no space before either.
-            let tight = |o: Object| match o {
+            // Shown as Greenline shows them (1'-11 1/8"): nothing before either label
+            // (`/PS`, a space by default), a dash after the feet (`/SS`), nothing after the inches.
+            let around = |o: Object, after: &str| match o {
                 Object::Dictionary(mut n) => {
-                    n.set("SS", string(""));
+                    n.set("PS", string(""));
+                    n.set("SS", string(after));
                     Object::Dictionary(n)
                 }
                 o => o,
             };
-            md.set("D", vec![tight(format("'", 1.0, "T", 1)), tight(format("\"", 12.0, "F", 8))]);
+            md.set("D", vec![around(format("'", 1.0, "T", 1), "-"), around(format("\"", 12.0, "F", 8), "")]);
             md.set("A", vec![format("sq ft", 1.0, "D", 100)]);
         }
         crate::measure::Units::Metric => {

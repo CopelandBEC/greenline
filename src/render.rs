@@ -2335,6 +2335,8 @@ pub(crate) mod tests {
         assert!((num(x, "C") * 144.0 - 8.0).abs() < 1e-4, "{}", num(x, "C"));
         let d = md.get(b"D").unwrap().as_array().unwrap();
         assert_eq!(d.iter().map(|n| text(n.as_dict().unwrap(), "U")).collect::<Vec<_>>(), ["'", "\""]);
+        // Read as ISO 32000 says (`/PS` before the label, `/SS` after): 1'-11 1/8".
+        assert_eq!(d.iter().map(|n| (text(n.as_dict().unwrap(), "PS"), text(n.as_dict().unwrap(), "SS"))).collect::<Vec<_>>(), [("".to_string(), "-".to_string()), ("".to_string(), "".to_string())]);
         assert_eq!(text(md.get(b"A").unwrap().as_array().unwrap()[0].as_dict().unwrap(), "U"), "sq ft");
         // The detail measures at its own scale.
         let detail = dicts[3].get(b"Measure").unwrap().as_dict().unwrap();
