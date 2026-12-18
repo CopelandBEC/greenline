@@ -4766,6 +4766,18 @@ impl App {
         }
     }
 
+    /// Fit box to text (Alt+Z): the selected notes' boxes drawn tight around their text.
+    fn fit_box_to_text(&mut self) {
+        self.commit_edit();
+        if !self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.text_box().is_some()) {
+            self.toast("Select a note or callout to fit its box to its text".into());
+            return;
+        }
+        self.edit_selected(|a| {
+            a.fit_box_to_text();
+        });
+    }
+
     /// Sizes the selected notes' text to fill their boxes' width.
     fn fit_text_to_box(&mut self) {
         let notes = self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.text_box().is_some() && !text_of(a).trim().is_empty()).count();
@@ -5029,7 +5041,10 @@ impl App {
         if pressed(Key::W) {
             self.fit_width();
         }
-        if pressed(Key::Z) {
+        // Alt+Z: fit the selected notes' boxes to their text; Z alone: zoom to the selection.
+        if pressed(Key::Z) && ctx.input(|i| i.modifiers.alt) {
+            self.fit_box_to_text();
+        } else if pressed(Key::Z) {
             self.zoom_to_selection();
         }
         if pressed(Key::F) {
@@ -6772,7 +6787,7 @@ impl App {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
             Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
-            Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete => sel,
+            Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete | Action::FitBox => sel,
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
             Action::ExportEditable => self.path.is_some(),
@@ -6846,6 +6861,7 @@ impl App {
             Action::FlipHorizontal => self.turn_selected(Turn::FlipHorizontal),
             Action::FlipVertical => self.turn_selected(Turn::FlipVertical),
             Action::Duplicate => self.duplicate_selected(),
+            Action::FitBox => self.fit_box_to_text(),
             Action::Delete => self.delete_selected(),
             Action::Pages => self.show_sidebar = !self.show_sidebar,
             Action::Markups => self.toggle_right_panel(false),
@@ -7986,6 +8002,10 @@ impl App {
                 let notes = self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.text_box().is_some());
                 if ui.add_enabled(notes, egui::Button::new("Fit text to box")).on_hover_text("The biggest text that fits the selected notes' boxes (drag a box's bottom edge or corner to give it a height; without one, the text fills its width)").clicked() {
                     self.fit_text_to_box();
+                    ui.close();
+                }
+                if ui.add_enabled(notes, egui::Button::new("Fit box to text (Alt+Z)")).on_hover_text("The selected notes' boxes drawn tight around their text").clicked() {
+                    self.fit_box_to_text();
                     ui.close();
                 }
             })
@@ -12137,6 +12157,32 @@ mod tests {
         let b = app.find(c).unwrap().text_box().unwrap();
         assert_eq!((b.min, b.max), (pos2(150.0, 250.0), r.max));
         assert!(app.find(c).unwrap().leader_path().is_some());
+    }
+
+    /// Alt+Z draws a note's box tight around its text: a height and width set
+    /// by hand go, and the text wraps as it did.
+    #[test]
+    fn alt_z_fits_a_note_box_to_its_text() {
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: pos2(100.0, 100.0), box_w: 400.0, text: "Seal the head flashing\nat each window".into(), size: 12.0 });
+        {
+            let a = app.find_mut(id).unwrap();
+            a.style.box_h = Some(300.0);
+            a.wrap_w = Some(400.0);
+        }
+        let fits = app.find(id).unwrap().text_box().unwrap();
+        assert_eq!(fits.size(), vec2(400.0, 300.0));
+        app.selected = vec![id];
+        app.run_action(Action::FitBox);
+        let a = app.find(id).unwrap();
+        let r = a.text_box().unwrap();
+        assert!(r.width() < 250.0 && r.height() < 60.0, "{r:?}");
+        assert_eq!(r.min, fits.min, "the box stays put");
+        assert_eq!((a.style.box_h, a.wrap_w), (None, Some(r.width())));
+        let l = annot::NoteLayout::new(a.text(), 12.0, r.width(), &a.style);
+        assert_eq!(l.lines.len(), 2, "the text wraps as it did");
+        app.undo();
+        assert_eq!(app.find(id).unwrap().text_box().unwrap().size(), vec2(400.0, 300.0), "one undo step");
     }
 
     /// On a box too small for its handles to stand apart, the nearest is picked.

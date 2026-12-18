@@ -96,6 +96,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Ctrl+B", "Ctrl+I", "Ctrl+U"], "Bold / italic / underline: the words selected while typing, or else the selected notes"),
             row(&["{", "}"], "Smaller / bigger text (4–72 pt; type any size in the toolbar)"),
             row(&["Esc", "Ctrl+Enter"], "Finish typing"),
+            row(&["Alt+Z"], "Fit box to text: the selected notes' boxes drawn tight around their text"),
         ],
     },
     Section {
