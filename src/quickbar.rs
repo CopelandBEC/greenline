@@ -30,6 +30,8 @@ pub enum Action {
     Redo,
     Flatten,
     BringToFront,
+    BringForward,
+    SendBackward,
     SendToBack,
     Group,
     Ungroup,
@@ -67,7 +69,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 56] = [
+    pub const ALL: [Action; 58] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -93,6 +95,8 @@ impl Action {
         Action::Redo,
         Action::Flatten,
         Action::BringToFront,
+        Action::BringForward,
+        Action::SendBackward,
         Action::SendToBack,
         Action::Group,
         Action::Ungroup,
@@ -152,6 +156,8 @@ impl Action {
             Action::Redo => "Redo (Ctrl+Y)",
             Action::Flatten => "Flatten the selected markups",
             Action::BringToFront => "Bring to front (Ctrl+Shift+])",
+            Action::BringForward => "Bring forward one layer (Ctrl+])",
+            Action::SendBackward => "Send backward one layer (Ctrl+[)",
             Action::SendToBack => "Send to back (Ctrl+Shift+[)",
             Action::Group => "Group (Ctrl+G)",
             Action::Ungroup => "Ungroup (Ctrl+Shift+G)",
@@ -214,6 +220,8 @@ impl Action {
             Action::Redo => "⟳",
             Action::Flatten => "📌",
             Action::BringToFront => "⏫",
+            Action::BringForward => "🔼",
+            Action::SendBackward => "🔽",
             Action::SendToBack => "⏬",
             Action::Group => "🔗",
             Action::Ungroup => "✂",
@@ -270,6 +278,8 @@ impl Action {
             Action::FlipVertical => "Flip up/down",
             Action::Duplicate => "Duplicate",
             Action::FitBox => "Fit box to text",
+            Action::BringForward => "Bring forward",
+            Action::SendBackward => "Send backward",
             Action::Delete => "Delete",
             Action::Review => "Review",
             Action::Open => "Open",
@@ -353,7 +363,7 @@ impl Action {
         use Action::*;
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
-            Undo | Redo | Flatten | BringToFront | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
+            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
         }
@@ -383,6 +393,7 @@ impl Action {
             Stamps => "seal signature date",
             Scale => "calibrate measure units",
             Flatten => "burn",
+            BringToFront | BringForward | SendBackward | SendToBack => "layer order stack arrange over under above below raise lower",
             MatchFormat => "format painter copy style look",
             TurnClockwise | TurnCounterclockwise => "rotate turn markups",
             FlipHorizontal | FlipVertical => "mirror flip markups",
