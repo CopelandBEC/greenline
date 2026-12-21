@@ -6786,7 +6786,7 @@ impl App {
         match a {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
-            Action::Flatten | Action::BringToFront | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::Flatten | Action::BringToFront | Action::BringForward | Action::SendBackward | Action::SendToBack | Action::Group | Action::Ungroup => sel,
             Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete | Action::FitBox => sel,
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
@@ -6815,6 +6815,8 @@ impl App {
             Action::Redo => self.redo(),
             Action::Flatten => self.set_flat(true),
             Action::BringToFront => self.restack(Stack::Front),
+            Action::BringForward => self.restack(Stack::Forward),
+            Action::SendBackward => self.restack(Stack::Backward),
             Action::SendToBack => self.restack(Stack::Back),
             Action::Group => self.group_selected(),
             Action::Ungroup => self.ungroup_selected(),
@@ -12525,6 +12527,13 @@ mod tests {
         let n = app.undo.len();
         app.restack(Stack::Back);
         assert_eq!(app.undo.len(), n);
+        // One layer at a time from the command finder and tool panel too.
+        app.selected = vec![a];
+        app.run_action(Action::BringForward);
+        assert_eq!(ids(&app), vec![b, a, c, d]);
+        app.run_action(Action::SendBackward);
+        assert_eq!(ids(&app), vec![a, b, c, d]);
+        assert!(Action::BringForward.short().len() <= 20 && Action::SendBackward.short().len() <= 20);
     }
 
     #[test]
