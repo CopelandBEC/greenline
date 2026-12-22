@@ -5468,8 +5468,14 @@ impl App {
         match &mut self.drag {
             Drag::Pan => self.offset -= delta / self.zoom,
             Drag::Create { cur, .. } | Drag::Marquee { cur, .. } | Drag::Place { cur, .. } => *cur = p,
-            Drag::Pen { pts, .. } | Drag::Lasso { pts, .. } => {
+            Drag::Pen { pts, .. } => {
                 if pts.last().is_none_or(|l| (*l - p).length() >= min_step) {
+                    pts.push(p);
+                }
+            }
+            // A few pixels apart is close enough for a loop, and keeps testing it cheap.
+            Drag::Lasso { pts, .. } => {
+                if pts.last().is_none_or(|l| (*l - p).length() >= 4.0 * min_step) {
                     pts.push(p);
                 }
             }
@@ -7721,9 +7727,12 @@ impl App {
             let mut caught: HashSet<u64> = HashSet::new();
             let mut caught_groups: HashSet<u64> = HashSet::new();
             if matches!(drag, Drag::Marquee { page, .. } | Drag::Lasso { page, .. } if *page == i) {
-                for a in self.annots.iter().filter(|a| a.page == i && !a.style.flat && !self.selected.contains(&a.id) && pending(a)) {
+                for a in self.annots.iter().filter(|a| a.page == i && !a.style.flat && pending(a)) {
                     caught.insert(a.id);
-                    caught_groups.extend(a.group);
+                    // Match format gives its look to just what it catches.
+                    if self.matching.is_none() {
+                        caught_groups.extend(a.group);
+                    }
                 }
             }
             let sole = self.sole().map(|a| a.id);
@@ -7738,7 +7747,7 @@ impl App {
                 }
             }
             let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&(g, a.style.flat)).is_some_and(|e| e.1)) && sole != Some(a.id);
-            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || caught.contains(&a.id) || !a.style.flat && a.group.is_some_and(|g| caught_groups.contains(&g)))) {
+            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || caught.contains(&a.id) || (!a.style.flat || a.style.erase) && a.group.is_some_and(|g| caught_groups.contains(&g)))) {
                 if !in_group(a) {
                     let b = a.bounds();
                     let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
@@ -8497,7 +8506,7 @@ impl App {
         }
         Some(match self.tool {
             Tool::Select if self.selected.is_empty() && self.form.iter().any(|f| !f.read_only) => "Click a form field to fill it in · Tab goes on to the next",
-            Tool::Select if self.selected.is_empty() => "Drag right to box markups in · drag left to catch what the box touches · Alt+drag to lasso",
+            Tool::Select if self.selected.is_empty() => return None,
             Tool::Select => "Drag to move · handles resize · Ctrl+R rotates · Q matches format · right-click for more",
             Tool::Callout => "Callout: press on what it points at and drag to where the note goes · a click makes a quick note",
             Tool::Text => "Text box: click and type, or drag for its width · Esc or Ctrl+Enter finishes",
@@ -11055,6 +11064,15 @@ mod tests {
         let u = [pos2(80.0, 380.0), pos2(120.0, 380.0), pos2(120.0, 450.0), pos2(280.0, 450.0), pos2(280.0, 380.0), pos2(320.0, 380.0), pos2(320.0, 470.0), pos2(80.0, 470.0)];
         lasso(&mut app, &u, ALT);
         assert!(app.selected.is_empty(), "the line leaves the U, so it isn't lassoed");
+        // Traced finely, the loop has points right on the line; still not lassoed.
+        let mut fine = vec![u[0]];
+        for w in u.iter().chain(std::iter::once(&u[0])).collect::<Vec<_>>().windows(2) {
+            let (p, q) = (*w[0], *w[1]);
+            let steps = (q - p).length().ceil() as usize;
+            fine.extend((1..=steps).map(|k| p + (q - p) * (k as f32 / steps as f32)));
+        }
+        assert!(!app.find(l).unwrap().lassoed(&fine), "finely traced U");
+        assert!(app.find(l).unwrap().lassoed(&[pos2(50.0, 350.0), pos2(350.0, 350.0), pos2(350.0, 500.0), pos2(50.0, 500.0)]));
         let mut o = u;
         o[2].y = 380.0;
         o[3].y = 380.0;

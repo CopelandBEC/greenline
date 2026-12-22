@@ -1079,22 +1079,25 @@ impl Annot {
         if lasso.len() < 3 {
             return false;
         }
-        let around = Rect::from_points(lasso);
-        if !around.intersects(self.bounds()) {
+        let bounds = self.bounds();
+        if !Rect::from_points(lasso).intersects(bounds) {
             return false;
         }
-        let outlines = self.outlines();
-        let edges = |pts: &[Pos2], closed: bool| {
-            let n = pts.len();
-            let k = if closed && n > 2 { n } else { n.saturating_sub(1) };
-            (0..k).map(move |i| (pts[i], pts[(i + 1) % n])).collect::<Vec<_>>()
-        };
-        let loop_edges = edges(lasso, true);
-        outlines.iter().all(|(pts, closed)| {
-            pts.iter().all(|q| around.contains(*q) && inside(lasso, *q))
-                && edges(pts, *closed).iter().all(|&(a, b)| {
+        // Only the loop's edges near the markup can cut it; with none, it's
+        // wholly in or wholly out, and its middle says which.
+        let n = lasso.len();
+        let near: Vec<(Pos2, Pos2)> = (0..n).map(|i| (lasso[i], lasso[(i + 1) % n])).filter(|&(c, d)| Rect::from_two_pos(c, d).intersects(bounds)).collect();
+        if near.is_empty() {
+            return inside(lasso, bounds.center());
+        }
+        self.outlines().iter().all(|(pts, closed)| {
+            let m = pts.len();
+            let k = if *closed && m > 2 { m } else { m.saturating_sub(1) };
+            pts.iter().all(|q| inside(lasso, *q))
+                && (0..k).all(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % m]);
                     let e = Rect::from_two_pos(a, b);
-                    loop_edges.iter().all(|&(c, d)| !e.intersects(Rect::from_two_pos(c, d)) || !segments_cross(a, b, c, d))
+                    near.iter().all(|&(c, d)| !e.intersects(Rect::from_two_pos(c, d)) || !segments_cross(a, b, c, d))
                 })
         })
     }
@@ -1418,12 +1421,13 @@ pub fn centroid(pts: &[Pos2]) -> Pos2 {
     if inside(pts, c) { c } else { bounds.center() }
 }
 
-/// Whether segments a–b and c–d cross (properly, not merely touching).
+/// Whether segments a–b and c–d cross. Sides are half-open (a point on a
+/// line counts as below it), so a path crossing exactly at a vertex of the
+/// other is caught by one of the two segments meeting there; merely touching
+/// may count too, which for a lasso errs towards leaving a markup out.
 fn segments_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
-    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x;
-    let (d1, d2) = (side(c, d, a), side(c, d, b));
-    let (d3, d4) = (side(a, b, c), side(a, b, d));
-    (d1 > 0.0) != (d2 > 0.0) && d1 != 0.0 && d2 != 0.0 && (d3 > 0.0) != (d4 > 0.0) && d3 != 0.0 && d4 != 0.0
+    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x > 0.0;
+    side(c, d, a) != side(c, d, b) && side(a, b, c) != side(a, b, d)
 }
 
 /// Even-odd point-in-polygon test.
