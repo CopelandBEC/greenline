@@ -1,5 +1,5 @@
 ; Inno Setup script for the Windows installer. Built by .github/workflows/build.yml:
-;   iscc /DAppVersion=2.4.0 /DAppNumVersion=2.4.0 installer\greenline.iss
+;   iscc /DAppVersion=2.4.0-rc.1 /DAppNumVersion=2.4.0 installer\greenline.iss
 ; Per-user install (no admin rights needed).
 ; The app was called Redline before 1.3. AppId is unchanged so this upgrades
 ; that install; [InstallDelete] and the deletekey entries clear its leftovers.

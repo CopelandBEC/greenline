@@ -1,17 +1,17 @@
 Greenline 2.4.0-rc.1 — fast PDF markup for drawing, spec and deck review.
 
-This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the current stable release.
+This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the current stable release. Installing this replaces the Greenline you have; reinstall 2.3.1 to go back (your markups are kept either way).
 
 **Install (Windows 10/11, 64-bit):** download `Greenline-2.4.0-rc.1-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 
 **New in 2.4.0**
-- **Lasso select**: with Select, hold `Alt` and drag on an empty part of the page to draw a loop. The markups wholly inside it are selected (`Ctrl` or `Shift` adds to the selection).
+- **Lasso select**: with Select, hold `Alt` and drag on an empty part of the page to draw a loop. The markups wholly inside it are selected, with the rest of any group they belong to (`Ctrl` or `Shift` adds to the selection).
 - **Box select by direction**, as in CAD and Revu: drag a box to the right to select only the markups wholly inside it, or to the left (drawn dashed) to select every markup it touches. Both show what they'll catch before you let go. *Change:* a box dragged to the right used to take anything it crossed. Match format (`Q`) boxes follow the same rule.
-- **Extract pages**: right-click a page thumbnail ▸ Extract page… (or pick pages in the overview, or find "Extract page" with `Ctrl+K`) saves just those pages as a new PDF, with their markups still editable and their scales kept.
+- **Extract pages**: right-click a page thumbnail ▸ Extract page… (or pick pages in the overview, or find "Extract page" with `Ctrl+K`) saves just those pages as a new PDF, with their markups (editable, as in an editable export) and their scales.
 - **Bring forward / Send backward one layer** are now in `Ctrl+K` and can go on the tool panel (keys `Ctrl+]` and `Ctrl+[`, as before).
 
 **Fixes**
-- **Pages left out of a file no longer leave anything behind.** A file saved without some of its pages (an extract, an export after deleting pages, or a smaller copy) used to keep those pages' form-field entries and bookmarks hidden inside it. They're now removed, and a password-protected PDF stays protected.
+- **Form entries and bookmarks of pages left out are removed.** A file saved without some of its pages (an extract, an export after deleting pages, or a smaller copy) used to keep those pages' form-field entries and bookmarks inside it. They're now removed, and a password-protected PDF stays protected. (A tagged PDF, such as one saved from Word, can still hold the left-out pages' text in its accessibility tags; that's next.)
 
 **Known limitations**
 - Line types with symbols (fence, insulation and the like) look as Greenline drew them, but editing such a line in Revu redraws it as a plain line. Dashed and dotted line types carry over.
