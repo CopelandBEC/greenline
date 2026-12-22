@@ -759,7 +759,8 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         if !seen.insert(id) {
             return false;
         }
-        let kids: Vec<ObjectId> = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Kids").ok()).and_then(|k| k.as_array().ok()).map(|a| a.iter().filter_map(|o| o.as_reference().ok()).collect()).unwrap_or_default();
+        // (`/Kids` may be an array of its own elsewhere.)
+        let kids: Vec<ObjectId> = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Kids").ok()).and_then(|k| doc.dereference(k).ok()).and_then(|(_, k)| k.as_array().ok()).map(|a| a.iter().filter_map(|o| o.as_reference().ok()).collect()).unwrap_or_default();
         if kids.is_empty() || depth > 32 {
             dropped.push(id);
             return false;
@@ -806,6 +807,8 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
             for id in &gone {
                 doc.objects.insert(*id, Object::Null);
             }
+            // An XFA form's own copy of the data (hybrid forms) would keep them: the form goes by its fields alone.
+            form.remove(b"XFA");
             match at {
                 Some(r) => {
                     doc.objects.insert(r, Object::Dictionary(form));
@@ -840,14 +843,14 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         let mut seen = HashSet::new();
         while let Some(node) = stack.pop().filter(|_| seen.len() < 100_000) {
             let Ok(node) = node.as_dict() else { continue };
-            if let Ok(names) = node.get(b"Names").and_then(Object::as_array) {
+            if let Some(names) = node.get(b"Names").ok().and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_array().ok()) {
                 for pair in names.chunks(2) {
                     if let [Object::String(k, _), v] = pair {
                         named.insert(k.clone(), deref(v).unwrap_or(Object::Null));
                     }
                 }
             }
-            if let Ok(kids) = node.get(b"Kids").and_then(Object::as_array) {
+            if let Some(kids) = node.get(b"Kids").ok().and_then(|o| doc.dereference(o).ok()).and_then(|(_, o)| o.as_array().ok()) {
                 for k in kids {
                     if let Object::Reference(r) = k {
                         if seen.insert(*r) {

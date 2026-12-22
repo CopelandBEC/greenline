@@ -2552,7 +2552,19 @@ pub(crate) mod tests {
         doc.get_dictionary_mut(marks[0]).unwrap().set("Next", marks[1]);
         doc.get_dictionary_mut(marks[1]).unwrap().set("Prev", marks[0]);
         doc.objects.insert(outlines, Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => marks[0], "Last" => marks[1], "Count" => 2 }));
-        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids.clone(), "Count" => 2 }));
+        // A field with a widget on each page, its /Kids an array of its own: it stays, with the second page's widget.
+        let job = doc.new_object_id();
+        let widgets: Vec<Object> = kids.iter().map(|p| doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "Parent" => job, "Rect" => vec![50.into(), 100.into(), 200.into(), 120.into()], "P" => p.clone() }).into()).collect();
+        for (p, w) in kids.iter().zip(&widgets) {
+            let page = doc.get_dictionary_mut(p.as_reference().unwrap()).unwrap();
+            let mut annots = page.get(b"Annots").unwrap().as_array().unwrap().clone();
+            annots.push(w.clone());
+            page.set("Annots", annots);
+        }
+        let job_kids = doc.add_object(Object::Array(widgets));
+        doc.objects.insert(job, Object::Dictionary(dictionary! { "FT" => "Tx", "T" => Object::string_literal("Job"), "V" => Object::string_literal("job-value"), "Kids" => job_kids }));
+        fields.push(job.into());
         // The first field in the calculation order too.
         let co = vec![fields[0].clone(), fields[1].clone()];
         let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines, "Names" => names, "AcroForm" => dictionary! { "Fields" => fields, "CO" => co } });
@@ -2597,7 +2609,10 @@ pub(crate) mod tests {
         assert!(!texts.iter().any(|t| t == "secret-a" || t == "Owner" || t == "Sheet 1"), "nothing of the page left out: {texts:?}");
         assert!(texts.iter().any(|t| t == "kept-b") && texts.iter().any(|t| t == "Sheet 2"), "the page kept keeps its field and bookmark: {texts:?}");
         let fields = crate::forms::read(&bytes).unwrap();
-        assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Sheet"]);
+        let mut names: Vec<&str> = fields.iter().map(|x| x.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Job", "Sheet"], "a field with a widget on a kept page stays");
+        assert!(fields.iter().any(|x| x.name == "Job" && x.value == "job-value" && x.widgets.len() == 1));
         assert_eq!(pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap().pages().len(), 1, "PDFium reads it");
         }
         std::fs::remove_dir_all(&dir).ok();
