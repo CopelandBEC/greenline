@@ -1042,6 +1042,66 @@ impl Annot {
         })
     }
 
+    /// The markup's drawn lines and fills, its text, value and picture boxes,
+    /// as outlines (closed or not): what box and lasso selection test.
+    fn outlines(&self) -> Vec<(Vec<Pos2>, bool)> {
+        let corners = |r: Rect| (vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], true);
+        let mut out: Vec<(Vec<Pos2>, bool)> = Vec::new();
+        out.extend(self.text_box().map(corners));
+        out.extend(self.value_box().map(|(b, _)| corners(b)));
+        for prim in &self.geom().prims {
+            match prim {
+                Prim::Stroke { pts, closed, .. } => out.push((pts.clone(), *closed)),
+                Prim::Fill { pts, .. } => out.push((pts.clone(), true)),
+                Prim::Image { rect, .. } => out.push(corners(*rect)),
+                Prim::Text { .. } | Prim::Segments { .. } => {}
+            }
+        }
+        if let Kind::Highlight { rect } = &self.kind {
+            out.push(corners(*rect));
+        }
+        if out.iter().all(|(p, _)| p.is_empty()) {
+            out.push(corners(self.bounds()));
+        }
+        out
+    }
+
+    /// Whether every point of the markup's outlines is in `r` (a box dragged
+    /// to the right).
+    pub fn enclosed(&self, r: Rect) -> bool {
+        r.contains_rect(self.bounds()) || self.bounds().intersects(r) && self.outlines().iter().all(|(p, _)| p.iter().all(|q| r.contains(*q)))
+    }
+
+    /// Whether the markup lies wholly inside the closed loop `lasso`: each of
+    /// its points inside, and none of its outlines' edges crossing the loop
+    /// (a loop can be concave, so points alone could straddle a notch).
+    pub fn lassoed(&self, lasso: &[Pos2]) -> bool {
+        if lasso.len() < 3 {
+            return false;
+        }
+        let bounds = self.bounds();
+        if !Rect::from_points(lasso).intersects(bounds) {
+            return false;
+        }
+        // Only the loop's edges near the markup can cut it; with none, it's
+        // wholly in or wholly out, and its middle says which.
+        let n = lasso.len();
+        let near: Vec<(Pos2, Pos2)> = (0..n).map(|i| (lasso[i], lasso[(i + 1) % n])).filter(|&(c, d)| Rect::from_two_pos(c, d).intersects(bounds)).collect();
+        if near.is_empty() {
+            return inside(lasso, bounds.center());
+        }
+        self.outlines().iter().all(|(pts, closed)| {
+            let m = pts.len();
+            let k = if *closed && m > 2 { m } else { m.saturating_sub(1) };
+            pts.iter().all(|q| inside(lasso, *q))
+                && (0..k).all(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % m]);
+                    let e = Rect::from_two_pos(a, b);
+                    near.iter().all(|&(c, d)| !e.intersects(Rect::from_two_pos(c, d)) || !segments_cross(a, b, c, d))
+                })
+        })
+    }
+
     pub fn prims(&self) -> Vec<Prim> {
         if self.style.erase {
             return match &self.kind {
@@ -1359,6 +1419,15 @@ pub fn centroid(pts: &[Pos2]) -> Pos2 {
     }
     let c = pos2((cx / (3.0 * a)) as f32, (cy / (3.0 * a)) as f32);
     if inside(pts, c) { c } else { bounds.center() }
+}
+
+/// Whether segments a–b and c–d cross. Sides are half-open (a point on a
+/// line counts as below it), so a path crossing exactly at a vertex of the
+/// other is caught by one of the two segments meeting there; merely touching
+/// may count too, which for a lasso errs towards leaving a markup out.
+fn segments_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
+    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x > 0.0;
+    side(c, d, a) != side(c, d, b) && side(a, b, c) != side(a, b, d)
 }
 
 /// Even-odd point-in-polygon test.
