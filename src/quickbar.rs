@@ -230,7 +230,7 @@ impl Action {
             Action::Ungroup => "✂",
             Action::InsertPage => "➕",
             Action::DuplicatePage => "📄",
-            Action::ExtractPages => "🗐",
+            Action::ExtractPages => "📑",
             Action::DeletePage => "🗑",
             Action::RotateClockwise => "↻",
             Action::RotateCounterclockwise => "↺",

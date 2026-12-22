@@ -713,8 +713,12 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
         _ => None,
     }).collect();
     if (0..n).any(|p| !kept.contains(&p)) {
-        if let Ok(Some(pruned)) = prune_dropped(&std::fs::read(out)?) {
-            std::fs::write(out, pruned)?;
+        // Left as PDFium wrote it if it can't be read here (it's said so: what's left
+        // can't be seen in the pages, only by taking the file apart).
+        match prune_dropped(&std::fs::read(out)?) {
+            Ok(Some(pruned)) => std::fs::write(out, pruned)?,
+            Ok(None) => {}
+            Err(e) => eprintln!("greenline: couldn't take the left-out pages' fields and bookmarks out of {}: {e}", out.display()),
         }
     }
     Ok(())
@@ -723,13 +727,17 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
 /// `bytes` without the form fields that have no widget on its pages and
 /// the bookmarks to pages it no longer has (a bookmark with some left under it
 /// keeps its title, its destination dropped), every object they held let go.
-/// `None` if there's nothing to take out, or it's encrypted (left as PDFium wrote it).
+/// Fields left out are taken out of the calculation order (`/CO`) too, and
+/// emptied, so nothing else can keep their values. Encrypted, it's encrypted
+/// again as it was. `None` if there's nothing to take out.
 fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     use lopdf::{Dictionary, Object, ObjectId};
     let mut doc = lopdf::Document::load_mem(bytes)?;
-    if doc.trailer.get(b"Encrypt").is_ok() || doc.is_encrypted() {
+    if doc.is_encrypted() {
+        // A password it couldn't be opened with: left as it is.
         return Ok(None);
     }
+    let lock = doc.encryption_state.clone();
     let pages: HashSet<ObjectId> = doc.get_pages().into_values().collect();
     let mut on_pages: HashSet<ObjectId> = HashSet::new();
     for &p in &pages {
@@ -744,15 +752,22 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     let mut changed = false;
 
     // Fields: kept if a widget of theirs (themselves, or among their kids) is on a page.
-    fn keep_field(doc: &mut lopdf::Document, id: ObjectId, on: &HashSet<ObjectId>, changed: &mut bool, depth: usize) -> bool {
+    fn keep_field(doc: &mut lopdf::Document, id: ObjectId, on: &HashSet<ObjectId>, changed: &mut bool, seen: &mut HashSet<ObjectId>, dropped: &mut Vec<ObjectId>, depth: usize) -> bool {
         if on.contains(&id) {
             return true;
         }
-        let kids: Vec<ObjectId> = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Kids").ok()).and_then(|k| k.as_array().ok()).map(|a| a.iter().filter_map(|o| o.as_reference().ok()).collect()).unwrap_or_default();
-        if kids.is_empty() || depth > 32 {
+        if !seen.insert(id) {
             return false;
         }
-        let left: Vec<ObjectId> = kids.iter().copied().filter(|&k| keep_field(doc, k, on, changed, depth + 1)).collect();
+        let kids: Vec<ObjectId> = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Kids").ok()).and_then(|k| k.as_array().ok()).map(|a| a.iter().filter_map(|o| o.as_reference().ok()).collect()).unwrap_or_default();
+        if kids.is_empty() || depth > 32 {
+            dropped.push(id);
+            return false;
+        }
+        let left: Vec<ObjectId> = kids.iter().copied().filter(|&k| keep_field(doc, k, on, changed, seen, dropped, depth + 1)).collect();
+        if left.is_empty() {
+            dropped.push(id);
+        }
         if left.len() != kids.len() {
             *changed = true;
             if let Ok(d) = doc.get_dictionary_mut(id) {
@@ -773,10 +788,24 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
             Object::Array(a) => Some(a.clone()),
             _ => None,
         }).unwrap_or_default().iter().filter_map(|o| o.as_reference().ok()).collect();
-        let left: Vec<ObjectId> = fields.iter().copied().filter(|&f| keep_field(&mut doc, f, &on_pages, &mut changed, 0)).collect();
-        if left.len() != fields.len() {
+        let (mut seen, mut dropped) = (HashSet::new(), Vec::new());
+        let left: Vec<ObjectId> = fields.iter().copied().filter(|&f| keep_field(&mut doc, f, &on_pages, &mut changed, &mut seen, &mut dropped, 0)).collect();
+        if left.len() != fields.len() || !dropped.is_empty() {
             changed = true;
             form.set("Fields", left.iter().map(|&k| Object::Reference(k)).collect::<Vec<_>>());
+            // Out of the calculation order, and emptied: nothing that still points at one keeps its value.
+            let gone: HashSet<ObjectId> = dropped.iter().copied().collect();
+            let co = match form.get(b"CO") {
+                Ok(Object::Reference(r)) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()).cloned(),
+                Ok(Object::Array(a)) => Some(a.clone()),
+                _ => None,
+            };
+            if let Some(co) = co {
+                form.set("CO", co.into_iter().filter(|o| o.as_reference().map_or(true, |r| !gone.contains(&r))).collect::<Vec<_>>());
+            }
+            for id in &gone {
+                doc.objects.insert(*id, Object::Null);
+            }
             match at {
                 Some(r) => {
                     doc.objects.insert(r, Object::Dictionary(form));
@@ -788,6 +817,47 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         }
     }
 
+    // Named destinations: what each name says (an array, or a dictionary with
+    // its array in /D), from the catalog's /Dests and its /Names tree.
+    let mut named: HashMap<Vec<u8>, Object> = HashMap::new();
+    {
+        let cat = doc.get_dictionary(root)?.clone();
+        let deref = |o: &Object| -> Option<Object> {
+            match o {
+                Object::Reference(r) => doc.get_object(*r).ok().cloned(),
+                o => Some(o.clone()),
+            }
+        };
+        if let Some(Object::Dictionary(d)) = cat.get(b"Dests").ok().and_then(deref) {
+            for (k, v) in d.iter() {
+                if let Some(v) = deref(v) {
+                    named.insert(k.clone(), v);
+                }
+            }
+        }
+        let tree = cat.get(b"Names").ok().and_then(deref).and_then(|n| n.as_dict().ok().and_then(|n| n.get(b"Dests").ok()).and_then(deref));
+        let mut stack: Vec<Object> = tree.into_iter().collect();
+        let mut seen = HashSet::new();
+        while let Some(node) = stack.pop().filter(|_| seen.len() < 100_000) {
+            let Ok(node) = node.as_dict() else { continue };
+            if let Ok(names) = node.get(b"Names").and_then(Object::as_array) {
+                for pair in names.chunks(2) {
+                    if let [Object::String(k, _), v] = pair {
+                        named.insert(k.clone(), deref(v).unwrap_or(Object::Null));
+                    }
+                }
+            }
+            if let Ok(kids) = node.get(b"Kids").and_then(Object::as_array) {
+                for k in kids {
+                    if let Object::Reference(r) = k {
+                        if seen.insert(*r) {
+                            stack.extend(doc.get_object(*r).ok().cloned());
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Bookmarks: those pointing at a page that's gone are taken out.
     let dead = |doc: &lopdf::Document, d: &Dictionary| -> bool {
         let dest = d.get(b"Dest").ok().or_else(|| {
@@ -803,16 +873,27 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
             Some(Object::Reference(r)) => doc.get_object(*r).ok(),
             o => o,
         };
+        // A name (or string) for a destination elsewhere: what it names.
+        let dest = match dest {
+            Some(Object::Name(n)) | Some(Object::String(n, _)) => named.get(n),
+            o => o,
+        };
+        let dest = match dest {
+            Some(Object::Dictionary(d)) => d.get(b"D").ok().and_then(|o| match o {
+                Object::Reference(r) => doc.get_object(*r).ok(),
+                o => Some(o),
+            }),
+            o => o,
+        };
         match dest.and_then(|o| o.as_array().ok()).and_then(|a| a.first()) {
             Some(Object::Reference(p)) => !pages.contains(p),
             _ => false,
         }
     };
     // The items under `parent` that stay, linked afresh; how many are open under it.
-    fn relink(doc: &mut lopdf::Document, parent: ObjectId, dead: &dyn Fn(&lopdf::Document, &Dictionary) -> bool, changed: &mut bool, depth: usize) -> i64 {
+    fn relink(doc: &mut lopdf::Document, parent: ObjectId, dead: &dyn Fn(&lopdf::Document, &Dictionary) -> bool, changed: &mut bool, seen: &mut HashSet<ObjectId>, depth: usize) -> i64 {
         let mut items = Vec::new();
         let mut at = doc.get_dictionary(parent).ok().and_then(|d| d.get(b"First").ok()).and_then(|o| o.as_reference().ok());
-        let mut seen = HashSet::new();
         while let Some(id) = at.filter(|id| seen.insert(*id)) {
             items.push(id);
             at = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Next").ok()).and_then(|o| o.as_reference().ok());
@@ -820,7 +901,7 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         let mut kept = Vec::new();
         let mut open = 0i64;
         for id in items {
-            let under = if depth < 32 { relink(doc, id, dead, changed, depth + 1) } else { 0 };
+            let under = if depth < 32 { relink(doc, id, dead, changed, seen, depth + 1) } else { 0 };
             let Ok(d) = doc.get_dictionary(id) else { continue };
             let has_kids = d.get(b"First").is_ok();
             if dead(doc, d) {
@@ -873,21 +954,22 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     let outlines = doc.get_dictionary(root)?.get(b"Outlines").ok().and_then(|o| o.as_reference().ok());
     if let Some(top) = outlines {
         let mut moved = false;
-        let open = relink(&mut doc, top, &dead, &mut moved, 0);
+        let mut seen = HashSet::from([top]);
+        let open = relink(&mut doc, top, &dead, &mut moved, &mut seen, 0);
         if moved {
             changed = true;
             // Each item's own count: how many are open under it (negative when closed).
-            fn recount(doc: &mut lopdf::Document, id: ObjectId, depth: usize) -> i64 {
+            fn recount(doc: &mut lopdf::Document, id: ObjectId, seen: &mut HashSet<ObjectId>, depth: usize) -> i64 {
                 let mut kids = Vec::new();
                 let mut at = doc.get_dictionary(id).ok().and_then(|d| d.get(b"First").ok()).and_then(|o| o.as_reference().ok());
-                while let Some(k) = at.filter(|_| kids.len() < 100_000) {
+                while let Some(k) = at.filter(|k| seen.insert(*k)) {
                     kids.push(k);
                     at = doc.get_dictionary(k).ok().and_then(|d| d.get(b"Next").ok()).and_then(|o| o.as_reference().ok());
                 }
                 let mut visible = 0;
                 for k in kids {
                     visible += 1;
-                    let under = if depth < 32 { recount(doc, k, depth + 1) } else { 0 };
+                    let under = if depth < 32 { recount(doc, k, seen, depth + 1) } else { 0 };
                     let open = doc.get_dictionary(k).ok().and_then(|d| d.get(b"Count").ok()).and_then(|c| c.as_i64().ok()).is_some_and(|c| c > 0);
                     if let Ok(d) = doc.get_dictionary_mut(k) {
                         if under == 0 && d.get(b"First").is_err() {
@@ -903,7 +985,7 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
                 visible
             }
             let _ = open;
-            let total = recount(&mut doc, top, 0);
+            let total = recount(&mut doc, top, &mut HashSet::from([top]), 0);
             if let Ok(d) = doc.get_dictionary_mut(top) {
                 if total > 0 { d.set("Count", total) } else { d.remove(b"Count"); }
             }
@@ -913,6 +995,9 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     doc.prune_objects();
+    if let Some(lock) = lock {
+        doc.encrypt(&lock)?;
+    }
     let mut out = Vec::new();
     doc.save_to(&mut out)?;
     Ok(Some(out))

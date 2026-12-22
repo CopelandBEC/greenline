@@ -2543,21 +2543,47 @@ pub(crate) mod tests {
             doc.objects.insert(page, Object::Dictionary(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 600.into()], "Annots" => vec![field.into()] }));
             kids.push(Object::Reference(page));
             fields.push(Object::Reference(field));
-            marks.push(doc.add_object(dictionary! { "Title" => Object::string_literal(format!("Sheet {}", i + 1)), "Parent" => outlines, "Dest" => vec![page.into(), "Fit".into()] }));
+            // The first by a named destination (as Word and CAD exports write them), the second directly.
+            let dest = if i == 0 { Object::string_literal("sheet-1") } else { Object::Array(vec![page.into(), "Fit".into()]) };
+            marks.push(doc.add_object(dictionary! { "Title" => Object::string_literal(format!("Sheet {}", i + 1)), "Parent" => outlines, "Dest" => dest }));
         }
+        let first_page = kids[0].as_reference().unwrap();
+        let names = dictionary! { "Dests" => dictionary! { "Names" => vec![Object::string_literal("sheet-1"), dictionary! { "D" => vec![first_page.into(), "Fit".into()] }.into()] } };
         doc.get_dictionary_mut(marks[0]).unwrap().set("Next", marks[1]);
         doc.get_dictionary_mut(marks[1]).unwrap().set("Prev", marks[0]);
         doc.objects.insert(outlines, Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => marks[0], "Last" => marks[1], "Count" => 2 }));
         doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
-        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines, "AcroForm" => dictionary! { "Fields" => fields } });
+        // The first field in the calculation order too.
+        let co = vec![fields[0].clone(), fields[1].clone()];
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines, "Names" => names, "AcroForm" => dictionary! { "Fields" => fields, "CO" => co } });
         doc.trailer.set("Root", root);
+        let id = Object::String(b"greenline-prune-test".to_vec(), lopdf::StringFormat::Hexadecimal);
+        doc.trailer.set("ID", vec![id.clone(), id]);
         doc.save(f("form.pdf")).unwrap();
+        // And locked (an owner password, as issued sets often are).
+        let mut lo = lopdf::Document::load(f("form.pdf")).unwrap();
+        let filter: std::sync::Arc<dyn lopdf::encryption::crypt_filters::CryptFilter> = std::sync::Arc::new(lopdf::encryption::crypt_filters::Aes128CryptFilter);
+        let version = lopdf::EncryptionVersion::V4 {
+            document: &lo,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner",
+            user_password: "",
+            permissions: lopdf::Permissions::PRINTABLE,
+        };
+        let state = lopdf::EncryptionState::try_from(version).unwrap();
+        lo.encrypt(&state).unwrap();
+        lo.save(f("locked.pdf")).unwrap();
 
         // Just the second page.
         let l = crate::pages::Layout { source: 2, pages: vec![crate::pages::Layout::identity(2).pages[1].clone()] };
-        export(pdfium, &f("form.pdf"), Some(&l), &f("out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        for (src, locked) in [("form.pdf", false), ("locked.pdf", true)] {
+        export(pdfium, &f(src), Some(&l), &f("out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
         let bytes = std::fs::read(f("out.pdf")).unwrap();
         let out = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(out.was_encrypted(), locked, "locked as it was");
         let mut texts = Vec::new();
         for o in out.objects.values() {
             if let Ok(d) = o.as_dict() {
@@ -2573,6 +2599,7 @@ pub(crate) mod tests {
         let fields = crate::forms::read(&bytes).unwrap();
         assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Sheet"]);
         assert_eq!(pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap().pages().len(), 1, "PDFium reads it");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
