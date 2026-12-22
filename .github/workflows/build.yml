@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - run: scripts/check-version.sh
       # Fetched from GitHub rather than apt: the runners' apt intermittently can't resolve the Ubuntu mirrors.
       - name: Fonts used by the export tests
         run: |
@@ -86,6 +87,7 @@ jobs:
       - name: Tag a new version
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: scripts/tag-release.sh
 
   # Tagged releases only: signs the programs and the DLL with Azure Artifact Signing
