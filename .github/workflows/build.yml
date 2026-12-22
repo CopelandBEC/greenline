@@ -72,6 +72,22 @@ jobs:
             vendor/pdfium.dll
             vendor/PDFIUM-LICENSE
 
+  # Merging a version bump to main is what makes a release: once that commit passes,
+  # it's tagged and the build started again on the tag, which signs and publishes.
+  tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag a new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/tag-release.sh
+
   # Tagged releases only: signs the programs and the DLL with Azure Artifact Signing
   # (Smart App Control checks each one), then builds the installer again so Inno Setup
   # signs the setup program and its uninstaller. The Azure credentials live in the
