@@ -238,12 +238,12 @@ fn crossing(start: Pos2, cur: Pos2) -> bool {
 /// Whether the box from `start` to `cur` catches `a`.
 fn boxed(a: &Annot, start: Pos2, cur: Pos2) -> bool {
     let r = Rect::from_two_pos(start, cur);
-    if crossing(start, cur) { a.touches(r) } else { a.bounds().intersects(r) && a.enclosed(|p| r.contains(p)) }
+    if crossing(start, cur) { a.touches(r) } else { a.enclosed(r) }
 }
 
 /// Whether the lasso through `pts` takes in all of `a`.
 fn lassoed(a: &Annot, pts: &[Pos2]) -> bool {
-    pts.len() > 2 && a.enclosed(|p| crate::annot::inside(pts, p))
+    a.lassoed(pts)
 }
 
 /// Selection modifiers for a click or drag.
@@ -7717,6 +7717,15 @@ impl App {
                 Drag::Lasso { page, pts } if *page == i => lassoed(a, pts),
                 _ => false,
             };
+            // What the box or lasso would add on release, with the rest of each caught group.
+            let mut caught: HashSet<u64> = HashSet::new();
+            let mut caught_groups: HashSet<u64> = HashSet::new();
+            if matches!(drag, Drag::Marquee { page, .. } | Drag::Lasso { page, .. } if *page == i) {
+                for a in self.annots.iter().filter(|a| a.page == i && !a.style.flat && !self.selected.contains(&a.id) && pending(a)) {
+                    caught.insert(a.id);
+                    caught_groups.extend(a.group);
+                }
+            }
             let sole = self.sole().map(|a| a.id);
             // A wholly selected group: one outline round it, not one round each piece.
             // (Flattened pieces are part of the sheet: a group of their own.)
@@ -7729,7 +7738,7 @@ impl App {
                 }
             }
             let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&(g, a.style.flat)).is_some_and(|e| e.1)) && sole != Some(a.id);
-            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || (!a.style.flat && pending(a)))) {
+            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || caught.contains(&a.id) || !a.style.flat && a.group.is_some_and(|g| caught_groups.contains(&g)))) {
                 if !in_group(a) {
                     let b = a.bounds();
                     let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
@@ -11041,6 +11050,16 @@ mod tests {
         assert_eq!(app.selected, vec![b], "Alt+drag lassos");
         lasso(&mut app, &[pos2(80.0, 80.0), pos2(150.0, 80.0), pos2(150.0, 230.0), pos2(80.0, 230.0)], Mods { single: true, add: true, ..PLAIN });
         assert_eq!(app.selected, vec![b], "a loop through a markup leaves it");
+        // A U whose arms take in both ends of a line but not its middle.
+        let l = app.add(0, Kind::Line { a: pos2(100.0, 400.0), b: pos2(300.0, 400.0) });
+        let u = [pos2(80.0, 380.0), pos2(120.0, 380.0), pos2(120.0, 450.0), pos2(280.0, 450.0), pos2(280.0, 380.0), pos2(320.0, 380.0), pos2(320.0, 470.0), pos2(80.0, 470.0)];
+        lasso(&mut app, &u, ALT);
+        assert!(app.selected.is_empty(), "the line leaves the U, so it isn't lassoed");
+        let mut o = u;
+        o[2].y = 380.0;
+        o[3].y = 380.0;
+        lasso(&mut app, &o, ALT);
+        assert_eq!(app.selected, vec![l]);
         assert!(matches!(app.drag, Drag::None));
     }
 

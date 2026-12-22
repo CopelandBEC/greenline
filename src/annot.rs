@@ -1042,28 +1042,61 @@ impl Annot {
         })
     }
 
-    /// Whether the markup lies wholly where `within` says: each point of its
-    /// drawn lines and fills, its text, value and picture boxes. A box dragged
-    /// to the right and a lasso select this way.
-    pub fn enclosed(&self, within: impl Fn(Pos2) -> bool) -> bool {
-        let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
-        let mut pts: Vec<Pos2> = Vec::new();
-        pts.extend(self.text_box().map(corners).into_iter().flatten());
-        pts.extend(self.value_box().map(|(b, _)| corners(b)).into_iter().flatten());
+    /// The markup's drawn lines and fills, its text, value and picture boxes,
+    /// as outlines (closed or not): what box and lasso selection test.
+    fn outlines(&self) -> Vec<(Vec<Pos2>, bool)> {
+        let corners = |r: Rect| (vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], true);
+        let mut out: Vec<(Vec<Pos2>, bool)> = Vec::new();
+        out.extend(self.text_box().map(corners));
+        out.extend(self.value_box().map(|(b, _)| corners(b)));
         for prim in &self.geom().prims {
             match prim {
-                Prim::Stroke { pts: p, .. } | Prim::Fill { pts: p, .. } => pts.extend_from_slice(p),
-                Prim::Image { rect, .. } => pts.extend(corners(*rect)),
+                Prim::Stroke { pts, closed, .. } => out.push((pts.clone(), *closed)),
+                Prim::Fill { pts, .. } => out.push((pts.clone(), true)),
+                Prim::Image { rect, .. } => out.push(corners(*rect)),
                 Prim::Text { .. } | Prim::Segments { .. } => {}
             }
         }
         if let Kind::Highlight { rect } = &self.kind {
-            pts.extend(corners(*rect));
+            out.push(corners(*rect));
         }
-        if pts.is_empty() {
-            pts.extend(corners(self.bounds()));
+        if out.iter().all(|(p, _)| p.is_empty()) {
+            out.push(corners(self.bounds()));
         }
-        pts.into_iter().all(within)
+        out
+    }
+
+    /// Whether every point of the markup's outlines is in `r` (a box dragged
+    /// to the right).
+    pub fn enclosed(&self, r: Rect) -> bool {
+        r.contains_rect(self.bounds()) || self.bounds().intersects(r) && self.outlines().iter().all(|(p, _)| p.iter().all(|q| r.contains(*q)))
+    }
+
+    /// Whether the markup lies wholly inside the closed loop `lasso`: each of
+    /// its points inside, and none of its outlines' edges crossing the loop
+    /// (a loop can be concave, so points alone could straddle a notch).
+    pub fn lassoed(&self, lasso: &[Pos2]) -> bool {
+        if lasso.len() < 3 {
+            return false;
+        }
+        let around = Rect::from_points(lasso);
+        if !around.intersects(self.bounds()) {
+            return false;
+        }
+        let outlines = self.outlines();
+        let edges = |pts: &[Pos2], closed: bool| {
+            let n = pts.len();
+            let k = if closed && n > 2 { n } else { n.saturating_sub(1) };
+            (0..k).map(move |i| (pts[i], pts[(i + 1) % n])).collect::<Vec<_>>()
+        };
+        let loop_edges = edges(lasso, true);
+        outlines.iter().all(|(pts, closed)| {
+            pts.iter().all(|q| around.contains(*q) && inside(lasso, *q))
+                && edges(pts, *closed).iter().all(|&(a, b)| {
+                    let e = Rect::from_two_pos(a, b);
+                    loop_edges.iter().all(|&(c, d)| !e.intersects(Rect::from_two_pos(c, d)) || !segments_cross(a, b, c, d))
+                })
+        })
     }
 
     pub fn prims(&self) -> Vec<Prim> {
@@ -1383,6 +1416,14 @@ pub fn centroid(pts: &[Pos2]) -> Pos2 {
     }
     let c = pos2((cx / (3.0 * a)) as f32, (cy / (3.0 * a)) as f32);
     if inside(pts, c) { c } else { bounds.center() }
+}
+
+/// Whether segments a–b and c–d cross (properly, not merely touching).
+fn segments_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
+    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x;
+    let (d1, d2) = (side(c, d, a), side(c, d, b));
+    let (d3, d4) = (side(a, b, c), side(a, b, d));
+    (d1 > 0.0) != (d2 > 0.0) && d1 != 0.0 && d2 != 0.0 && (d3 > 0.0) != (d4 > 0.0) && d3 != 0.0 && d4 != 0.0
 }
 
 /// Even-odd point-in-polygon test.
