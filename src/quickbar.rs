@@ -37,6 +37,7 @@ pub enum Action {
     Ungroup,
     InsertPage,
     DuplicatePage,
+    ExtractPages,
     DeletePage,
     RotateClockwise,
     RotateCounterclockwise,
@@ -69,7 +70,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 58] = [
+    pub const ALL: [Action; 59] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -110,6 +111,7 @@ impl Action {
         Action::Delete,
         Action::InsertPage,
         Action::DuplicatePage,
+        Action::ExtractPages,
         Action::DeletePage,
         Action::RotateClockwise,
         Action::RotateCounterclockwise,
@@ -163,6 +165,7 @@ impl Action {
             Action::Ungroup => "Ungroup (Ctrl+Shift+G)",
             Action::InsertPage => "Insert a blank page after this one",
             Action::DuplicatePage => "Duplicate this page with its markups",
+            Action::ExtractPages => "Extract this page: save it as a PDF of its own, with its markups",
             Action::DeletePage => "Delete this page",
             Action::RotateClockwise => "Rotate this page 90° clockwise",
             Action::RotateCounterclockwise => "Rotate this page 90° counterclockwise",
@@ -227,6 +230,7 @@ impl Action {
             Action::Ungroup => "✂",
             Action::InsertPage => "➕",
             Action::DuplicatePage => "📄",
+            Action::ExtractPages => "📤",
             Action::DeletePage => "🗑",
             Action::RotateClockwise => "↻",
             Action::RotateCounterclockwise => "↺",
@@ -268,6 +272,7 @@ impl Action {
             Action::Flatten => "Flatten",
             Action::InsertPage => "Insert page",
             Action::DuplicatePage => "Duplicate page",
+            Action::ExtractPages => "Extract page",
             Action::DeletePage => "Delete page",
             Action::RotateClockwise => "Rotate page right",
             Action::RotateCounterclockwise => "Rotate page left",
@@ -364,7 +369,7 @@ impl Action {
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
             Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
-            InsertPage | DuplicatePage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
+            InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
         }
     }
@@ -401,6 +406,7 @@ impl Action {
             FitBox => "shrink tight size note text box callout",
             Delete => "remove erase markups",
             DuplicatePage => "page sheet copy clone repeat",
+            ExtractPages => "page sheet save split pull out separate export",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
             Split => "side by side compare two",
             Overview => "all pages grid",

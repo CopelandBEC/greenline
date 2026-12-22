@@ -2495,6 +2495,41 @@ pub(crate) mod tests {
     /// (a page inserted from it) are left alone. Exporting it again writes its
     /// markups once; a flattened export, and a smaller copy with its pages
     /// arranged, carry none.
+    /// Extracting pages (the app's page menu): an editable export of an
+    /// arrangement of just those pages, whose markups and scales come back.
+    #[test]
+    fn extracted_pages_carry_their_markups_and_scales() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for h in [600.0, 700.0, 800.0] {
+            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(h))).unwrap();
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        // Pages 3 then 2, the 3rd turned.
+        let all = crate::pages::Layout::identity(3);
+        let mut third = all.pages[2].clone();
+        third.rotate = 90;
+        let l = crate::pages::Layout { source: 3, pages: vec![third, all.pages[1].clone()] };
+        let rect = Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0));
+        let annots = [annot(0, Kind::Rect { rect }), annot(1, Kind::Rect { rect: rect.translate(vec2(0.0, 100.0)) })];
+        let scales = vec![crate::measure::Scale::from_ratio(1, None, 48.0, "1/4\" = 1'-0\"")];
+        export(pdfium, &f("src.pdf"), Some(&l), &f("out.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        let sizes = page_sizes(&doc).unwrap();
+        assert_eq!(sizes, [vec2(800.0, 400.0), vec2(400.0, 700.0)], "just those pages, in that order, turned as shown");
+        drop(doc);
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
+        assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [0, 1]);
+        assert!(c.annots.iter().zip(&annots).all(|(a, b)| (a.bounds().center() - b.bounds().center()).length() < 0.01));
+        assert_eq!(c.scales, scales);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn editable_export_carries_its_markups() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
