@@ -2488,6 +2488,136 @@ pub(crate) mod tests {
         assert!(content.windows(6).any(|w| w == b"100 Tz"), "the reset reads back through the lock");
     }
 
+    /// Extracting pages (the app's page menu): an editable export of an
+    /// arrangement of just those pages, whose markups and scales come back.
+    #[test]
+    fn extracted_pages_carry_their_markups_and_scales() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        for h in [600.0, 700.0, 800.0] {
+            doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(h))).unwrap();
+        }
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        // Pages 3 then 2, the 3rd turned.
+        let all = crate::pages::Layout::identity(3);
+        let mut third = all.pages[2].clone();
+        third.rotate = 90;
+        let l = crate::pages::Layout { source: 3, pages: vec![third, all.pages[1].clone()] };
+        let rect = Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0));
+        let annots = [annot(0, Kind::Rect { rect }), annot(1, Kind::Rect { rect: rect.translate(vec2(0.0, 100.0)) })];
+        let scales = vec![crate::measure::Scale::from_ratio(1, None, 48.0, "1/4\" = 1'-0\"")];
+        export(pdfium, &f("src.pdf"), Some(&l), &f("out.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &scales).unwrap();
+        let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        let sizes = page_sizes(&doc).unwrap();
+        assert_eq!(sizes, [vec2(800.0, 400.0), vec2(400.0, 700.0)], "just those pages, in that order, turned as shown");
+        drop(doc);
+        let c = crate::pages::carried(pdfium, &crate::pages::Held::open(&f("out.pdf")).unwrap()).expect("carried markups");
+        assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [0, 1]);
+        assert!(c.annots.iter().zip(&annots).all(|(a, b)| (a.bounds().center() - b.bounds().center()).length() < 0.01));
+        assert_eq!(c.scales, scales);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Pages left out of an export (an extract, or pages deleted) take their
+    /// form fields, values and all, and their bookmarks with them: PDFium left them in.
+    #[test]
+    fn pages_left_out_take_their_fields_and_bookmarks_along() {
+        use lopdf::{dictionary, Object};
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let (mut kids, mut fields, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        let outlines = doc.new_object_id();
+        for (i, (name, value)) in [("Owner", "secret-a"), ("Sheet", "kept-b")].into_iter().enumerate() {
+            let page = doc.new_object_id();
+            let field = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "T" => Object::string_literal(name), "V" => Object::string_literal(value), "Rect" => vec![50.into(), 50.into(), 200.into(), 70.into()], "P" => page });
+            doc.objects.insert(page, Object::Dictionary(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 600.into()], "Annots" => vec![field.into()] }));
+            kids.push(Object::Reference(page));
+            fields.push(Object::Reference(field));
+            // The first by a named destination (as Word and CAD exports write them), the second directly.
+            let dest = if i == 0 { Object::string_literal("sheet-1") } else { Object::Array(vec![page.into(), "Fit".into()]) };
+            marks.push(doc.add_object(dictionary! { "Title" => Object::string_literal(format!("Sheet {}", i + 1)), "Parent" => outlines, "Dest" => dest }));
+        }
+        let first_page = kids[0].as_reference().unwrap();
+        let names = dictionary! { "Dests" => dictionary! { "Names" => vec![Object::string_literal("sheet-1"), dictionary! { "D" => vec![first_page.into(), "Fit".into()] }.into()] } };
+        doc.get_dictionary_mut(marks[0]).unwrap().set("Next", marks[1]);
+        doc.get_dictionary_mut(marks[1]).unwrap().set("Prev", marks[0]);
+        doc.objects.insert(outlines, Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => marks[0], "Last" => marks[1], "Count" => 2 }));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids.clone(), "Count" => 2 }));
+        // A field with a widget on each page, its /Kids an array of its own: it stays, with the second page's widget.
+        let job = doc.new_object_id();
+        let widgets: Vec<Object> = kids.iter().map(|p| doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "Parent" => job, "Rect" => vec![50.into(), 100.into(), 200.into(), 120.into()], "P" => p.clone() }).into()).collect();
+        for (p, w) in kids.iter().zip(&widgets) {
+            let page = doc.get_dictionary_mut(p.as_reference().unwrap()).unwrap();
+            let mut annots = page.get(b"Annots").unwrap().as_array().unwrap().clone();
+            annots.push(w.clone());
+            page.set("Annots", annots);
+        }
+        let job_kids = doc.add_object(Object::Array(widgets));
+        doc.objects.insert(job, Object::Dictionary(dictionary! { "FT" => "Tx", "T" => Object::string_literal("Job"), "V" => Object::string_literal("job-value"), "Kids" => job_kids }));
+        fields.push(job.into());
+        // The first field in the calculation order too.
+        let co = vec![fields[0].clone(), fields[1].clone()];
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines, "Names" => names, "AcroForm" => dictionary! { "Fields" => fields, "CO" => co } });
+        doc.trailer.set("Root", root);
+        let id = Object::String(b"greenline-prune-test".to_vec(), lopdf::StringFormat::Hexadecimal);
+        doc.trailer.set("ID", vec![id.clone(), id]);
+        doc.save(f("form.pdf")).unwrap();
+        // And locked (an owner password, as issued sets often are).
+        let mut lo = lopdf::Document::load(f("form.pdf")).unwrap();
+        let filter: std::sync::Arc<dyn lopdf::encryption::crypt_filters::CryptFilter> = std::sync::Arc::new(lopdf::encryption::crypt_filters::Aes128CryptFilter);
+        let version = lopdf::EncryptionVersion::V4 {
+            document: &lo,
+            encrypt_metadata: true,
+            crypt_filters: std::collections::BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner",
+            user_password: "",
+            permissions: lopdf::Permissions::PRINTABLE,
+        };
+        let state = lopdf::EncryptionState::try_from(version).unwrap();
+        lo.encrypt(&state).unwrap();
+        lo.save(f("locked.pdf")).unwrap();
+
+        // Just the second page.
+        let l = crate::pages::Layout { source: 2, pages: vec![crate::pages::Layout::identity(2).pages[1].clone()] };
+        for (src, locked) in [("form.pdf", false), ("locked.pdf", true)] {
+        export(pdfium, &f(src), Some(&l), &f("out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let bytes = std::fs::read(f("out.pdf")).unwrap();
+        let out = lopdf::Document::load_mem(&bytes).unwrap();
+        assert_eq!(out.was_encrypted(), locked, "locked as it was");
+        let mut texts = Vec::new();
+        for o in out.objects.values() {
+            if let Ok(d) = o.as_dict() {
+                for (_, v) in d.iter() {
+                    if let Ok(t) = lopdf::decode_text_string(v) {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        assert!(!texts.iter().any(|t| t == "secret-a" || t == "Owner" || t == "Sheet 1"), "nothing of the page left out: {texts:?}");
+        assert!(texts.iter().any(|t| t == "kept-b") && texts.iter().any(|t| t == "Sheet 2"), "the page kept keeps its field and bookmark: {texts:?}");
+        let fields = crate::forms::read(&bytes).unwrap();
+        let mut names: Vec<&str> = fields.iter().map(|x| x.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Job", "Sheet"], "a field with a widget on a kept page stays");
+        assert!(fields.iter().any(|x| x.name == "Job" && x.value == "job-value" && x.widgets.len() == 1));
+        assert_eq!(pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap().pages().len(), 1, "PDFium reads it");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// An editable export opened again gives its markups back: from the file
     /// alone (`carry`), where its stamps are now (moved, deleted, turned with
     /// their page or copied with it in another app), numbered afresh, with

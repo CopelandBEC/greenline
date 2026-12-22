@@ -66,6 +66,9 @@ enum Pick {
     PatternDir,
     /// A PDF to insert pages from.
     InsertPages(Anchor),
+    /// Save-as for these pages of this source PDF, on their own: their
+    /// indices then and the pages themselves, found again when it's answered.
+    Extract(PathBuf, Vec<usize>, Vec<crate::pages::PageRef>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -394,6 +397,8 @@ enum PageOp {
     Duplicate(Vec<usize>),
     /// Turn the pages clockwise by this many degrees (90, 180, -90).
     Rotate(Vec<usize>, i32),
+    /// Save the pages as a PDF of their own, with their markups.
+    Extract(Vec<usize>),
 }
 
 /// The window for picking which pages of another PDF to insert.
@@ -1753,6 +1758,42 @@ impl App {
         true
     }
 
+    /// Asks where to save the pages (as shown) as a PDF of their own.
+    fn extract(&mut self, pages: &[usize]) {
+        self.commit_edit();
+        let Some(src) = self.path.clone() else { return };
+        let mut pages: Vec<usize> = pages.iter().copied().filter(|&p| p < self.pages.len()).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        if !pages.is_empty() {
+            let now = self.layout_now();
+            let refs = pages.iter().filter_map(|&p| now.pages.get(p).cloned()).collect();
+            self.ask = Some(Pick::Extract(src, pages, refs));
+        }
+    }
+
+    /// Writes the pages (as shown: in this order, turned as they are, filled
+    /// in) to `out` on their own, as an editable export of them: their
+    /// markups and scales come along, as annotations Revu can edit and that
+    /// Greenline takes back in. The original is untouched.
+    fn extract_to(&mut self, pages: &[usize], out: PathBuf) {
+        if !self.may_write(&out) {
+            return;
+        }
+        let (Some(w), Some(src)) = (&self.worker, &self.path) else { return };
+        let (layout, annots, scales) = extracted(&self.layout_now(), &self.annots, &self.scales, pages);
+        if layout.pages.is_empty() {
+            return;
+        }
+        let annots: Vec<Annot> = annots.into_iter().filter(|a| a.text_size().is_none() || !text_of(a).trim().is_empty()).collect();
+        let author = if self.prefs.author.trim().is_empty() { default_author() } else { self.prefs.author.trim().to_string() };
+        let lines = crate::annot::burned_with_erasure(&annots).len();
+        self.export_note = (lines > 0).then(|| format!("{} fixed in the page (moving one in another program would leave the drawing hidden where it was)", if lines == 1 { "The break line is".to_string() } else { format!("{lines} break lines are") }));
+        w.send(Req::Export { src: src.clone(), layout: Some(layout), fields: self.fields.clone(), out, annots, mode: ExportMode::Editable, author, scales });
+        self.status = "Extracting pages…".into();
+        self.status_until = f64::INFINITY;
+    }
+
     /// Writes `<name>_smaller.pdf` beside the original: its big scans and photos
     /// brought down and recompressed, its pages in the order shown (markups
     /// aren't part of it; export them as usual).
@@ -1936,13 +1977,20 @@ impl App {
             }
             Pick::PatternDir | Pick::TemplateDir => d,
             Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
+            Pick::Extract(src, pages, _) => {
+                let d = d.add_filter("PDF", &["pdf"]).set_file_name(extract_name(src, pages).file_name().unwrap().to_string_lossy());
+                match src.parent() {
+                    Some(dir) => d.set_directory(dir),
+                    None => d,
+                }
+            }
         };
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let paths = match pick {
                 Pick::Open => d.pick_file().into_iter().collect(),
-                Pick::Export(..) => d.save_file().into_iter().collect(),
+                Pick::Export(..) | Pick::Extract(..) => d.save_file().into_iter().collect(),
                 Pick::Images(_) | Pick::Patterns => d.pick_files().unwrap_or_default(),
                 Pick::Picture => d.pick_file().into_iter().collect(),
                 Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
@@ -1974,6 +2022,21 @@ impl App {
             Pick::Export(mode, src) => {
                 if let Some(out) = paths.into_iter().next().filter(|_| self.path.as_ref() == Some(&src)) {
                     self.export_to(mode, out);
+                }
+            }
+            Pick::Extract(src, _, refs) => {
+                if let Some(out) = paths.into_iter().next().filter(|_| self.path.as_ref() == Some(&src)) {
+                    // Where those pages are now (moved, or some deleted, while the dialog was up).
+                    let now = self.layout_now();
+                    let found: Option<Vec<usize>> = refs.iter().map(|r| now.pages.iter().position(|p| p.id == r.id && p.src == r.src)).collect();
+                    match found {
+                        Some(mut pages) => {
+                            pages.sort_unstable();
+                            pages.dedup();
+                            self.extract_to(&pages, out);
+                        }
+                        None => self.toast("The pages changed while choosing where to save: extract them again".into()),
+                    }
                 }
             }
             Pick::Images(kind) => {
@@ -6793,6 +6856,7 @@ impl App {
             Action::ExportEditable => self.path.is_some(),
             Action::InsertPage | Action::DuplicatePage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
             Action::DeletePage => pages && self.pages.len() > 1,
+            Action::ExtractPages => doc && self.path.is_some(),
             Action::Export => self.path.is_some(),
             Action::Stamps => true,
             _ => doc,
@@ -6831,6 +6895,10 @@ impl App {
             Action::DuplicatePage => {
                 let pages = self.action_pages();
                 self.duplicate_pages(&pages);
+            }
+            Action::ExtractPages => {
+                let pages = self.action_pages();
+                self.extract(&pages);
             }
             Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => {
                 let deg = match a {
@@ -9034,6 +9102,10 @@ impl App {
         if ui.button(label).on_hover_text("Copies after it, with its markups").clicked() {
             op = Some(PageOp::Duplicate(pages.clone()));
         }
+        let label = if pages.len() == 1 { "Extract page…".to_string() } else { format!("Extract {} pages…", pages.len()) };
+        if ui.button(label).on_hover_text("Saves a PDF of just these pages, with their markups (editable in Revu)").clicked() {
+            op = Some(PageOp::Extract(pages.clone()));
+        }
         ui.separator();
         for (deg, name) in [(90, "Rotate 90° clockwise"), (180, "Rotate 180°"), (-90, "Rotate 90° counterclockwise")] {
             let name = if pages.len() == 1 { name.to_string() } else { format!("{name} ({} pages)", pages.len()) };
@@ -9062,6 +9134,7 @@ impl App {
             Some(PageOp::Delete(pages)) => self.delete_pages(&pages),
             Some(PageOp::Duplicate(pages)) => self.duplicate_pages(&pages),
             Some(PageOp::Rotate(pages, deg)) => self.rotate_pages(&pages, deg),
+            Some(PageOp::Extract(pages)) => self.extract(&pages),
             None => {}
         }
     }
@@ -10578,14 +10651,38 @@ fn paint_swatch(p: &Painter, r: Rect, fill: Option<Fill>) {
     }
 }
 
-/// Default name on editable-export comments when none is set in Shortcuts:
-/// $GREENLINE_AUTHOR, else the account's full name (Linux /etc/passwd), else the login name.
+/// The arrangement of just `pages` (indices into `layout`, ascending), and
+/// the markups and scales on them, renumbered to their places there.
+fn extracted(layout: &Layout, annots: &[Annot], scales: &[Scale], pages: &[usize]) -> (Layout, Vec<Annot>, Vec<Scale>) {
+    let at = |p: usize| pages.iter().position(|&q| q == p);
+    let kept = Layout { source: layout.source, pages: pages.iter().filter_map(|&p| layout.pages.get(p).cloned()).collect() };
+    let annots = annots.iter().filter_map(|a| at(a.page).map(|page| Annot { page, ..a.clone() })).collect();
+    let scales = scales.iter().filter_map(|s| at(s.page).map(|page| Scale { page, ..s.clone() })).collect();
+    (kept, annots, scales)
+}
+
+/// `<name>_page 3.pdf`, `<name>_pages 3-5.pdf` or `<name>_pages 2, 4.pdf` beside the original.
+fn extract_name(src: &std::path::Path, pages: &[usize]) -> PathBuf {
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
+    let run = pages.windows(2).all(|w| w[1] == w[0] + 1);
+    let which = match pages {
+        [] => String::new(),
+        [p] => format!("page {}", p + 1),
+        [a, .., b] if run => format!("pages {}-{}", a + 1, b + 1),
+        _ if pages.len() <= 4 => format!("pages {}", pages.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ")),
+        _ => format!("{} pages", pages.len()),
+    };
+    src.with_file_name(format!("{stem}_{which}.pdf"))
+}
+
 fn default_export(src: &std::path::Path, mode: ExportMode) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
     let suffix = if mode == ExportMode::Editable { "_markup_editable" } else { "_markup" };
     src.with_file_name(format!("{stem}{suffix}.pdf"))
 }
 
+/// Default name on editable-export comments when none is set in Shortcuts:
+/// $GREENLINE_AUTHOR, else the account's full name (Linux /etc/passwd), else the login name.
 fn default_author() -> String {
     if let Ok(a) = std::env::var("GREENLINE_AUTHOR") {
         return a;
@@ -11150,6 +11247,37 @@ mod tests {
         assert_eq!(app.pages.len(), 5);
         assert_eq!((&l.pages[3].src, &l.pages[4].src), (&l.pages[0].src, &l.pages[2].src));
         assert_eq!(on(&app, 4).len(), 1);
+    }
+
+    #[test]
+    fn extracting_pages_takes_them_as_shown_with_their_markups_and_scales() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0), vec2(800.0, 600.0), vec2(600.0, 800.0)]);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        app.rotate_pages(&[2], 90);
+        app.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 40.0)) });
+        let b = app.add(2, Kind::Text { pos: pos2(100.0, 100.0), box_w: 80.0, text: "Repair".into(), size: 12.0 });
+        app.scales.push(Scale::from_ratio(2, None, 48.0, "1/4\" = 1'-0\""));
+        app.scales.push(Scale::from_ratio(0, None, 96.0, "1/8\" = 1'-0\""));
+        // The menu asks where to save, pages in order.
+        app.page_op = Some(PageOp::Extract(vec![2, 1, 2]));
+        app.page_op();
+        assert!(matches!(&app.ask, Some(Pick::Extract(src, pages, _)) if src == &PathBuf::from("/nowhere/set.pdf") && pages == &[1, 2]));
+        // From the command finder: the page in view.
+        app.ask = None;
+        app.run_action(Action::ExtractPages);
+        assert!(matches!(&app.ask, Some(Pick::Extract(_, pages, _)) if pages.len() == 1));
+        let (l, annots, scales) = extracted(&app.layout_now(), &app.annots, &app.scales, &[1, 2]);
+        let all = app.layout_now();
+        assert_eq!(l.pages, all.pages[1..].to_vec(), "the pages as shown, turned as they are");
+        assert_eq!(l.pages[1].rotate, 90);
+        assert_eq!(annots.iter().map(|a| (a.id, a.page)).collect::<Vec<_>>(), [(b, 1)]);
+        assert_eq!(scales.iter().map(|s| (s.page, s.label.as_str())).collect::<Vec<_>>(), [(1, "1/4\" = 1'-0\"")]);
+        assert_eq!(app.annots.len(), 2, "nothing changes here");
+        let src = std::path::Path::new("/d/set.pdf");
+        assert_eq!(extract_name(src, &[2]), PathBuf::from("/d/set_page 3.pdf"));
+        assert_eq!(extract_name(src, &[1, 2, 3]), PathBuf::from("/d/set_pages 2-4.pdf"));
+        assert_eq!(extract_name(src, &[0, 4]), PathBuf::from("/d/set_pages 1, 5.pdf"));
+        assert_eq!(extract_name(src, &[0, 2, 4, 6, 8]), PathBuf::from("/d/set_5 pages.pdf"));
     }
 
     fn measures(app: &App) -> Vec<(Vec<Pos2>, bool, String)> {

@@ -116,7 +116,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Pages and views",
         intro: &[
-            "Drag a thumbnail (in the sidebar or the overview) to move its page. Right-click one to insert pages (blank, or from another PDF), duplicate it with its markups, rotate or delete it, or open it in a new tab or the other side of a split screen.",
+            "Drag a thumbnail (in the sidebar or the overview) to move its page. Right-click one to insert pages (blank, or from another PDF), duplicate it with its markups, extract it to a PDF of its own, rotate or delete it, or open it in a new tab or the other side of a split screen.",
             "Moving or deleting pages never touches the PDF: it's how Greenline shows and exports it.",
         ],
         rows: &[
