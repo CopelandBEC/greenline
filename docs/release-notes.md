@@ -1,19 +1,17 @@
-Greenline 2.3.1 — fast PDF markup for drawing, spec and deck review.
+Greenline 2.4.0-rc.1 — fast PDF markup for drawing, spec and deck review.
 
-**Install (Windows 10/11, 64-bit):** download `Greenline-2.3.1-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
+This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the current stable release.
 
-**New in 2.3.1**
-- **Code-signed for Windows.** The installer, Greenline itself, the command line and the PDF engine are signed by Copeland Building Envelope Consulting, Inc. Windows 11's Smart App Control should let it run, and the "Windows protected your PC" warning goes away once Microsoft has seen enough downloads of the new version. In the setup file's Properties, the Digital Signatures tab shows our name.
-- **Duplicate a page with its markups**: right-click a page thumbnail ▸ Duplicate page (or find "Duplicate page" with `Ctrl+K`, or put it on the tool panel). The copy goes right after the page, turned the same way, with copies of its markups and scales. With pages picked in the overview, all of them are copied, after the last picked page. One undo step.
-- **Size a note from any side or corner**: text boxes and callouts have handles on all four sides and corners, with resize cursors.
-- **Fit box to text** (`Alt+Z`, also in the text-size menu and `Ctrl+K`): the selected notes' boxes are drawn tight around their text (as narrow as the longest line, as tall as the text).
+**Install (Windows 10/11, 64-bit):** download `Greenline-2.4.0-rc.1-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 
-**Better round trips with Bluebeam Revu**
-- **Drawing scales stay on a sheet you've stamped or signed in Revu.** Flattening a stamp or signature onto a page used to make Greenline lose that page's scales when the file came back, so its measurements showed "no scale". A page that's still where it was, the same size and still has its Greenline markups now keeps its scales. (A page drawn on in Revu with none of its Greenline markups left can't be told for sure, so it still loses them.)
-- **Hatches keep their direction** when the shape is edited in Revu. A diagonal hatch used to flip the other way.
-- **Measurements use ' and "**: Revu now gets feet and inches as `'` and `"`, so it should show 1'-11 1/8" rather than "1 ft 11 1/8 in".
-- Markups in editable exports now carry the date they were made, shown in Revu's and Acrobat's comment lists.
-- Security and library updates (file dialogs, PDF engine bindings and others).
+**New in 2.4.0**
+- **Lasso select**: with Select, hold `Alt` and drag on an empty part of the page to draw a loop. The markups wholly inside it are selected (`Ctrl` or `Shift` adds to the selection).
+- **Box select by direction**, as in CAD and Revu: drag a box to the right to select only the markups wholly inside it, or to the left (drawn dashed) to select every markup it touches. Both show what they'll catch before you let go. *Change:* a box dragged to the right used to take anything it crossed. Match format (`Q`) boxes follow the same rule.
+- **Extract pages**: right-click a page thumbnail ▸ Extract page… (or pick pages in the overview, or find "Extract page" with `Ctrl+K`) saves just those pages as a new PDF, with their markups still editable and their scales kept.
+- **Bring forward / Send backward one layer** are now in `Ctrl+K` and can go on the tool panel (keys `Ctrl+]` and `Ctrl+[`, as before).
+
+**Fixes**
+- **Pages left out of a file no longer leave anything behind.** A file saved without some of its pages (an extract, an export after deleting pages, or a smaller copy) used to keep those pages' form-field entries and bookmarks hidden inside it. They're now removed, and a password-protected PDF stays protected.
 
 **Known limitations**
 - Line types with symbols (fence, insulation and the like) look as Greenline drew them, but editing such a line in Revu redraws it as a plain line. Dashed and dotted line types carry over.
