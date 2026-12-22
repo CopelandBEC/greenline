@@ -1042,6 +1042,30 @@ impl Annot {
         })
     }
 
+    /// Whether the markup lies wholly where `within` says: each point of its
+    /// drawn lines and fills, its text, value and picture boxes. A box dragged
+    /// to the right and a lasso select this way.
+    pub fn enclosed(&self, within: impl Fn(Pos2) -> bool) -> bool {
+        let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+        let mut pts: Vec<Pos2> = Vec::new();
+        pts.extend(self.text_box().map(corners).into_iter().flatten());
+        pts.extend(self.value_box().map(|(b, _)| corners(b)).into_iter().flatten());
+        for prim in &self.geom().prims {
+            match prim {
+                Prim::Stroke { pts: p, .. } | Prim::Fill { pts: p, .. } => pts.extend_from_slice(p),
+                Prim::Image { rect, .. } => pts.extend(corners(*rect)),
+                Prim::Text { .. } | Prim::Segments { .. } => {}
+            }
+        }
+        if let Kind::Highlight { rect } = &self.kind {
+            pts.extend(corners(*rect));
+        }
+        if pts.is_empty() {
+            pts.extend(corners(self.bounds()));
+        }
+        pts.into_iter().all(within)
+    }
+
     pub fn prims(&self) -> Vec<Prim> {
         if self.style.erase {
             return match &self.kind {

@@ -71,7 +71,8 @@ pub const SECTIONS: &[Section] = &[
         ],
         rows: &[
             row(&["Ctrl+click", "Shift+click"], "Add to or take from the selection (in the markup list too)"),
-            row(&["Drag on the page"], "Select every markup the box crosses (Ctrl or Shift adds)"),
+            row(&["Drag right", "Drag left"], "Box select: the markups wholly inside / every markup the box touches (Ctrl or Shift adds)"),
+            row(&["Alt+drag"], "Lasso: draw a loop round the markups to select"),
             row(&["Ctrl+A"], "Select all on the page"),
             row(&["Del", "Ctrl+D"], "Delete / duplicate"),
             row(&["Ctrl+C", "Ctrl+X", "Ctrl+V"], "Copy / cut / paste, where the pointer is (into another tab too). Text or a picture copied from another program pastes as a note or an image"),

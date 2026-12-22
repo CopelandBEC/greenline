@@ -209,8 +209,12 @@ enum Drag {
     /// `start`: where it began (Shift keeps the move straight from there); `last`: where the markups were last moved to.
     Move { page: usize, ids: Vec<u64>, start: Pos2, last: Pos2, before: Vec<Annot>, moved: bool },
     Handle { id: u64, handle: Handle, before: Vec<Annot> },
-    /// Rubber-band selection; adds whatever it crosses on release.
+    /// Rubber-band selection, added on release: dragged to the right, what
+    /// it wholly takes in; to the left, whatever it crosses (`crossing`).
     Marquee { page: usize, start: Pos2, cur: Pos2 },
+    /// Alt+drag on empty space with Select: a freehand loop that adds what it
+    /// wholly takes in.
+    Lasso { page: usize, pts: Vec<Pos2> },
     /// Sizing a stamp being placed (see `App::placing`).
     Place { page: usize, start: Pos2, cur: Pos2 },
     /// Swallow the rest of a gesture (e.g. the click that committed a text edit).
@@ -223,6 +227,23 @@ enum Place {
     Image { image: String, name: String, aspect: f32, width: f32 },
     /// The panel's date text.
     Date,
+}
+
+/// A box dragged leftwards catches what it touches; rightwards, only what it
+/// wholly takes in (as in CAD and Revu).
+fn crossing(start: Pos2, cur: Pos2) -> bool {
+    cur.x < start.x
+}
+
+/// Whether the box from `start` to `cur` catches `a`.
+fn boxed(a: &Annot, start: Pos2, cur: Pos2) -> bool {
+    let r = Rect::from_two_pos(start, cur);
+    if crossing(start, cur) { a.touches(r) } else { a.bounds().intersects(r) && a.enclosed(|p| r.contains(p)) }
+}
+
+/// Whether the lasso through `pts` takes in all of `a`.
+fn lassoed(a: &Annot, pts: &[Pos2]) -> bool {
+    pts.len() > 2 && a.enclosed(|p| crate::annot::inside(pts, p))
 }
 
 /// Selection modifiers for a click or drag.
@@ -5387,7 +5408,11 @@ impl App {
                     if !mods.add {
                         self.selected.clear();
                     }
-                    Drag::Marquee { page, start: p, cur: p }
+                    if mods.single {
+                        Drag::Lasso { page, pts: vec![p] }
+                    } else {
+                        Drag::Marquee { page, start: p, cur: p }
+                    }
                 }
             }
             Tool::Pen => Drag::Pen { page, pts: vec![p] },
@@ -5432,7 +5457,7 @@ impl App {
 
     fn update_drag(&mut self, screen: Pos2, delta: Vec2) {
         let page = match &self.drag {
-            Drag::Create { page, .. } | Drag::Pen { page, .. } | Drag::Move { page, .. } | Drag::Marquee { page, .. } | Drag::Place { page, .. } => {
+            Drag::Create { page, .. } | Drag::Pen { page, .. } | Drag::Move { page, .. } | Drag::Marquee { page, .. } | Drag::Lasso { page, .. } | Drag::Place { page, .. } => {
                 Some(*page)
             }
             Drag::Handle { id, .. } => self.find(*id).map(|a| a.page),
@@ -5443,7 +5468,7 @@ impl App {
         match &mut self.drag {
             Drag::Pan => self.offset -= delta / self.zoom,
             Drag::Create { cur, .. } | Drag::Marquee { cur, .. } | Drag::Place { cur, .. } => *cur = p,
-            Drag::Pen { pts, .. } => {
+            Drag::Pen { pts, .. } | Drag::Lasso { pts, .. } => {
                 if pts.last().is_none_or(|l| (*l - p).length() >= min_step) {
                     pts.push(p);
                 }
@@ -5514,13 +5539,17 @@ impl App {
                 }
             }
             Drag::Marquee { page, start, cur } => {
-                let r = Rect::from_two_pos(start, cur);
-                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && a.touches(r)).map(|a| a.id).collect();
+                let hits: Vec<u64> = self.annots.iter().filter(|a| a.page == page && !a.style.flat && boxed(a, start, cur)).map(|a| a.id).collect();
                 if self.matching.is_some() {
                     self.give_format(&hits);
                     return;
                 }
                 for id in hits {
+                    self.select_more(self.with_group(id, false));
+                }
+            }
+            Drag::Lasso { page, pts } => {
+                for id in self.annots.iter().filter(|a| a.page == page && !a.style.flat && lassoed(a, &pts)).map(|a| a.id).collect::<Vec<_>>() {
                     self.select_more(self.with_group(id, false));
                 }
             }
@@ -7550,7 +7579,18 @@ impl App {
                 }
                 Drag::Marquee { page, start, cur } if *page == i => {
                     let r = Rect::from_two_pos(self.page_to_screen(i, *start), self.page_to_screen(i, *cur));
-                    pp.rect(r, 0.0, SEL.gamma_multiply(0.12), Stroke::new(1.0, SEL), egui::StrokeKind::Middle);
+                    if crossing(*start, *cur) {
+                        // Dashed: anything it touches.
+                        pp.rect_filled(r, 0.0, SEL.gamma_multiply(0.06));
+                        let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                        pp.extend(Shape::dashed_line(&pts, Stroke::new(1.0, SEL), 5.0, 3.0));
+                    } else {
+                        pp.rect(r, 0.0, SEL.gamma_multiply(0.12), Stroke::new(1.0, SEL), egui::StrokeKind::Middle);
+                    }
+                }
+                Drag::Lasso { page, pts } if *page == i && pts.len() > 1 => {
+                    let s: Vec<Pos2> = pts.iter().map(|p| self.page_to_screen(i, *p)).collect();
+                    pp.add(Shape::closed_line(s, Stroke::new(1.0, SEL)));
                 }
                 _ => {}
             }
@@ -7672,9 +7712,10 @@ impl App {
                 }
             }
             // Selection, plus what a marquee in progress would add.
-            let marquee = match drag {
-                Drag::Marquee { page, start, cur } if *page == i => Some(Rect::from_two_pos(*start, *cur)),
-                _ => None,
+            let pending = |a: &Annot| match drag {
+                Drag::Marquee { page, start, cur } if *page == i => boxed(a, *start, *cur),
+                Drag::Lasso { page, pts } if *page == i => lassoed(a, pts),
+                _ => false,
             };
             let sole = self.sole().map(|a| a.id);
             // A wholly selected group: one outline round it, not one round each piece.
@@ -7688,7 +7729,7 @@ impl App {
                 }
             }
             let in_group = |a: &Annot| a.group.is_some_and(|g| groups.get(&(g, a.style.flat)).is_some_and(|e| e.1)) && sole != Some(a.id);
-            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || marquee.is_some_and(|r| a.touches(r)))) {
+            for a in self.annots.iter().filter(|a| a.page == i && (self.selected.contains(&a.id) || (!a.style.flat && pending(a)))) {
                 if !in_group(a) {
                     let b = a.bounds();
                     let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
@@ -8447,7 +8488,7 @@ impl App {
         }
         Some(match self.tool {
             Tool::Select if self.selected.is_empty() && self.form.iter().any(|f| !f.read_only) => "Click a form field to fill it in · Tab goes on to the next",
-            Tool::Select if self.selected.is_empty() => return None,
+            Tool::Select if self.selected.is_empty() => "Drag right to box markups in · drag left to catch what the box touches · Alt+drag to lasso",
             Tool::Select => "Drag to move · handles resize · Ctrl+R rotates · Q matches format · right-click for more",
             Tool::Callout => "Callout: press on what it points at and drag to where the note goes · a click makes a quick note",
             Tool::Text => "Text box: click and type, or drag for its width · Esc or Ctrl+Enter finishes",
@@ -10955,7 +10996,7 @@ mod tests {
         let c = rect(&mut app, 450.0, 600.0);
         drag(&mut app, pos2(50.0, 50.0), pos2(420.0, 420.0), PLAIN);
         assert_eq!(app.selected, vec![a, b]);
-        drag(&mut app, pos2(440.0, 580.0), pos2(470.0, 620.0), ADD);
+        drag(&mut app, pos2(470.0, 620.0), pos2(440.0, 580.0), ADD);
         assert_eq!(app.selected, vec![a, b, c], "modifier marquee adds");
 
         app.selected = vec![a, b];
@@ -10972,6 +11013,35 @@ mod tests {
         assert_eq!(app.annots.iter().map(|x| x.id).collect::<Vec<_>>(), vec![c]);
         app.undo();
         assert_eq!(app.annots.len(), 3, "delete is one undo step");
+    }
+
+    #[test]
+    fn box_direction_and_lasso_choose_what_is_selected() {
+        let mut app = app();
+        let (a, b) = (rect(&mut app, 100.0, 100.0), rect(&mut app, 300.0, 100.0));
+        // a wholly inside, b only partly.
+        drag(&mut app, pos2(50.0, 50.0), pos2(350.0, 250.0), PLAIN);
+        assert_eq!(app.selected, vec![a], "dragged right: only what it takes in");
+        drag(&mut app, pos2(350.0, 250.0), pos2(50.0, 50.0), PLAIN);
+        assert_eq!(app.selected, vec![a, b], "dragged left: whatever it touches");
+        // The empty inside of a rectangle isn't caught by a box crossing it.
+        drag(&mut app, pos2(340.0, 160.0), pos2(320.0, 140.0), PLAIN);
+        assert!(app.selected.is_empty());
+
+        // Lasso: a loop round b alone, then one that cuts through a.
+        let lasso = |app: &mut App, pts: &[Pos2], mods: Mods| {
+            app.begin_drag(pts[0], false, mods);
+            for w in pts.windows(2) {
+                app.update_drag(w[1], w[1] - w[0]);
+            }
+            app.end_drag();
+        };
+        let round_b = [pos2(280.0, 80.0), pos2(420.0, 80.0), pos2(440.0, 160.0), pos2(420.0, 230.0), pos2(280.0, 230.0)];
+        lasso(&mut app, &round_b, ALT);
+        assert_eq!(app.selected, vec![b], "Alt+drag lassos");
+        lasso(&mut app, &[pos2(80.0, 80.0), pos2(150.0, 80.0), pos2(150.0, 230.0), pos2(80.0, 230.0)], Mods { single: true, add: true, ..PLAIN });
+        assert_eq!(app.selected, vec![b], "a loop through a markup leaves it");
+        assert!(matches!(app.drag, Drag::None));
     }
 
     fn seal(app: &mut App, page: usize, x: f32, y: f32) -> u64 {
