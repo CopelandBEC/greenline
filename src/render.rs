@@ -2488,13 +2488,6 @@ pub(crate) mod tests {
         assert!(content.windows(6).any(|w| w == b"100 Tz"), "the reset reads back through the lock");
     }
 
-    /// An editable export opened again gives its markups back: from the file
-    /// alone (`carry`), where its stamps are now (moved, deleted, turned with
-    /// their page or copied with it in another app), numbered afresh, with
-    /// those stamps left out of the page as shown. Stamps from another export
-    /// (a page inserted from it) are left alone. Exporting it again writes its
-    /// markups once; a flattened export, and a smaller copy with its pages
-    /// arranged, carry none.
     /// Extracting pages (the app's page menu): an editable export of an
     /// arrangement of just those pages, whose markups and scales come back.
     #[test]
@@ -2530,6 +2523,66 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Pages left out of an export (an extract, or pages deleted) take their
+    /// form fields, values and all, and their bookmarks with them: PDFium left them in.
+    #[test]
+    fn pages_left_out_take_their_fields_and_bookmarks_along() {
+        use lopdf::{dictionary, Object};
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = lopdf::Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let (mut kids, mut fields, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        let outlines = doc.new_object_id();
+        for (i, (name, value)) in [("Owner", "secret-a"), ("Sheet", "kept-b")].into_iter().enumerate() {
+            let page = doc.new_object_id();
+            let field = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "T" => Object::string_literal(name), "V" => Object::string_literal(value), "Rect" => vec![50.into(), 50.into(), 200.into(), 70.into()], "P" => page });
+            doc.objects.insert(page, Object::Dictionary(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 400.into(), 600.into()], "Annots" => vec![field.into()] }));
+            kids.push(Object::Reference(page));
+            fields.push(Object::Reference(field));
+            marks.push(doc.add_object(dictionary! { "Title" => Object::string_literal(format!("Sheet {}", i + 1)), "Parent" => outlines, "Dest" => vec![page.into(), "Fit".into()] }));
+        }
+        doc.get_dictionary_mut(marks[0]).unwrap().set("Next", marks[1]);
+        doc.get_dictionary_mut(marks[1]).unwrap().set("Prev", marks[0]);
+        doc.objects.insert(outlines, Object::Dictionary(dictionary! { "Type" => "Outlines", "First" => marks[0], "Last" => marks[1], "Count" => 2 }));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => 2 }));
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "Outlines" => outlines, "AcroForm" => dictionary! { "Fields" => fields } });
+        doc.trailer.set("Root", root);
+        doc.save(f("form.pdf")).unwrap();
+
+        // Just the second page.
+        let l = crate::pages::Layout { source: 2, pages: vec![crate::pages::Layout::identity(2).pages[1].clone()] };
+        export(pdfium, &f("form.pdf"), Some(&l), &f("out.pdf"), &[], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let bytes = std::fs::read(f("out.pdf")).unwrap();
+        let out = lopdf::Document::load_mem(&bytes).unwrap();
+        let mut texts = Vec::new();
+        for o in out.objects.values() {
+            if let Ok(d) = o.as_dict() {
+                for (_, v) in d.iter() {
+                    if let Ok(t) = lopdf::decode_text_string(v) {
+                        texts.push(t);
+                    }
+                }
+            }
+        }
+        assert!(!texts.iter().any(|t| t == "secret-a" || t == "Owner" || t == "Sheet 1"), "nothing of the page left out: {texts:?}");
+        assert!(texts.iter().any(|t| t == "kept-b") && texts.iter().any(|t| t == "Sheet 2"), "the page kept keeps its field and bookmark: {texts:?}");
+        let fields = crate::forms::read(&bytes).unwrap();
+        assert_eq!(fields.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Sheet"]);
+        assert_eq!(pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap().pages().len(), 1, "PDFium reads it");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An editable export opened again gives its markups back: from the file
+    /// alone (`carry`), where its stamps are now (moved, deleted, turned with
+    /// their page or copied with it in another app), numbered afresh, with
+    /// those stamps left out of the page as shown. Stamps from another export
+    /// (a page inserted from it) are left alone. Exporting it again writes its
+    /// markups once; a flattened export, and a smaller copy with its pages
+    /// arranged, carry none.
     #[test]
     fn editable_export_carries_its_markups() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());

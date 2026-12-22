@@ -705,7 +705,217 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
         anyhow::bail!("couldn't write {}", out.display());
     }
     flushed?;
+    drop(sink);
+    // Pages of the source left out: their form fields and bookmarks go too,
+    // which PDFium leaves behind (a field's value would still be in the file).
+    let kept: HashSet<usize> = layout.pages.iter().filter_map(|p| match p.src {
+        Src::Source { page } => Some(page),
+        _ => None,
+    }).collect();
+    if (0..n).any(|p| !kept.contains(&p)) {
+        if let Ok(Some(pruned)) = prune_dropped(&std::fs::read(out)?) {
+            std::fs::write(out, pruned)?;
+        }
+    }
     Ok(())
+}
+
+/// `bytes` without the form fields that have no widget on its pages and
+/// the bookmarks to pages it no longer has (a bookmark with some left under it
+/// keeps its title, its destination dropped), every object they held let go.
+/// `None` if there's nothing to take out, or it's encrypted (left as PDFium wrote it).
+fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    use lopdf::{Dictionary, Object, ObjectId};
+    let mut doc = lopdf::Document::load_mem(bytes)?;
+    if doc.trailer.get(b"Encrypt").is_ok() || doc.is_encrypted() {
+        return Ok(None);
+    }
+    let pages: HashSet<ObjectId> = doc.get_pages().into_values().collect();
+    let mut on_pages: HashSet<ObjectId> = HashSet::new();
+    for &p in &pages {
+        let Ok(page) = doc.get_dictionary(p) else { continue };
+        let annots = match page.get(b"Annots") {
+            Ok(Object::Reference(r)) => doc.get_object(*r).and_then(Object::as_array).cloned().unwrap_or_default(),
+            Ok(Object::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        on_pages.extend(annots.iter().filter_map(|o| o.as_reference().ok()));
+    }
+    let mut changed = false;
+
+    // Fields: kept if a widget of theirs (themselves, or among their kids) is on a page.
+    fn keep_field(doc: &mut lopdf::Document, id: ObjectId, on: &HashSet<ObjectId>, changed: &mut bool, depth: usize) -> bool {
+        if on.contains(&id) {
+            return true;
+        }
+        let kids: Vec<ObjectId> = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Kids").ok()).and_then(|k| k.as_array().ok()).map(|a| a.iter().filter_map(|o| o.as_reference().ok()).collect()).unwrap_or_default();
+        if kids.is_empty() || depth > 32 {
+            return false;
+        }
+        let left: Vec<ObjectId> = kids.iter().copied().filter(|&k| keep_field(doc, k, on, changed, depth + 1)).collect();
+        if left.len() != kids.len() {
+            *changed = true;
+            if let Ok(d) = doc.get_dictionary_mut(id) {
+                d.set("Kids", left.iter().map(|&k| Object::Reference(k)).collect::<Vec<_>>());
+            }
+        }
+        !left.is_empty()
+    }
+    let root = doc.trailer.get(b"Root").and_then(Object::as_reference)?;
+    let form = match doc.get_dictionary(root)?.get(b"AcroForm") {
+        Ok(Object::Reference(r)) => Some((Some(*r), doc.get_dictionary(*r)?.clone())),
+        Ok(Object::Dictionary(d)) => Some((None, d.clone())),
+        _ => None,
+    };
+    if let Some((at, mut form)) = form {
+        let fields: Vec<ObjectId> = form.get(b"Fields").ok().and_then(|f| match f {
+            Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_array().ok()).cloned(),
+            Object::Array(a) => Some(a.clone()),
+            _ => None,
+        }).unwrap_or_default().iter().filter_map(|o| o.as_reference().ok()).collect();
+        let left: Vec<ObjectId> = fields.iter().copied().filter(|&f| keep_field(&mut doc, f, &on_pages, &mut changed, 0)).collect();
+        if left.len() != fields.len() {
+            changed = true;
+            form.set("Fields", left.iter().map(|&k| Object::Reference(k)).collect::<Vec<_>>());
+            match at {
+                Some(r) => {
+                    doc.objects.insert(r, Object::Dictionary(form));
+                }
+                None => {
+                    doc.get_dictionary_mut(root)?.set("AcroForm", Object::Dictionary(form));
+                }
+            }
+        }
+    }
+
+    // Bookmarks: those pointing at a page that's gone are taken out.
+    let dead = |doc: &lopdf::Document, d: &Dictionary| -> bool {
+        let dest = d.get(b"Dest").ok().or_else(|| {
+            let a = d.get(b"A").ok()?;
+            let a = match a {
+                Object::Reference(r) => doc.get_dictionary(*r).ok()?,
+                Object::Dictionary(a) => a,
+                _ => return None,
+            };
+            (a.get(b"S").ok()?.as_name().ok()? == b"GoTo").then(|| a.get(b"D").ok()).flatten()
+        });
+        let dest = match dest {
+            Some(Object::Reference(r)) => doc.get_object(*r).ok(),
+            o => o,
+        };
+        match dest.and_then(|o| o.as_array().ok()).and_then(|a| a.first()) {
+            Some(Object::Reference(p)) => !pages.contains(p),
+            _ => false,
+        }
+    };
+    // The items under `parent` that stay, linked afresh; how many are open under it.
+    fn relink(doc: &mut lopdf::Document, parent: ObjectId, dead: &dyn Fn(&lopdf::Document, &Dictionary) -> bool, changed: &mut bool, depth: usize) -> i64 {
+        let mut items = Vec::new();
+        let mut at = doc.get_dictionary(parent).ok().and_then(|d| d.get(b"First").ok()).and_then(|o| o.as_reference().ok());
+        let mut seen = HashSet::new();
+        while let Some(id) = at.filter(|id| seen.insert(*id)) {
+            items.push(id);
+            at = doc.get_dictionary(id).ok().and_then(|d| d.get(b"Next").ok()).and_then(|o| o.as_reference().ok());
+        }
+        let mut kept = Vec::new();
+        let mut open = 0i64;
+        for id in items {
+            let under = if depth < 32 { relink(doc, id, dead, changed, depth + 1) } else { 0 };
+            let Ok(d) = doc.get_dictionary(id) else { continue };
+            let has_kids = d.get(b"First").is_ok();
+            if dead(doc, d) {
+                *changed = true;
+                if !has_kids {
+                    continue;
+                }
+                // Its title kept for what's under it.
+                let d = doc.get_dictionary_mut(id).unwrap();
+                d.remove(b"Dest");
+                d.remove(b"A");
+            }
+            kept.push((id, under));
+        }
+        for (i, (id, _)) in kept.iter().enumerate() {
+            let d = doc.get_dictionary_mut(*id).unwrap();
+            d.set("Parent", Object::Reference(parent));
+            match i.checked_sub(1) {
+                Some(j) => d.set("Prev", Object::Reference(kept[j].0)),
+                None => {
+                    d.remove(b"Prev");
+                }
+            }
+            match kept.get(i + 1) {
+                Some(n) => d.set("Next", Object::Reference(n.0)),
+                None => {
+                    d.remove(b"Next");
+                }
+            }
+            open += 1;
+            let shown = d.get(b"Count").ok().and_then(|c| c.as_i64().ok()).is_some_and(|c| c > 0);
+            if shown {
+                open += kept[i].1;
+            }
+        }
+        if let Ok(p) = doc.get_dictionary_mut(parent) {
+            match (kept.first(), kept.last()) {
+                (Some(f), Some(l)) => {
+                    p.set("First", Object::Reference(f.0));
+                    p.set("Last", Object::Reference(l.0));
+                }
+                _ => {
+                    p.remove(b"First");
+                    p.remove(b"Last");
+                }
+            }
+        }
+        open
+    }
+    let outlines = doc.get_dictionary(root)?.get(b"Outlines").ok().and_then(|o| o.as_reference().ok());
+    if let Some(top) = outlines {
+        let mut moved = false;
+        let open = relink(&mut doc, top, &dead, &mut moved, 0);
+        if moved {
+            changed = true;
+            // Each item's own count: how many are open under it (negative when closed).
+            fn recount(doc: &mut lopdf::Document, id: ObjectId, depth: usize) -> i64 {
+                let mut kids = Vec::new();
+                let mut at = doc.get_dictionary(id).ok().and_then(|d| d.get(b"First").ok()).and_then(|o| o.as_reference().ok());
+                while let Some(k) = at.filter(|_| kids.len() < 100_000) {
+                    kids.push(k);
+                    at = doc.get_dictionary(k).ok().and_then(|d| d.get(b"Next").ok()).and_then(|o| o.as_reference().ok());
+                }
+                let mut visible = 0;
+                for k in kids {
+                    visible += 1;
+                    let under = if depth < 32 { recount(doc, k, depth + 1) } else { 0 };
+                    let open = doc.get_dictionary(k).ok().and_then(|d| d.get(b"Count").ok()).and_then(|c| c.as_i64().ok()).is_some_and(|c| c > 0);
+                    if let Ok(d) = doc.get_dictionary_mut(k) {
+                        if under == 0 && d.get(b"First").is_err() {
+                            d.remove(b"Count");
+                        } else {
+                            d.set("Count", if open { under } else { -under.abs().max(1) });
+                        }
+                    }
+                    if open {
+                        visible += under;
+                    }
+                }
+                visible
+            }
+            let _ = open;
+            let total = recount(&mut doc, top, 0);
+            if let Ok(d) = doc.get_dictionary_mut(top) {
+                if total > 0 { d.set("Count", total) } else { d.remove(b"Count"); }
+            }
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    doc.prune_objects();
+    let mut out = Vec::new();
+    doc.save_to(&mut out)?;
+    Ok(Some(out))
 }
 
 /// Indices into `v` of a longest strictly increasing subsequence.

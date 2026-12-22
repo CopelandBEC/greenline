@@ -66,8 +66,9 @@ enum Pick {
     PatternDir,
     /// A PDF to insert pages from.
     InsertPages(Anchor),
-    /// Save-as for these pages of this source PDF, on their own.
-    Extract(PathBuf, Vec<usize>),
+    /// Save-as for these pages of this source PDF, on their own: their
+    /// indices then and the pages themselves, found again when it's answered.
+    Extract(PathBuf, Vec<usize>, Vec<crate::pages::PageRef>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1765,7 +1766,9 @@ impl App {
         pages.sort_unstable();
         pages.dedup();
         if !pages.is_empty() {
-            self.ask = Some(Pick::Extract(src, pages));
+            let now = self.layout_now();
+            let refs = pages.iter().filter_map(|&p| now.pages.get(p).cloned()).collect();
+            self.ask = Some(Pick::Extract(src, pages, refs));
         }
     }
 
@@ -1974,7 +1977,7 @@ impl App {
             }
             Pick::PatternDir | Pick::TemplateDir => d,
             Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
-            Pick::Extract(src, pages) => {
+            Pick::Extract(src, pages, _) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name(extract_name(src, pages).file_name().unwrap().to_string_lossy());
                 match src.parent() {
                     Some(dir) => d.set_directory(dir),
@@ -2021,9 +2024,19 @@ impl App {
                     self.export_to(mode, out);
                 }
             }
-            Pick::Extract(src, pages) => {
+            Pick::Extract(src, _, refs) => {
                 if let Some(out) = paths.into_iter().next().filter(|_| self.path.as_ref() == Some(&src)) {
-                    self.extract_to(&pages, out);
+                    // Where those pages are now (moved, or some deleted, while the dialog was up).
+                    let now = self.layout_now();
+                    let found: Option<Vec<usize>> = refs.iter().map(|r| now.pages.iter().position(|p| p.id == r.id && p.src == r.src)).collect();
+                    match found {
+                        Some(mut pages) => {
+                            pages.sort_unstable();
+                            pages.dedup();
+                            self.extract_to(&pages, out);
+                        }
+                        None => self.toast("The pages changed while choosing where to save: extract them again".into()),
+                    }
                 }
             }
             Pick::Images(kind) => {
@@ -10638,8 +10651,6 @@ fn paint_swatch(p: &Painter, r: Rect, fill: Option<Fill>) {
     }
 }
 
-/// Default name on editable-export comments when none is set in Shortcuts:
-/// $GREENLINE_AUTHOR, else the account's full name (Linux /etc/passwd), else the login name.
 /// The arrangement of just `pages` (indices into `layout`, ascending), and
 /// the markups and scales on them, renumbered to their places there.
 fn extracted(layout: &Layout, annots: &[Annot], scales: &[Scale], pages: &[usize]) -> (Layout, Vec<Annot>, Vec<Scale>) {
@@ -10670,6 +10681,8 @@ fn default_export(src: &std::path::Path, mode: ExportMode) -> PathBuf {
     src.with_file_name(format!("{stem}{suffix}.pdf"))
 }
 
+/// Default name on editable-export comments when none is set in Shortcuts:
+/// $GREENLINE_AUTHOR, else the account's full name (Linux /etc/passwd), else the login name.
 fn default_author() -> String {
     if let Ok(a) = std::env::var("GREENLINE_AUTHOR") {
         return a;
@@ -11248,11 +11261,11 @@ mod tests {
         // The menu asks where to save, pages in order.
         app.page_op = Some(PageOp::Extract(vec![2, 1, 2]));
         app.page_op();
-        assert!(matches!(&app.ask, Some(Pick::Extract(src, pages)) if src == &PathBuf::from("/nowhere/set.pdf") && pages == &[1, 2]));
+        assert!(matches!(&app.ask, Some(Pick::Extract(src, pages, _)) if src == &PathBuf::from("/nowhere/set.pdf") && pages == &[1, 2]));
         // From the command finder: the page in view.
         app.ask = None;
         app.run_action(Action::ExtractPages);
-        assert!(matches!(&app.ask, Some(Pick::Extract(_, pages)) if pages.len() == 1));
+        assert!(matches!(&app.ask, Some(Pick::Extract(_, pages, _)) if pages.len() == 1));
         let (l, annots, scales) = extracted(&app.layout_now(), &app.annots, &app.scales, &[1, 2]);
         let all = app.layout_now();
         assert_eq!(l.pages, all.pages[1..].to_vec(), "the pages as shown, turned as they are");
