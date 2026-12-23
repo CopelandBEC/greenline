@@ -22,8 +22,8 @@ static WINDOW: OnceLock<egui::Context> = OnceLock::new();
 /// Starts watching, ahead of the window so the answer is there when it opens.
 pub fn watch() {
     let watching = std::thread::Builder::new().name("system-theme".into()).spawn(|| {
-        desktop::watch(&mut |t| tell(Some(t)));
-        // Nothing to ask (or no longer): what was last heard stands.
+        desktop::watch(&mut tell);
+        // Nothing to ask, or no longer.
         tell(None);
     });
     if watching.is_err() {
@@ -46,6 +46,7 @@ pub fn theme() -> Option<Theme> {
     SEEN.lock().unwrap().theme
 }
 
+/// None when the desktop was asked and didn't say: what was last heard stands.
 fn tell(theme: Option<Theme>) {
     let mut seen = SEEN.lock().unwrap();
     let changed = theme.is_some() && theme != seen.theme;
@@ -195,7 +196,7 @@ mod desktop {
         }
     }
 
-    pub fn watch(tell: &mut dyn FnMut(Theme)) {
+    pub fn watch(tell: &mut dyn FnMut(Option<Theme>)) {
         let Some(d) = Dbus::open() else { return };
         // SAFETY: the connection is this thread's own; each message is let go once read.
         unsafe {
@@ -208,9 +209,7 @@ mod desktop {
             (d.dbus_connection_set_exit_on_disconnect)(bus, 0);
             // Listening before asking, so no change falls in between.
             (d.dbus_bus_add_match)(bus, MATCH.as_ptr(), null_mut());
-            if let Some(t) = d.read(bus) {
-                tell(t);
-            }
+            tell(d.read(bus));
             loop {
                 loop {
                     let message = (d.dbus_connection_pop_message)(bus);
@@ -218,7 +217,7 @@ mod desktop {
                         break;
                     }
                     if let Some(t) = d.changed(message) {
-                        tell(t);
+                        tell(Some(t));
                     }
                     (d.dbus_message_unref)(message);
                 }
@@ -252,7 +251,7 @@ mod desktop {
     use windows_sys::Win32::System::Registry::{RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY, KEY_QUERY_VALUE, REG_DWORD, REG_NOTIFY_CHANGE_LAST_SET};
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
-    pub fn watch(tell: &mut dyn FnMut(Theme)) {
+    pub fn watch(tell: &mut dyn FnMut(Option<Theme>)) {
         watch_key(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", &mut |t| {
             tell(t);
             true
@@ -270,8 +269,8 @@ mod desktop {
         (r == ERROR_SUCCESS && kind == REG_DWORD).then_some(if light == 0 { Theme::Dark } else { Theme::Light })
     }
 
-    /// Tells the theme now and after each change under `path`, until told to stop.
-    pub fn watch_key(path: &str, tell: &mut dyn FnMut(Theme) -> bool) {
+    /// Tells the theme (none if it isn't set) now and after each change under `path`, until told to stop.
+    pub fn watch_key(path: &str, tell: &mut dyn FnMut(Option<Theme>) -> bool) {
         // SAFETY: the key and event are this function's own, closed as it ends.
         unsafe {
             let mut key: HKEY = std::ptr::null_mut();
@@ -283,7 +282,7 @@ mod desktop {
                 loop {
                     // Listening before reading, so no change falls in between.
                     let listening = RegNotifyChangeKeyValue(key, 0, REG_NOTIFY_CHANGE_LAST_SET, event, 1) == ERROR_SUCCESS;
-                    let more = read(key).is_none_or(&mut *tell);
+                    let more = tell(read(key));
                     if !listening || !more || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
                         break;
                     }
@@ -297,7 +296,7 @@ mod desktop {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod desktop {
-    pub fn watch(_tell: &mut dyn FnMut(egui::Theme)) {}
+    pub fn watch(_tell: &mut dyn FnMut(Option<egui::Theme>)) {}
 }
 
 #[cfg(test)]
@@ -331,11 +330,11 @@ mod tests {
             }
         });
         let next = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
-        assert_eq!(next(), Theme::Light);
+        assert_eq!(next(), Some(Theme::Light));
         set("0");
-        assert_eq!(next(), Theme::Dark);
+        assert_eq!(next(), Some(Theme::Dark));
         set("1");
-        assert_eq!(next(), Theme::Light);
+        assert_eq!(next(), Some(Theme::Light));
         watching.join().unwrap();
         reg(&["delete", &key, "/f"]);
     }
