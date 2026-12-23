@@ -85,6 +85,11 @@ pub struct Style {
     /// it (an editable export fixes the two in the page together).
     #[serde(default, skip_serializing_if = "is_false")]
     pub breakline: bool,
+    /// Locked: it can be selected (and unlocked, Ctrl+L) but not moved,
+    /// resized, restyled, retyped or deleted. An editable export sets the
+    /// annotation's Locked flag, as Revu and Acrobat do.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
 }
 
 /// The end of a callout leader or an arrow, at its tip.

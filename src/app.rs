@@ -3745,7 +3745,7 @@ impl App {
         }
         self.text_format[which] = on;
         let ids = self.selected.clone();
-        let notes = |a: &Annot| ids.contains(&a.id) && matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
+        let notes = |a: &Annot| ids.contains(&a.id) && !a.style.locked && matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
         if self.annots.iter().any(notes) {
             self.snapshot();
             for a in self.annots.iter_mut().filter(|a| notes(a)) {
@@ -3894,6 +3894,11 @@ impl App {
     }
 
     fn start_edit(&mut self, id: u64) {
+        if self.is_locked(id) {
+            self.selected = vec![id];
+            self.say_locked();
+            return;
+        }
         // A new note gets room to type in; one with text keeps its box as it is
         // (clicking into it mustn't make it jump wider), and wraps in it.
         if let Some(a) = self.find_mut(id).filter(|a| a.text().is_empty()) {
@@ -4078,7 +4083,7 @@ impl App {
 
     fn hit_handle(&self, page: usize, p: Pos2) -> Option<(u64, Handle)> {
         let a = self.sole()?;
-        if a.page != page {
+        if a.page != page || a.style.locked {
             return None;
         }
         let tol = HIT_PX / self.zoom;
@@ -4155,11 +4160,18 @@ impl App {
     }
 
     fn delete_selected(&mut self) {
-        if !self.selected.is_empty() {
-            self.snapshot();
-            let sel = std::mem::take(&mut self.selected);
-            self.annots.retain(|a| !sel.contains(&a.id));
-            self.changed();
+        let free = self.free_selected();
+        if free.is_empty() {
+            self.say_locked();
+            return;
+        }
+        self.snapshot();
+        self.annots.retain(|a| !free.contains(&a.id));
+        let kept = self.selected.len() - free.len();
+        self.selected.retain(|id| !free.contains(id));
+        self.changed();
+        if kept > 0 {
+            self.toast(format!("{kept} locked markup{} kept · Ctrl+L unlocks", if kept == 1 { "" } else { "s" }));
         }
     }
 
@@ -4185,7 +4197,7 @@ impl App {
     /// each takes it (a line gets no fill, a shape no text size), as one undo step.
     fn give_format(&mut self, ids: &[u64]) {
         let Some(src) = self.matching.clone() else { return };
-        let ids: Vec<u64> = ids.iter().copied().filter(|&id| id != src.id && self.find(id).is_some_and(|a| !a.style.erase)).collect();
+        let ids: Vec<u64> = ids.iter().copied().filter(|&id| id != src.id && self.find(id).is_some_and(|a| !a.style.erase && !a.style.locked)).collect();
         if ids.is_empty() {
             return;
         }
@@ -4220,15 +4232,54 @@ impl App {
     }
 
     /// Applies `f` to every selected markup as one undo step.
+    /// (Locked markups are left as they are.)
     fn edit_selected(&mut self, mut f: impl FnMut(&mut Annot)) {
-        if self.selected.is_empty() {
+        let ids = self.free_selected();
+        if ids.is_empty() {
+            self.say_locked();
             return;
         }
         self.snapshot();
-        for a in self.annots.iter_mut().filter(|a| self.selected.contains(&a.id)) {
+        for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
             f(a);
         }
         self.changed();
+    }
+
+    /// The selected markups that aren't locked.
+    fn free_selected(&self) -> Vec<u64> {
+        self.selected.iter().copied().filter(|&id| self.find(id).is_some_and(|a| !a.style.locked)).collect()
+    }
+
+    fn is_locked(&self, id: u64) -> bool {
+        self.find(id).is_some_and(|a| a.style.locked)
+    }
+
+    /// Why nothing changed, when what's selected is locked.
+    fn say_locked(&mut self) {
+        if self.selected.iter().any(|&id| self.is_locked(id)) {
+            self.toast("Locked · Ctrl+L unlocks".into());
+        }
+    }
+
+    /// Locks the selection, or unlocks it when all of it is locked already,
+    /// as one undo step.
+    fn toggle_lock(&mut self) {
+        self.commit_edit();
+        if self.selected.is_empty() {
+            self.toast("Select markups to lock or unlock".into());
+            return;
+        }
+        let lock = !self.free_selected().is_empty();
+        self.snapshot();
+        let sel = self.selected.clone();
+        for a in self.annots.iter_mut().filter(|a| sel.contains(&a.id)) {
+            a.style.locked = lock;
+        }
+        self.changed();
+        let n = sel.len();
+        let s = if n == 1 { "" } else { "s" };
+        self.toast(if lock { format!("Locked {n} markup{s} · Ctrl+L unlocks") } else { format!("Unlocked {n} markup{s}") });
     }
 
     fn undo(&mut self) {
@@ -4415,6 +4466,8 @@ impl App {
                 })
             });
             let mut b = Annot { id, group, ..a };
+            // A copy is to be placed: it starts unlocked.
+            b.style.locked = false;
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
             b.translate_whole(d);
@@ -4439,6 +4492,10 @@ impl App {
         self.clip_steps = 0;
         if cut {
             self.delete_selected();
+            // Locked ones were copied but stay (and delete_selected has said so).
+            if !self.selected.is_empty() {
+                return;
+            }
         }
         self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
     }
@@ -4551,7 +4608,7 @@ impl App {
     fn arrange_units(&self) -> Vec<(Vec<u64>, Rect)> {
         let Some(page) = self.lead().map(|a| a.page) else { return Vec::new() };
         let mut units: Vec<(Option<u64>, Vec<u64>, Rect)> = Vec::new();
-        for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)) {
+        for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id) && !a.style.locked) {
             // A callout lines up by its box: its arrows point where they point.
             let r = if matches!(a.kind, Kind::Callout { .. }) { a.text_box().unwrap_or_else(|| a.bounds()) } else { a.bounds() };
             match units.iter_mut().find(|u| u.0.is_some() && u.0 == a.group) {
@@ -4690,6 +4747,11 @@ impl App {
             }
             if self.selected.iter().filter_map(|&id| self.find(id)).any(|a| a.group.is_some()) && ui.add(egui::Button::new("Ungroup").shortcut_text("Ctrl+Shift+G")).clicked() {
                 self.ungroup_selected();
+                ui.close();
+            }
+            let lock = if self.free_selected().is_empty() { "Unlock" } else { "Lock" };
+            if ui.add(egui::Button::new(lock).shortcut_text("Ctrl+L")).on_hover_text("A locked markup can be selected but not moved, changed or deleted").clicked() {
+                self.toggle_lock();
                 ui.close();
             }
             // How to add to what's selected: done on the sheet, so said here.
@@ -4976,6 +5038,9 @@ impl App {
             if pressed(Key::G) {
                 if shift { self.ungroup_selected() } else { self.group_selected() }
             }
+            if pressed(Key::L) {
+                self.toggle_lock();
+            }
             // Ctrl+] / Ctrl+[: forward / backward; with Shift, to the front / back.
             let (fwd, back) = (pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket), pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket));
             if fwd || back {
@@ -5224,7 +5289,12 @@ impl App {
             self.snapshot();
         }
         self.last_nudge = (now, self.selected.clone());
-        for a in self.annots.iter_mut().filter(|a| self.selected.contains(&a.id)) {
+        let free = self.free_selected();
+        if free.is_empty() {
+            self.say_locked();
+            return;
+        }
+        for a in self.annots.iter_mut().filter(|a| free.contains(&a.id)) {
             a.translate(d);
         }
         self.changed();
@@ -5403,7 +5473,8 @@ impl App {
                         self.selected = vec![id];
                     }
                     // Markups selected on other pages stay put.
-                    let ids = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)).map(|a| a.id).collect();
+                    // (Locked ones too: they're not moved, but stay picked.)
+                    let ids = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id) && !a.style.locked).map(|a| a.id).collect();
                     Drag::Move { page, ids, start: p, last: p, before: self.annots.clone(), moved: false }
                 } else {
                     if !mods.add {
@@ -5656,12 +5727,12 @@ impl App {
 
     /// The selected callout when it is the only thing selected on `page`.
     fn sole_callout(&self, page: usize) -> Option<u64> {
-        self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Callout { .. })).map(|a| a.id)
+        self.sole().filter(|a| a.page == page && !a.style.locked && matches!(&a.kind, Kind::Callout { .. })).map(|a| a.id)
     }
 
     /// The selected markup when it's one polyline, polygon or measurement on `page`.
     fn sole_outline(&self, page: usize) -> Option<u64> {
-        self.sole().filter(|a| a.page == page && matches!(&a.kind, Kind::Poly { .. } | Kind::Measure { .. })).map(|a| a.id)
+        self.sole().filter(|a| a.page == page && !a.style.locked && matches!(&a.kind, Kind::Poly { .. } | Kind::Measure { .. })).map(|a| a.id)
     }
 
     /// Ctrl+click with one polyline, polygon or measurement selected: a corner
@@ -6072,6 +6143,11 @@ impl App {
 
     /// Starts typing a dimension's value.
     fn start_dim_edit(&mut self, id: u64) {
+        if self.is_locked(id) {
+            self.selected = vec![id];
+            self.say_locked();
+            return;
+        }
         let Some(Kind::Measure { typed: Some(t), .. }) = self.find(id).map(|a| &a.kind) else { return };
         self.dim_edit = Some((id, t.clone()));
         self.selected = vec![id];
@@ -6885,7 +6961,7 @@ impl App {
         match a {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
-            Action::Flatten | Action::BringToFront | Action::BringForward | Action::SendBackward | Action::SendToBack | Action::Group | Action::Ungroup => sel,
+            Action::Flatten | Action::BringToFront | Action::BringForward | Action::SendBackward | Action::SendToBack | Action::Group | Action::Ungroup | Action::Lock => sel,
             Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete | Action::FitBox => sel,
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
@@ -6920,6 +6996,7 @@ impl App {
             Action::SendToBack => self.restack(Stack::Back),
             Action::Group => self.group_selected(),
             Action::Ungroup => self.ungroup_selected(),
+            Action::Lock => self.toggle_lock(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -7754,7 +7831,13 @@ impl App {
                     let r = Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)).expand(3.0);
                     pp.rect_stroke(r, 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
                 }
-                if sole == Some(a.id) {
+                if a.style.locked && self.selected.contains(&a.id) {
+                    // No handles: a lock at its corner says why.
+                    let b = a.bounds();
+                    let at = self.page_to_screen(i, pos2(b.max.x, b.min.y)) + vec2(4.0, -4.0);
+                    painter.circle(at, 8.0, Color32::WHITE, Stroke::new(1.0, SEL));
+                    painter.text(at, egui::Align2::CENTER_CENTER, "🔒", egui::FontId::proportional(10.0), SEL);
+                } else if sole == Some(a.id) {
                     for (_, hp) in Self::handles(a) {
                         let c = self.page_to_screen(i, hp);
                         painter.rect(Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, Color32::WHITE, Stroke::new(1.5, SEL), egui::StrokeKind::Middle);
@@ -11084,6 +11167,48 @@ mod tests {
         lasso(&mut app, &o, ALT);
         assert_eq!(app.selected, vec![l]);
         assert!(matches!(app.drag, Drag::None));
+    }
+
+#[test]
+    fn locked_markups_stay_put_until_unlocked() {
+        let mut app = app();
+        let (a, b) = (rect(&mut app, 100.0, 100.0), rect(&mut app, 300.0, 300.0));
+        let at = |app: &App, id| app.find(id).unwrap().bounds().min;
+        let (a0, b0) = (at(&app, a), at(&app, b));
+        app.selected = vec![a];
+        app.toggle_lock();
+        assert!(app.find(a).unwrap().style.locked);
+        // Picked, but not moved, nudged, resized, restyled or deleted.
+        app.click(pos2(100.0, 150.0), false, PLAIN);
+        assert_eq!(app.selected, vec![a], "still selectable");
+        drag(&mut app, pos2(100.0, 150.0), pos2(160.0, 190.0), PLAIN);
+        assert_eq!(at(&app, a), a0, "not moved");
+        app.nudge(vec2(5.0, 0.0), 0.0);
+        assert_eq!(at(&app, a), a0, "not nudged");
+        assert!(app.hit_handle(0, pos2(200.0, 200.0)).is_none(), "no handles");
+        app.set_color(2);
+        assert_ne!(app.find(a).unwrap().color, COLORS[2].0, "not restyled");
+        app.delete_selected();
+        assert!(app.find(a).is_some(), "not deleted");
+        // With another, unlocked: that one moves and goes; the locked one stays.
+        app.selected = vec![a, b];
+        drag(&mut app, pos2(300.0, 350.0), pos2(310.0, 360.0), PLAIN);
+        assert_eq!((at(&app, a), at(&app, b)), (a0, b0 + vec2(10.0, 10.0)));
+        app.delete_selected();
+        assert!(app.find(a).is_some() && app.find(b).is_none());
+        assert_eq!(app.selected, vec![a]);
+        // A copy starts unlocked.
+        app.duplicate_selected();
+        assert!(app.selected.iter().all(|&id| !app.find(id).unwrap().style.locked));
+        // Unlocked (all of what's selected was locked): free again; one undo step back.
+        app.selected = vec![a];
+        app.toggle_lock();
+        assert!(!app.find(a).unwrap().style.locked);
+        app.undo();
+        assert!(app.find(a).unwrap().style.locked);
+        app.redo();
+        drag(&mut app, pos2(100.0, 150.0), pos2(110.0, 160.0), PLAIN);
+        assert_eq!(at(&app, a), a0 + vec2(10.0, 10.0));
     }
 
     fn seal(app: &mut App, page: usize, x: f32, y: f32) -> u64 {

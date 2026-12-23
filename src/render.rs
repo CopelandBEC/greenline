@@ -1231,6 +1231,8 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         stamp.set_bounds(bounds)?;
                         stamp.set_creator(author)?;
                         stamp.set_is_printed(true)?;
+                        // Revu and Acrobat keep a locked markup where it is too.
+                        stamp.set_is_locked(a.style.locked)?;
                         if k == 0 {
                             stamp.set_contents(a.label().trim())?;
                         }
@@ -2625,6 +2627,45 @@ pub(crate) mod tests {
     /// (a page inserted from it) are left alone. Exporting it again writes its
     /// markups once; a flattened export, and a smaller copy with its pages
     /// arranged, carry none.
+    #[test]
+    fn locked_markups_export_locked_and_come_back_as_left_there() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let rect = Rect::from_min_max(pos2(40.0, 50.0), pos2(140.0, 110.0));
+        let mut annots = vec![annot(0, Kind::Rect { rect }), annot(0, Kind::Rect { rect: rect.translate(vec2(0.0, 200.0)) })];
+        annots[0].style.locked = true;
+        export(pdfium, &f("src.pdf"), None, &f("out.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let flags = |p: &Path| -> Vec<i64> {
+            let d = lopdf::Document::load(p).unwrap();
+            let page = d.get_pages()[&1];
+            let list = d.get_dictionary(page).unwrap().get_deref(b"Annots", &d).unwrap().as_array().unwrap().clone();
+            list.iter().map(|o| d.dereference(o).unwrap().1.as_dict().unwrap().get(b"F").and_then(|f| f.as_i64()).unwrap_or(0)).collect()
+        };
+        let f0 = flags(&f("out.pdf"));
+        assert_eq!(f0.iter().map(|f| f & 128 != 0).collect::<Vec<_>>(), [true, false], "{f0:?}");
+        let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried");
+        assert_eq!(carried(&f("out.pdf")).annots.iter().map(|a| a.style.locked).collect::<Vec<_>>(), [true, false]);
+        // Unlocked there, and the other locked: as left.
+        let doc = pdfium.load_pdf_from_file(&f("out.pdf"), None).unwrap();
+        {
+            let page = doc.pages().get(0).unwrap();
+            let list = page.annotations();
+            list.get(0).unwrap().set_is_locked(false).unwrap();
+            list.get(1).unwrap().set_is_locked(true).unwrap();
+        }
+        doc.save_to_file(&f("swapped.pdf")).unwrap();
+        drop(doc);
+        assert_eq!(carried(&f("swapped.pdf")).annots.iter().map(|a| a.style.locked).collect::<Vec<_>>(), [false, true]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn editable_export_carries_its_markups() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());

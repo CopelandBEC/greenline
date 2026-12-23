@@ -398,6 +398,10 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let rotate = c.pages.get(a.page).map_or(0, |p| p.rotate);
             let on = crate::native::On { m: &then, rotate, scales: &c.scales, format: c.format };
             let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &on)?)));
+            // Locked or unlocked there (the annotation's Locked flag).
+            if let Some(f) = written.as_ref().and_then(|w| w.get(*pi, &name(&c.token, k), nth)).and_then(|d| d.get(b"F").ok()?.as_i64().ok()) {
+                b.style.locked = f & 128 != 0;
+            }
             match native {
                 Some((now, was)) => {
                     more = crate::native::revise(&mut b, &was, now, &then, d, c.format);
