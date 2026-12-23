@@ -26,7 +26,7 @@ const D_BORDER: Color32 = Color32::from_rgb(0x41, 0x44, 0x4A);
 const D_TEXT: Color32 = Color32::from_rgb(0xE3, 0xE5, 0xE8);
 
 pub fn install(ctx: &egui::Context, pref: ThemePreference) {
-    // Light unless the system says otherwise (Linux often can't tell).
+    // Light unless the system says otherwise (see `system`).
     ctx.options_mut(|o| o.fallback_theme = Theme::Light);
     ctx.set_visuals_of(Theme::Light, light());
     ctx.set_visuals_of(Theme::Dark, dark());

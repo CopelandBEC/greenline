@@ -844,6 +844,7 @@ impl App {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let prefs = sidecar::load_prefs();
         crate::theme::install(&cc.egui_ctx, prefs.theme);
+        crate::system::attach(&cc.egui_ctx, prefs.theme == egui::ThemePreference::System);
         let (worker, status) = match Worker::spawn(cc.egui_ctx.clone()) {
             Ok(w) => (Some(w), String::from("Ctrl+O to open a PDF (or drop one here)")),
             Err(e) => (None, format!("PDFium failed to load: {e}")),
@@ -9975,6 +9976,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.system_theme = crate::system::theme().or(raw.system_theme);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
