@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub type Rgb = [u8; 3];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annot {
     pub id: u64,
     pub page: usize,
@@ -233,7 +233,7 @@ pub struct Fill {
     pub alpha: u8,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     /// Text box with a leader arrow pointing at `anchor`; `leaders` are extra
     /// arrowheads whose tails meet the first leader's bend. `pos` is the box's

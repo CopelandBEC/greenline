@@ -4239,15 +4239,24 @@ impl App {
 
     /// Applies `f` to every selected markup as one undo step.
     /// (Locked markups are left as they are.)
+    /// Nothing changed (it's locked, or already so): no undo step.
     fn edit_selected(&mut self, mut f: impl FnMut(&mut Annot)) {
         let ids = self.free_selected();
-        if ids.is_empty() {
+        let mut new = Vec::new();
+        for (i, a) in self.annots.iter().enumerate().filter(|(_, a)| ids.contains(&a.id)) {
+            let mut b = a.clone();
+            f(&mut b);
+            if b != *a {
+                new.push((i, b));
+            }
+        }
+        if new.is_empty() {
             self.say_locked();
             return;
         }
         self.snapshot();
-        for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
-            f(a);
+        for (i, b) in new {
+            self.annots[i] = b;
         }
         self.changed();
     }
@@ -4257,11 +4266,8 @@ impl App {
         self.selected.iter().copied().filter(|&id| !self.is_locked(id)).collect()
     }
 
-    /// Locked, or a break line's erased area whose line is.
     fn is_locked(&self, id: u64) -> bool {
-        self.find(id).is_some_and(|a| {
-            a.style.locked || a.style.erase && a.group.is_some_and(|g| self.annots.iter().any(|b| b.group == Some(g) && b.style.breakline && b.style.locked))
-        })
+        self.find(id).is_some_and(|a| a.style.locked)
     }
 
     /// Why nothing changed, when what's selected is locked.
@@ -4282,7 +4288,10 @@ impl App {
         let lock = !self.free_selected().is_empty();
         self.snapshot();
         let sel = self.selected.clone();
-        for a in self.annots.iter_mut().filter(|a| sel.contains(&a.id)) {
+        // A break line and its erased area lock together, however either was picked.
+        let pairs: Vec<u64> = self.annots.iter().filter(|a| sel.contains(&a.id) && (a.style.breakline || a.style.erase)).filter_map(|a| a.group).collect();
+        let breakline = |a: &Annot| (a.style.breakline || a.style.erase) && a.group.is_some_and(|g| pairs.contains(&g));
+        for a in self.annots.iter_mut().filter(|a| sel.contains(&a.id) || breakline(a)) {
             a.style.locked = lock;
         }
         self.changed();
@@ -4642,16 +4651,27 @@ impl App {
             let all = units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1));
             units = vec![(units.into_iter().flat_map(|u| u.0).collect(), all)];
         }
-        let to = if units.len() == 1 { sheet } else { units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1)) };
-        // Locked ones line the others up but stay where they are.
-        let free = self.free_selected();
-        if !units.iter().any(|u| u.0.iter().any(|id| free.contains(id))) {
+        if units.iter().all(|u| u.0.is_empty()) {
+            return;
+        }
+        // Anything locked (a group with a locked piece, say) stays where it is,
+        // and the rest line up with it; centering on the page moves all or nothing.
+        let fixed = |u: &(Vec<u64>, Rect)| u.0.iter().any(|&id| self.is_locked(id));
+        let held = units.iter().filter(|u| fixed(u)).fold(Rect::NOTHING, |r, u| r.union(u.1));
+        if units.iter().all(fixed) || how == Arrange::PageCenter && held != Rect::NOTHING {
             self.say_locked();
             return;
         }
+        let to = if held != Rect::NOTHING {
+            held
+        } else if units.len() == 1 {
+            sheet
+        } else {
+            units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1))
+        };
+        units.retain(|u| !fixed(u));
         self.snapshot();
         for (ids, b) in units {
-            let ids: Vec<u64> = ids.into_iter().filter(|id| free.contains(id)).collect();
             let d = match how {
                 Arrange::Left => vec2(to.min.x - b.min.x, 0.0),
                 Arrange::Center => vec2(to.center().x - b.center().x, 0.0),
@@ -11228,6 +11248,22 @@ mod tests {
         app.arrange_markups(Arrange::Left);
         assert_eq!((at(&app, a), at(&app, b).x), (a0, a0.x), "lined up with the locked one");
         app.undo();
+        // Even when it isn't the leftmost; centering on the page leaves them all.
+        let c = rect(&mut app, 20.0, 400.0);
+        app.selected = vec![a, b, c];
+        app.arrange_markups(Arrange::Left);
+        assert_eq!((at(&app, a), at(&app, b).x, at(&app, c).x), (a0, a0.x, a0.x));
+        app.undo();
+        let (n, c0) = (app.undo.len(), at(&app, c));
+        app.arrange_markups(Arrange::PageCenter);
+        assert_eq!((app.undo.len(), at(&app, c)), (n, c0));
+        app.annots.retain(|x| x.id != c);
+        // A style change the selection already has: no undo step.
+        app.selected = vec![b];
+        app.set_color(1);
+        let n = app.undo.len();
+        app.set_color(1);
+        assert_eq!(app.undo.len(), n);
         // With another, unlocked: that one moves and goes; the locked one stays.
         app.selected = vec![a, b];
         drag(&mut app, pos2(300.0, 350.0), pos2(310.0, 360.0), PLAIN);
@@ -11251,6 +11287,12 @@ mod tests {
         app.add_breakline(0, pos2(100.0, 500.0), pos2(300.0, 500.0), pos2(200.0, 560.0));
         let line = app.annots.iter().find(|x| x.style.breakline).unwrap().id;
         let hidden = app.annots.iter().find(|x| x.style.erase).unwrap().id;
+        app.selected = vec![line];
+        app.toggle_lock();
+        assert!(app.find(hidden).unwrap().style.locked, "locked with its line");
+        app.selected = vec![hidden];
+        app.toggle_lock();
+        assert!(!app.find(line).unwrap().style.locked && !app.find(hidden).unwrap().style.locked, "and unlocked with it");
         app.selected = vec![line];
         app.toggle_lock();
         app.selected = app.with_group(line, false);
