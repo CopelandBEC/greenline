@@ -1144,6 +1144,7 @@ dependencies = [
  "embed-resource",
  "foldhash",
  "image",
+ "libloading",
  "lopdf",
  "pdfium-render",
  "quick-xml",
@@ -1151,6 +1152,7 @@ dependencies = [
  "serde",
  "serde_json",
  "skrifa",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

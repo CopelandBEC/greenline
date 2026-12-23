@@ -1,7 +1,7 @@
 // No console window behind the app on Windows release builds.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use greenline::{app, instance};
+use greenline::{app, instance, system};
 
 fn main() -> eframe::Result {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -13,6 +13,7 @@ fn main() -> eframe::Result {
         instance::Launch::First(s) => Some(s),
         instance::Launch::Alone => None,
     };
+    system::watch();
     let mut paths = paths.into_iter();
     let path = paths.next();
     let more: Vec<_> = paths.collect();

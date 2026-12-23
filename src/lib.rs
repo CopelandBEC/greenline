@@ -23,5 +23,6 @@ pub mod sidecar;
 pub mod spell;
 pub mod stamps;
 pub mod templates;
+pub mod system;
 pub mod theme;
 pub mod thumbs;
