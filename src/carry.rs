@@ -399,8 +399,9 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             let on = crate::native::On { m: &then, rotate, scales: &c.scales, format: c.format };
             let native = written.as_ref().and_then(|w| Some((w.get(*pi, &name(&c.token, k), nth)?, crate::native::exported(a, &on)?)));
             // Locked or unlocked there (the annotation's Locked flag).
-            if let Some(f) = written.as_ref().and_then(|w| w.get(*pi, &name(&c.token, k), nth)).and_then(|d| d.get(b"F").ok()?.as_i64().ok()) {
-                b.style.locked = f & 128 != 0;
+            // (No /F at all: no flags, so unlocked.)
+            if let Some(d) = written.as_ref().and_then(|w| w.get(*pi, &name(&c.token, k), nth)) {
+                b.style.locked = d.get(b"F").ok().and_then(|f| f.as_i64().ok()).is_some_and(|f| f & 128 != 0);
             }
             match native {
                 Some((now, was)) => {

@@ -4038,7 +4038,13 @@ impl App {
 
     fn ungroup_selected(&mut self) {
         if self.annots.iter().any(|a| self.selected.contains(&a.id) && a.group.is_some()) {
-            self.edit_selected(|a| a.group = None);
+            // (Locked ones too: grouping doesn't change a markup.)
+            self.snapshot();
+            let sel = self.selected.clone();
+            for a in self.annots.iter_mut().filter(|a| sel.contains(&a.id)) {
+                a.group = None;
+            }
+            self.changed();
             self.toast("Ungrouped".into());
         }
     }
@@ -4248,11 +4254,14 @@ impl App {
 
     /// The selected markups that aren't locked.
     fn free_selected(&self) -> Vec<u64> {
-        self.selected.iter().copied().filter(|&id| self.find(id).is_some_and(|a| !a.style.locked)).collect()
+        self.selected.iter().copied().filter(|&id| !self.is_locked(id)).collect()
     }
 
+    /// Locked, or a break line's erased area whose line is.
     fn is_locked(&self, id: u64) -> bool {
-        self.find(id).is_some_and(|a| a.style.locked)
+        self.find(id).is_some_and(|a| {
+            a.style.locked || a.style.erase && a.group.is_some_and(|g| self.annots.iter().any(|b| b.group == Some(g) && b.style.breakline && b.style.locked))
+        })
     }
 
     /// Why nothing changed, when what's selected is locked.
@@ -4608,7 +4617,7 @@ impl App {
     fn arrange_units(&self) -> Vec<(Vec<u64>, Rect)> {
         let Some(page) = self.lead().map(|a| a.page) else { return Vec::new() };
         let mut units: Vec<(Option<u64>, Vec<u64>, Rect)> = Vec::new();
-        for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id) && !a.style.locked) {
+        for a in self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)) {
             // A callout lines up by its box: its arrows point where they point.
             let r = if matches!(a.kind, Kind::Callout { .. }) { a.text_box().unwrap_or_else(|| a.bounds()) } else { a.bounds() };
             match units.iter_mut().find(|u| u.0.is_some() && u.0 == a.group) {
@@ -4633,12 +4642,16 @@ impl App {
             let all = units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1));
             units = vec![(units.into_iter().flat_map(|u| u.0).collect(), all)];
         }
-        if units.is_empty() {
+        let to = if units.len() == 1 { sheet } else { units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1)) };
+        // Locked ones line the others up but stay where they are.
+        let free = self.free_selected();
+        if !units.iter().any(|u| u.0.iter().any(|id| free.contains(id))) {
+            self.say_locked();
             return;
         }
-        let to = if units.len() == 1 { sheet } else { units.iter().fold(Rect::NOTHING, |r, u| r.union(u.1)) };
         self.snapshot();
         for (ids, b) in units {
+            let ids: Vec<u64> = ids.into_iter().filter(|id| free.contains(id)).collect();
             let d = match how {
                 Arrange::Left => vec2(to.min.x - b.min.x, 0.0),
                 Arrange::Center => vec2(to.center().x - b.center().x, 0.0),
@@ -4770,8 +4783,10 @@ impl App {
     /// Flattens the selected markups into the sheet, or makes them markups again
     /// (erased areas stay as they are). One undo step.
     fn set_flat(&mut self, flat: bool) {
-        let n = self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.style.flat != flat && !a.style.erase).count();
+        let free = self.free_selected();
+        let n = free.iter().filter_map(|&id| self.find(id)).filter(|a| a.style.flat != flat && !a.style.erase).count();
         if n == 0 {
+            self.say_locked();
             return;
         }
         self.edit_selected(|a| {
@@ -5179,7 +5194,9 @@ impl App {
         }
         if pressed(Key::Enter) {
             if let Some(id) = self.sole().filter(|a| a.text_size().is_some()).map(|a| a.id) {
-                self.snapshot();
+                if !self.is_locked(id) {
+                    self.snapshot();
+                }
                 self.start_edit(id);
             } else if let Some(id) = self.sole().filter(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. })).map(|a| a.id) {
                 self.start_dim_edit(id);
@@ -5285,15 +5302,15 @@ impl App {
     /// Moves the selection by `d` page points. Nudges of the same selection
     /// less than a second apart (a held key) share one undo step.
     fn nudge(&mut self, d: Vec2, now: f64) {
-        if now - self.last_nudge.0 > 1.0 || self.last_nudge.1 != self.selected {
-            self.snapshot();
-        }
-        self.last_nudge = (now, self.selected.clone());
         let free = self.free_selected();
         if free.is_empty() {
             self.say_locked();
             return;
         }
+        if now - self.last_nudge.0 > 1.0 || self.last_nudge.1 != self.selected {
+            self.snapshot();
+        }
+        self.last_nudge = (now, self.selected.clone());
         for a in self.annots.iter_mut().filter(|a| free.contains(&a.id)) {
             a.translate(d);
         }
@@ -5474,7 +5491,7 @@ impl App {
                     }
                     // Markups selected on other pages stay put.
                     // (Locked ones too: they're not moved, but stay picked.)
-                    let ids = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id) && !a.style.locked).map(|a| a.id).collect();
+                    let ids = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id) && !self.is_locked(a.id)).map(|a| a.id).collect();
                     Drag::Move { page, ids, start: p, last: p, before: self.annots.clone(), moved: false }
                 } else {
                     if !mods.add {
@@ -5555,7 +5572,9 @@ impl App {
                 let to = if self.shift { straight(*start, p) } else { p };
                 let d = to - *last;
                 *last = to;
-                *moved = true;
+                if !ids.is_empty() {
+                    *moved = true;
+                }
                 for a in self.annots.iter_mut().filter(|a| ids.contains(&a.id)) {
                     a.translate(d);
                 }
@@ -5589,7 +5608,11 @@ impl App {
                     self.add(page, Kind::Pen { pts });
                 }
             }
-            Drag::Move { before, moved, .. } => {
+            Drag::Move { ids, before, moved, last, start, .. } => {
+                // A drag on what's all locked moved nothing: say why.
+                if ids.is_empty() && last != start {
+                    self.say_locked();
+                }
                 if moved {
                     self.undo.push((before, self.scales.clone(), None, None));
                     self.redo.clear();
@@ -5708,7 +5731,9 @@ impl App {
                 self.selected = hit.map(|id| self.with_group(id, mods.single)).unwrap_or_default();
                 // Double-click edits the text under the pointer, even inside a group.
                 if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| a.text_size().is_some())) {
-                    self.snapshot();
+                    if !self.is_locked(id) {
+                        self.snapshot();
+                    }
                     self.start_edit(id);
                 } else if let Some(id) = hit.filter(|&id| double && self.find(id).is_some_and(|a| matches!(a.kind, Kind::Measure { typed: Some(_), .. }))) {
                     self.start_dim_edit(id);
@@ -6885,6 +6910,7 @@ impl App {
             let d = stamps::corner_offset(bounds, self.pages[src_page], self.pages[p]);
             for a in &src {
                 let mut b = Annot { id: self.next_id, page: p, group: grouped.then_some(g), ..a.clone() };
+                b.style.locked = false;
                 self.next_id += 1;
                 b.translate(d);
                 self.annots.push(b);
@@ -11190,6 +11216,18 @@ mod tests {
         assert_ne!(app.find(a).unwrap().color, COLORS[2].0, "not restyled");
         app.delete_selected();
         assert!(app.find(a).is_some(), "not deleted");
+        // None of that made an undo step (or lost the redo).
+        app.undo.clear();
+        app.click(pos2(100.0, 150.0), true, PLAIN);
+        app.nudge(vec2(5.0, 0.0), 10.0);
+        drag(&mut app, pos2(100.0, 150.0), pos2(160.0, 190.0), PLAIN);
+        app.set_flat(true);
+        assert!(app.undo.is_empty() && !app.find(a).unwrap().style.flat, "no empty undo steps, not flattened");
+        // Lining up: the locked one is where the other goes.
+        app.selected = vec![a, b];
+        app.arrange_markups(Arrange::Left);
+        assert_eq!((at(&app, a), at(&app, b).x), (a0, a0.x), "lined up with the locked one");
+        app.undo();
         // With another, unlocked: that one moves and goes; the locked one stays.
         app.selected = vec![a, b];
         drag(&mut app, pos2(300.0, 350.0), pos2(310.0, 360.0), PLAIN);
@@ -11209,6 +11247,16 @@ mod tests {
         app.redo();
         drag(&mut app, pos2(100.0, 150.0), pos2(110.0, 160.0), PLAIN);
         assert_eq!(at(&app, a), a0 + vec2(10.0, 10.0));
+        // A break line locked: its erased area stays with it.
+        app.add_breakline(0, pos2(100.0, 500.0), pos2(300.0, 500.0), pos2(200.0, 560.0));
+        let line = app.annots.iter().find(|x| x.style.breakline).unwrap().id;
+        let hidden = app.annots.iter().find(|x| x.style.erase).unwrap().id;
+        app.selected = vec![line];
+        app.toggle_lock();
+        app.selected = app.with_group(line, false);
+        assert_eq!(app.selected.len(), 2);
+        app.delete_selected();
+        assert!(app.find(line).is_some() && app.find(hidden).is_some(), "both kept");
     }
 
     fn seal(app: &mut App, page: usize, x: f32, y: f32) -> u64 {
