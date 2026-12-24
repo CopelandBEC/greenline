@@ -5176,6 +5176,10 @@ impl App {
         if pressed(Key::U) {
             self.scale_win.open = !self.scale_win.open;
         }
+        // (Snap can be turned off mid-measurement, when a catch is in the way.)
+        if pressed(Key::F8) {
+            self.toggle_snap();
+        }
         // A measurement being clicked out: Enter finishes, Esc drops it, Backspace takes back a point.
         if self.building.is_some() {
             if pressed(Key::Enter) {
@@ -5254,9 +5258,6 @@ impl App {
         }
         if pressed(Key::G) {
             self.goto = Some(String::new());
-        }
-        if pressed(Key::F8) {
-            self.toggle_snap();
         }
         if pressed(Key::F1) || pressed(Key::Questionmark) {
             self.show_help = !self.show_help;
@@ -5562,7 +5563,7 @@ impl App {
                         self.text_hl = crate::pdf::char_at(chars, p, 1.0 / self.zoom);
                     }
                 }
-                let p = self.snap(page, p).0;
+                let p = if mods.shift { p } else { self.snap(page, p).0 };
                 Drag::Create { page, start: p, cur: p }
             }
         };
@@ -5981,7 +5982,9 @@ impl App {
 
     /// Whether the tool in hand snaps its points (F8 turns snapping off).
     fn snapping(&self) -> bool {
-        self.prefs.snap && matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Line | Tool::Arrow | Tool::Breakline)
+        // (A break line's third click picks the side to hide: as clicked.)
+        let siding = self.tool == Tool::Breakline && self.building.as_ref().is_some_and(|(_, pts)| pts.len() >= 2);
+        self.prefs.snap && !siding && self.placing.is_none() && self.matching.is_none() && matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Line | Tool::Arrow | Tool::Breakline)
     }
 
     /// `p` on `page`, caught by what's near it (within the pick distance on
@@ -5992,6 +5995,11 @@ impl App {
             return (p, false);
         }
         let tol = HIT_PX / self.zoom;
+        // Back on an outline's first point, where a click closes it: there.
+        let building = self.building.as_ref().filter(|(pg, _)| *pg == page).map(|(_, pts)| &pts[..]).unwrap_or(&[]);
+        if self.closes_on(building, p) {
+            return (building[0], true);
+        }
         let segs = self.page_segs.get(&(self.generation, page));
         let mut best: Option<(f32, Pos2)> = None;
         let mut consider = |q: Pos2| {
@@ -6005,24 +6013,30 @@ impl App {
                 consider(q);
             }
         }
-        for s in segs.iter().flat_map(|v| v.iter()) {
+        // Only the drawn lines near the pointer count (a quick test on each first).
+        let near_p = |s: &[Pos2; 2]| s[0].x.min(s[1].x) - tol <= p.x && p.x <= s[0].x.max(s[1].x) + tol && s[0].y.min(s[1].y) - tol <= p.y && p.y <= s[0].y.max(s[1].y) + tol;
+        for s in segs.iter().flat_map(|v| v.iter()).filter(|s| near_p(s)) {
             consider(s[0]);
             consider(s[1]);
         }
+        for q in building {
+            consider(*q);
+        }
+        let sheet = Rect::from_min_size(Pos2::ZERO, self.pages.get(page).copied().unwrap_or(Vec2::INFINITY));
         if let Some((_, q)) = best {
-            return (q, true);
+            return (sheet.clamp(q), true);
         }
         // Along a line: the nearest point on it, from closer in.
         let near = tol * 0.6;
         let mut on: Option<(f32, Pos2)> = None;
-        for s in segs.iter().flat_map(|v| v.iter()) {
+        for s in segs.iter().flat_map(|v| v.iter()).filter(|s| near_p(s)) {
             let q = annot::nearest_on(s[0], s[1], p);
             let d = (q - p).length();
             if d <= near && on.is_none_or(|(b, _)| d < b) {
                 on = Some((d, q));
             }
         }
-        on.map_or((p, false), |(_, q)| (q, true))
+        on.map_or((p, false), |(_, q)| (sheet.clamp(q), true))
     }
 
     /// A click with a measuring tool: starts a measurement, adds a point, or
@@ -7864,9 +7878,9 @@ impl App {
                     pp.extend(Shape::dashed_line(&pts, Stroke::new(if hot { 2.5 } else { 1.2 }, PROPOSED), 5.0, 3.0));
                 }
             }
-            // Where the pointer snaps to: a small square there.
-            if let Some(h) = self.hover.filter(|h| !self.shift && !self.inactive && self.snapping() && self.page_at(*h) == Some(i)) {
-                let (q, hit) = self.snap(i, self.screen_to_page(i, h));
+            // Where the pointer snaps to: a small square there (worked out once, for the preview too).
+            let hover_snap = self.hover.filter(|h| !self.shift && !self.inactive && self.snapping() && self.page_at(*h) == Some(i)).map(|h| self.snap(i, self.screen_to_page(i, h)));
+            if let Some((q, hit)) = hover_snap {
                 if hit {
                     let c = self.page_to_screen(i, q);
                     pp.rect_stroke(Rect::from_center_size(c, Vec2::splat(9.0)), 0.0, Stroke::new(1.5, SEL), egui::StrokeKind::Middle);
@@ -7879,7 +7893,11 @@ impl App {
                 let mut closing = false;
                 if let Some(h) = self.hover.filter(|h| self.page_at(*h) == Some(*page)) {
                     let h = self.screen_to_page(i, h);
-                    let h = if self.shift { straight_on(self.pages[i], *pts.last().unwrap(), h) } else { self.snap(i, h).0 };
+                    let h = if self.shift {
+                        straight_on(self.pages[i], *pts.last().unwrap(), h)
+                    } else {
+                        hover_snap.map_or(h, |(q, _)| q)
+                    };
                     closing = self.closes_on(&pts, h);
                     if !closing {
                         pts.push(h);
@@ -11778,6 +11796,25 @@ mod tests {
         drag(&mut app, pos2(98.0, 103.0), pos2(298.0, 297.0), PLAIN);
         let l = app.annots.last().unwrap();
         assert!(matches!(l.kind, Kind::Line { a, b } if a == pos2(100.0, 100.0) && b == corner), "{:?}", l.kind);
+        // An area closes on its first point, though a line's end is near it.
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(100.0, 100.0), pos2(100.0, 260.0)], [pos2(106.0, 405.0), pos2(200.0, 405.0)]]));
+        app.set_tool(Tool::Area);
+        for q in [pos2(100.0, 399.0), pos2(200.0, 450.0), pos2(150.0, 500.0), pos2(101.0, 400.0)] {
+            app.click(q, false, PLAIN);
+        }
+        assert!(app.building.is_none(), "closed");
+        assert_eq!(measures(&app).last().unwrap().0.len(), 3);
+        // A break line's side click is where it's clicked.
+        app.set_tool(Tool::Breakline);
+        app.click(pos2(150.0, 300.0), false, PLAIN);
+        app.click(pos2(250.0, 300.0), false, PLAIN);
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(200.0, 296.0), pos2(200.0, 200.0)]]));
+        assert_eq!(app.snap(0, pos2(200.0, 302.0)), (pos2(200.0, 302.0), false));
+        app.building = None;
+        // A line's end off the sheet: caught at the sheet's edge.
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(-4.0, 100.0), pos2(-4.0, 200.0)]]));
+        app.set_tool(Tool::Line);
+        assert_eq!(app.snap(0, pos2(1.0, 101.0)).0.x, 0.0);
         // Select doesn't snap.
         app.set_tool(Tool::Select);
         assert_eq!(app.snap(0, pos2(103.0, 98.0)), (pos2(103.0, 98.0), false));

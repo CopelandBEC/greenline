@@ -144,7 +144,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["U"], "Scale"),
             row(&["D", "E"], "Measure length / area: click the points, then double-click or Enter (drag: one segment / a rectangle)"),
             row(&["Shift+D"], "Dimension, not to scale: drag its two ends, then type its value"),
-            row(&["F8"], "Snap on or off: measurements and lines catch the drawing's line ends and the markups' corners near the pointer (a square shows where)"),
+            row(&["F8"], "Snap on or off: measurements and lines catch the drawing's line ends and the markups' corners near the pointer (a square shows where; Shift skips it)"),
         ],
     },
     Section {
