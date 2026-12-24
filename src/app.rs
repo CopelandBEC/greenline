@@ -767,8 +767,7 @@ pub struct App {
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
     grab: Option<([usize; 2], Vec2, u64)>,
-    /// The clipboard snapshots go on: kept, since on X11 a picture is offered
-    /// only while the clipboard that set it lives.
+    /// The clipboard snapshots go on (made when first needed).
     clipboard: Option<arboard::Clipboard>,
     /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
     /// press comes as a paste event (text on the clipboard) or nothing at all
@@ -6172,11 +6171,9 @@ impl App {
             }
             match self.clipboard.as_mut().map(|c| c.set_image(data())) {
                 Some(Ok(())) => return Ok(()),
-                Some(Err(e)) => {
-                    last = e.to_string();
-                    // Start afresh next time.
-                    self.clipboard = None;
-                }
+                // The picture itself couldn't be made: no use trying again.
+                Some(Err(e @ arboard::Error::ConversionFailure)) => return Err(e.to_string()),
+                Some(Err(e)) => last = e.to_string(),
                 None => {}
             }
         }
