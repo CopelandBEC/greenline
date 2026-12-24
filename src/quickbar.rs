@@ -26,6 +26,7 @@ pub enum Action {
     InsertImage,
     Stamps,
     Scale,
+    Snap,
     Undo,
     Redo,
     Flatten,
@@ -71,7 +72,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 60] = [
+    pub const ALL: [Action; 61] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -93,6 +94,7 @@ impl Action {
         Action::InsertImage,
         Action::Stamps,
         Action::Scale,
+        Action::Snap,
         Action::Undo,
         Action::Redo,
         Action::Flatten,
@@ -156,6 +158,7 @@ impl Action {
             Action::InsertImage => "Insert image (Shift+I)",
             Action::Stamps => "Stamps (I)",
             Action::Scale => "Scale (U)",
+            Action::Snap => "Snap to the drawing and markups (F8)",
             Action::Undo => "Undo (Ctrl+Z)",
             Action::Redo => "Redo (Ctrl+Y)",
             Action::Flatten => "Flatten the selected markups",
@@ -222,6 +225,7 @@ impl Action {
             Action::InsertImage => "🖼",
             Action::Stamps => "⎆",
             Action::Scale => "⚖",
+            Action::Snap => "⌖",
             Action::Undo => "⟲",
             Action::Redo => "⟳",
             Action::Flatten => "📌",
@@ -304,6 +308,7 @@ impl Action {
             Action::Text => "Text box",
             Action::Cloud => "Cloud",
             Action::Split => "Split screen",
+            Action::Snap => "Snap",
             // Up to the shortcut in brackets, a comma or a colon.
             _ => {
                 let n = self.name();
@@ -372,7 +377,7 @@ impl Action {
     pub fn part(self) -> u8 {
         use Action::*;
         match self {
-            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale => 0,
+            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale | Snap => 0,
             Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
             _ => 3,
@@ -415,6 +420,7 @@ impl Action {
             ExtractPages => "page sheet save split pull out separate export",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
             Split => "side by side compare two",
+            Snap => "snap content endpoint corner osnap catch magnet measure accurate",
             Overview => "all pages grid",
             Pages => "thumbnails sidebar",
             Markups => "list comments",
