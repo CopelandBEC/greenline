@@ -767,6 +767,9 @@ pub struct App {
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
     grab: Option<([usize; 2], Vec2, u64)>,
+    /// The clipboard snapshots go on: kept, since on X11 a picture is offered
+    /// only while the clipboard that set it lives.
+    clipboard: Option<arboard::Clipboard>,
     /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
     /// press comes as a paste event (text on the clipboard) or nothing at all
     /// (a picture alone): so V coming up after neither reads a picture.
@@ -986,6 +989,7 @@ impl App {
             clip_steps: 0,
             tab_to_pane: None,
             grab: None,
+            clipboard: None,
             v_key: (false, false),
             library: stamps::Library::default(),
             textures: HashMap::new(),
@@ -2417,7 +2421,7 @@ impl App {
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
-                Resp::Snapshot(r) => self.snapshot_taken(ctx, r),
+                Resp::Snapshot(r) => self.snapshot_taken(r),
                 Resp::Created(Err(e)) => {
                     self.creating = None;
                     self.toast(format!("Could not create the document: {e}"));
@@ -6131,15 +6135,52 @@ impl App {
     }
 
     /// A snapshot came back: onto the clipboard, and kept to know it when pasted.
-    fn snapshot_taken(&mut self, ctx: &egui::Context, r: Result<(egui::ColorImage, Vec2), String>) {
+    fn snapshot_taken(&mut self, r: Result<(egui::ColorImage, Vec2), String>) {
         match r {
             Ok((image, size)) => {
-                self.grab = Some((image.size, size, pixel_print(image.as_raw())));
-                ctx.copy_image(image);
-                self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+                match self.copy_picture(&image) {
+                    Ok(()) => {
+                        self.grab = Some((image.size, size, pixel_print(image.as_raw())));
+                        self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+                    }
+                    Err(e) => self.toast(format!("Couldn't put the snapshot on the clipboard: {e}")),
+                }
             }
             Err(e) => self.toast(format!("Couldn't take the snapshot: {e}")),
         }
+    }
+
+    /// Puts `image` on the clipboard, saying why not (egui's own copy keeps
+    /// that to its log). Another program can hold the clipboard for a moment
+    /// (on Windows, a clipboard manager or a remote session): tried again
+    /// a few times before giving up.
+    fn copy_picture(&mut self, image: &egui::ColorImage) -> Result<(), String> {
+        let data = || arboard::ImageData { width: image.width(), height: image.height(), bytes: std::borrow::Cow::Borrowed(image.as_raw()) };
+        let mut last = String::new();
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            if self.clipboard.is_none() {
+                match arboard::Clipboard::new() {
+                    Ok(c) => self.clipboard = Some(c),
+                    Err(e) => {
+                        last = e.to_string();
+                        continue;
+                    }
+                }
+            }
+            match self.clipboard.as_mut().map(|c| c.set_image(data())) {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(e)) => {
+                    last = e.to_string();
+                    // Start afresh next time.
+                    self.clipboard = None;
+                }
+                None => {}
+            }
+        }
+        Err(last)
     }
 
     /// A break line from `a` to `b`, erasing the sheet on `side`'s side as far out as `side`
