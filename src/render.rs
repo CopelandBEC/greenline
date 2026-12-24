@@ -408,7 +408,12 @@ fn run(
                 continue;
             }
             Req::Snapshot { generation, page, outline, scale, flat, flat_key } => {
-                let Some(d) = docs.get(&generation) else { continue };
+                // (Answered even then, so "Taking the snapshot…" isn't left standing.)
+                let Some(d) = docs.get(&generation) else {
+                    let _ = tx.send(Resp::Snapshot(Err("the document changed; take it again".into())));
+                    ctx.request_repaint();
+                    continue;
+                };
                 // The page as the canvas draws it (the same one, kept, when its renders made it).
                 let p = if flat.is_empty() {
                     loaded.get(d, generation, page)
