@@ -6019,9 +6019,6 @@ impl App {
             consider(s[0]);
             consider(s[1]);
         }
-        for q in building {
-            consider(*q);
-        }
         let sheet = Rect::from_min_size(Pos2::ZERO, self.pages.get(page).copied().unwrap_or(Vec2::INFINITY));
         if let Some((_, q)) = best {
             return (sheet.clamp(q), true);
