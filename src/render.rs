@@ -57,6 +57,8 @@ pub enum Req {
     PageText { generation: u64, page: usize },
     /// A page's characters and their boxes, for highlighting text.
     Chars { generation: u64, page: usize },
+    /// A page's drawn lines, for snapping to.
+    Segments { generation: u64, page: usize },
     /// Write a new PDF of `pages` blank pages, `size` points each.
     Create { path: PathBuf, size: Vec2, pages: usize },
     /// A picture of the region inside `outline` (view points) of page `page`, at
@@ -90,6 +92,8 @@ pub enum Resp {
     PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
     /// A page's characters with their boxes in view points (`pdf::chars`).
     Chars { generation: u64, page: usize, chars: Arc<Vec<(char, egui::Rect)>> },
+    /// A page's drawn line segments in view points (`pdf::segments`).
+    Segments { generation: u64, page: usize, segs: Arc<Vec<[Pos2; 2]>> },
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
     /// A snapshot (`Req::Snapshot`): the picture and its size in points, or why not.
@@ -386,6 +390,11 @@ fn run(
                 let Some(d) = docs.get(&generation) else { continue };
                 let chars = loaded.get(d, generation, page).ok().and_then(|p| crate::pdf::chars(p).ok()).unwrap_or_default();
                 Resp::Chars { generation, page, chars: Arc::new(chars) }
+            }
+            Req::Segments { generation, page } => {
+                let Some(d) = docs.get(&generation) else { continue };
+                let segs = loaded.get(d, generation, page).ok().and_then(|p| crate::pdf::segments(p).ok()).unwrap_or_default();
+                Resp::Segments { generation, page, segs: Arc::new(segs) }
             }
             Req::Search { generation, id, mut pages, query } => {
                 let Some(d) = docs.get(&generation) else { continue };

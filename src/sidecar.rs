@@ -116,6 +116,9 @@ pub struct Prefs {
     pub template_dir: Option<PathBuf>,
     /// Misspelled words underlined while typing a note.
     pub spellcheck: bool,
+    /// Measuring and line tools catch the drawing's line ends and the
+    /// markups' corners near the pointer (F8).
+    pub snap: bool,
     /// Colors picked with the color menu's custom picker, latest first.
     pub recent_colors: Vec<[u8; 3]>,
 }
@@ -138,6 +141,7 @@ impl Default for Prefs {
             tool_float: None,
             recent_colors: Vec::new(),
             spellcheck: true,
+            snap: true,
             template_dir: None,
         }
     }

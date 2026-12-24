@@ -1107,6 +1107,20 @@ impl Annot {
         })
     }
 
+    /// The points another markup's point can snap to: its ends and corners
+    /// (an ellipse's, the four points on it across and up and down).
+    pub fn snap_points(&self) -> Vec<Pos2> {
+        let corners = |r: &Rect| vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+        match &self.kind {
+            Kind::Arrow { a, b } | Kind::Line { a, b } => vec![*a, *b],
+            Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => pts.clone(),
+            Kind::Rect { rect } | Kind::Cloud { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => corners(rect),
+            Kind::Ellipse { rect } => vec![rect.center_top(), rect.right_center(), rect.center_bottom(), rect.left_center()],
+            Kind::Callout { anchor, leaders, .. } => std::iter::once(*anchor).chain(leaders.iter().copied()).collect(),
+            Kind::Text { .. } | Kind::Pen { .. } => Vec::new(),
+        }
+    }
+
     pub fn prims(&self) -> Vec<Prim> {
         if self.style.erase {
             return match &self.kind {
@@ -1629,13 +1643,18 @@ pub fn cloud_pts(rect: Rect) -> Vec<Pos2> {
 }
 
 pub fn seg_dist(a: Pos2, b: Pos2, p: Pos2) -> f32 {
+    (p - nearest_on(a, b, p)).length()
+}
+
+/// The point of segment a–b nearest `p`.
+pub fn nearest_on(a: Pos2, b: Pos2, p: Pos2) -> Pos2 {
     let ab = b - a;
     let l2 = ab.length_sq();
     if l2 < 1e-6 {
-        return (p - a).length();
+        return a;
     }
     let t = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
-    (p - (a + ab * t)).length()
+    a + ab * t
 }
 
 fn polyline_dist(pts: &[Pos2], closed: bool, p: Pos2) -> f32 {
