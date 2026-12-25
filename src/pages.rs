@@ -204,6 +204,25 @@ pub fn parse_range(s: &str, n: usize) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+/// Pages (from 0) as a 1-based range list `parse_range` reads back
+/// ("1-3, 7"), in page order.
+pub fn range_text(pages: &[usize]) -> String {
+    let mut v = pages.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let mut j = i;
+        while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+            j += 1;
+        }
+        out.push(if j == i { format!("{}", v[i] + 1) } else { format!("{}-{}", v[i] + 1, v[j] + 1) });
+        i = j + 1;
+    }
+    out.join(", ")
+}
+
 /// Where PDFs pages were inserted from are kept.
 pub fn dir() -> PathBuf {
     crate::sidecar::dir().join("pages")
@@ -1259,6 +1278,9 @@ mod tests {
         assert_eq!(parse_range("3-1", 3).unwrap(), [2, 1, 0]);
         assert!(parse_range("4", 3).is_err());
         assert!(parse_range("x", 3).is_err());
+        assert_eq!(range_text(&[6, 0, 1, 2, 2]), "1-3, 7");
+        assert_eq!(parse_range(&range_text(&[4, 9, 3, 0]), 10).unwrap(), [0, 3, 4, 9]);
+        assert_eq!(range_text(&[]), "");
     }
 
     #[test]
