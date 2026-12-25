@@ -5037,8 +5037,9 @@ impl App {
         // While the Rotate pages window is up, bare keys are its own (so a
         // Backspace meant for its range can't delete the pages it names):
         // Enter turns them, Escape closes it and nothing else.
+        // (A form field being typed in keeps its own Escape.)
         if self.rotate_win.is_some() {
-            if take(Key::Escape, egui::Modifiers::NONE) {
+            if self.field_edit.is_none() && take(Key::Escape, egui::Modifiers::NONE) {
                 self.rotate_win = None;
             } else if !ctx.egui_wants_keyboard_input() && take(Key::Enter, egui::Modifiers::NONE) {
                 self.apply_rotate_win();
@@ -9470,9 +9471,14 @@ impl App {
         egui::Window::new("Rotate pages").open(&mut open).resizable(false).collapsible(false).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Pages");
-                let edit = ui.add(egui::TextEdit::singleline(&mut w.range).desired_width(160.0));
+                let mut out = egui::TextEdit::singleline(&mut w.range).desired_width(160.0).show(ui);
+                let edit = out.response.clone();
                 if std::mem::take(&mut w.focus) {
+                    // All of it chosen: typing replaces what was filled in.
                     edit.request_focus();
+                    let len = w.range.chars().count();
+                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                    out.state.store(ui.ctx(), edit.id);
                 }
                 if edit.changed() {
                     w.error = None;
@@ -13856,6 +13862,19 @@ mod tests {
         app.delete_pages(&[0]);
         app.rotate_window(&ctx);
         assert!(app.rotate_win.is_none(), "its page numbers would name other sheets now");
+        // Typing replaces what was filled in.
+        app.ask_rotate(&[0, 1]);
+        let mut window = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                app.shortcuts(ui.ctx());
+                app.rotate_window(ui.ctx());
+            }).textures_delta.clear();
+        };
+        window(&mut app, vec![]);
+        window(&mut app, vec![]);
+        window(&mut app, vec![egui::Event::Text("4".into())]);
+        assert_eq!(app.rotate_win.as_ref().unwrap().range, "4");
     }
 
     #[test]
