@@ -44,6 +44,7 @@ pub enum Action {
     RotateClockwise,
     RotateCounterclockwise,
     Rotate180,
+    RotatePages,
     Split,
     Overview,
     FitWidth,
@@ -72,7 +73,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 61] = [
+    pub const ALL: [Action; 62] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -120,6 +121,7 @@ impl Action {
         Action::RotateClockwise,
         Action::RotateCounterclockwise,
         Action::Rotate180,
+        Action::RotatePages,
         Action::Split,
         Action::Overview,
         Action::FitWidth,
@@ -176,6 +178,7 @@ impl Action {
             Action::RotateClockwise => "Rotate this page 90° clockwise",
             Action::RotateCounterclockwise => "Rotate this page 90° counterclockwise",
             Action::Rotate180 => "Rotate this page 180°",
+            Action::RotatePages => "Rotate pages…: a range, or only odd or even pages",
             Action::Split => "Split screen (\\)",
             Action::Overview => "Overview (O)",
             Action::FitWidth => "Fit width (W)",
@@ -243,6 +246,7 @@ impl Action {
             Action::RotateClockwise => "↻",
             Action::RotateCounterclockwise => "↺",
             Action::Rotate180 => "⇅",
+            Action::RotatePages => "🔃",
             Action::Split => "◫",
             Action::Overview => "▦",
             Action::FitWidth => "↔",
@@ -285,6 +289,7 @@ impl Action {
             Action::RotateClockwise => "Rotate page right",
             Action::RotateCounterclockwise => "Rotate page left",
             Action::Rotate180 => "Rotate page 180°",
+            Action::RotatePages => "Rotate pages…",
             Action::TurnClockwise => "Rotate right",
             Action::TurnCounterclockwise => "Rotate left",
             Action::FlipHorizontal => "Flip across",
@@ -379,7 +384,7 @@ impl Action {
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale | Snap => 0,
             Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
-            InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => 2,
+            InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 | RotatePages => 2,
             _ => 3,
         }
     }
@@ -418,6 +423,7 @@ impl Action {
             Delete => "remove erase markups",
             DuplicatePage => "page sheet copy clone repeat",
             ExtractPages => "page sheet save split pull out separate export",
+            RotatePages => "page sheet range odd even all scan landscape portrait turn",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
             Split => "side by side compare two",
             Snap => "snap content endpoint corner osnap catch magnet measure accurate",
@@ -492,6 +498,8 @@ mod tests {
     fn every_action_is_listed_once_and_saves_by_name() {
         let mut seen = std::collections::HashSet::new();
         assert!(Action::ALL.iter().all(|a| seen.insert(*a)));
+        let mut icons = std::collections::HashSet::new();
+        assert!(Action::ALL.iter().all(|a| icons.insert(a.icon())), "each icon tells its command apart");
         assert_eq!(serde_json::to_value(Action::RotateCounterclockwise).unwrap(), "rotate_counterclockwise");
         assert!(Action::ALL.iter().all(|a| !a.icon().is_empty() && !a.name().is_empty()));
         assert_eq!(Action::Pen.short(), "Pen");

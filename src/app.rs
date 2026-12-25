@@ -418,6 +418,8 @@ enum PageOp {
     Duplicate(Vec<usize>),
     /// Turn the pages clockwise by this many degrees (90, 180, -90).
     Rotate(Vec<usize>, i32),
+    /// Open the Rotate pages window with these pages filled in.
+    RotateMany(Vec<usize>),
     /// Save the pages as a PDF of their own, with their markups.
     Extract(Vec<usize>),
 }
@@ -432,6 +434,23 @@ struct InsertWin {
     name: String,
     sizes: Vec<Vec2>,
     range: String,
+    error: Option<String>,
+}
+
+/// The Rotate pages window: which pages, which way, and whether only the
+/// odd or even ones of them.
+struct RotateWin {
+    /// The document it was opened on (it closes if another is shown).
+    doc: Option<PathBuf>,
+    /// The pages' arrangement and count then: it closes if they change, as
+    /// its page numbers would name other sheets.
+    layout: (Option<crate::pages::Layout>, usize),
+    /// Put the typing cursor in the range (on opening, and after an error).
+    focus: bool,
+    range: String,
+    degrees: i32,
+    /// None: all of them; Some(true): odd page numbers; Some(false): even.
+    odd: Option<bool>,
     error: Option<String>,
 }
 
@@ -650,6 +669,7 @@ pub struct App {
     inserting: Option<(PathBuf, Anchor, PathBuf)>,
     /// The window for choosing which of its pages to insert.
     insert_win: Option<InsertWin>,
+    rotate_win: Option<RotateWin>,
     /// Measurement (or calibration line) being clicked out: its page and points so far.
     building: Option<(usize, Vec<Pos2>)>,
     scale_win: ScaleWin,
@@ -926,6 +946,7 @@ impl App {
             page_op: None,
             inserting: None,
             insert_win: None,
+            rotate_win: None,
             building: None,
             scale_win: ScaleWin::default(),
             find: Find::default(),
@@ -5013,6 +5034,18 @@ impl App {
                 self.switch_tab((self.cur_tab + 1) % n);
             }
         }
+        // While the Rotate pages window is up, bare keys are its own (so a
+        // Backspace meant for its range can't delete the pages it names):
+        // Enter turns them, Escape closes it and nothing else.
+        // (A form field being typed in keeps its own Escape.)
+        if self.rotate_win.is_some() {
+            if self.field_edit.is_none() && take(Key::Escape, egui::Modifiers::NONE) {
+                self.rotate_win = None;
+            } else if !ctx.egui_wants_keyboard_input() && take(Key::Enter, egui::Modifiers::NONE) {
+                self.apply_rotate_win();
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -7146,7 +7179,7 @@ impl App {
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
             Action::ExportEditable => self.path.is_some(),
-            Action::InsertPage | Action::DuplicatePage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 => pages,
+            Action::InsertPage | Action::DuplicatePage | Action::RotateClockwise | Action::RotateCounterclockwise | Action::Rotate180 | Action::RotatePages => pages,
             Action::DeletePage => pages && self.pages.len() > 1,
             Action::ExtractPages => doc && self.path.is_some(),
             Action::Export => self.path.is_some(),
@@ -7201,6 +7234,10 @@ impl App {
                 };
                 let pages = self.action_pages();
                 self.rotate_pages(&pages, deg);
+            }
+            Action::RotatePages => {
+                let pages = self.action_pages();
+                self.ask_rotate(&pages);
             }
             Action::Split => self.toggle_split(),
             Action::Snap => self.toggle_snap(),
@@ -9397,6 +9434,110 @@ impl App {
         }
     }
 
+    /// Opens the Rotate pages window with `pages` (the page shown, or those
+    /// picked in the overview) filled in.
+    fn ask_rotate(&mut self, pages: &[usize]) {
+        if !self.can_arrange() || self.pages.is_empty() {
+            return;
+        }
+        let range = crate::pages::range_text(pages);
+        self.rotate_win = Some(RotateWin { doc: self.path.clone(), layout: (self.layout.clone(), self.pages.len()), focus: true, range: if range.is_empty() { "all".into() } else { range }, degrees: 90, odd: None, error: None });
+    }
+
+    /// The pages the Rotate pages window would turn, from 0, in page order.
+    fn rotate_targets(w: &RotateWin, n: usize) -> Result<Vec<usize>, String> {
+        if w.range.trim().is_empty() {
+            return Err("Type the pages, or all".into());
+        }
+        let mut pages = crate::pages::parse_range(&w.range, n)?;
+        pages.sort_unstable();
+        pages.dedup();
+        // Page numbers count from 1: page index 0 is page 1, an odd one.
+        pages.retain(|p| w.odd.map_or(true, |odd| (p % 2 == 0) == odd));
+        if pages.is_empty() {
+            return Err("No pages chosen".into());
+        }
+        Ok(pages)
+    }
+
+    fn rotate_window(&mut self, ctx: &egui::Context) {
+        let n = self.pages.len();
+        let Some(w) = &mut self.rotate_win else { return };
+        if w.doc != self.path || w.layout.0 != self.layout || w.layout.1 != self.pages.len() {
+            self.rotate_win = None;
+            return;
+        }
+        let (mut open, mut go, mut cancel) = (true, false, false);
+        egui::Window::new("Rotate pages").open(&mut open).resizable(false).collapsible(false).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Pages");
+                let mut out = egui::TextEdit::singleline(&mut w.range).desired_width(160.0).show(ui);
+                let edit = out.response.clone();
+                if std::mem::take(&mut w.focus) {
+                    // All of it chosen: typing replaces what was filled in.
+                    edit.request_focus();
+                    let len = w.range.chars().count();
+                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                    out.state.store(ui.ctx(), edit.id);
+                }
+                if edit.changed() {
+                    w.error = None;
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    go = true;
+                }
+            });
+            ui.weak(format!("all, or e.g. 1-3, 7 (of {n})"));
+            ui.horizontal(|ui| {
+                for (odd, name) in [(None, "All of them"), (Some(true), "Odd pages"), (Some(false), "Even pages")] {
+                    if ui.radio_value(&mut w.odd, odd, name).changed() {
+                        w.error = None;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                for (deg, name) in [(90, "90° clockwise"), (180, "180°"), (-90, "90° counterclockwise")] {
+                    ui.radio_value(&mut w.degrees, deg, name);
+                }
+            });
+            if let Some(e) = &w.error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Rotate").clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if !open || cancel {
+            self.rotate_win = None;
+            return;
+        }
+        if go {
+            self.apply_rotate_win();
+        }
+    }
+
+    /// Turns the pages the Rotate pages window names, closing it, or says
+    /// why it can't.
+    fn apply_rotate_win(&mut self) {
+        let Some(w) = &mut self.rotate_win else { return };
+        match Self::rotate_targets(w, self.pages.len()) {
+            Ok(pages) => {
+                let degrees = w.degrees;
+                self.rotate_win = None;
+                self.rotate_pages(&pages, degrees);
+            }
+            Err(e) => {
+                w.error = Some(e);
+                w.focus = true;
+            }
+        }
+    }
+
     fn insert_from(&mut self, w: InsertWin, picked: Vec<usize>) {
         if !self.can_arrange() {
             return;
@@ -9449,6 +9590,9 @@ impl App {
                 op = Some(PageOp::Rotate(pages.clone(), deg));
             }
         }
+        if ui.button("Rotate pages…").on_hover_text("A range of pages, or only the odd or even ones").clicked() {
+            op = Some(PageOp::RotateMany(pages.clone()));
+        }
         ui.separator();
         let label = if pages.len() == 1 { format!("Delete page {}", i + 1) } else { format!("Delete {} pages", pages.len()) };
         if ui.button(label).clicked() {
@@ -9470,6 +9614,7 @@ impl App {
             Some(PageOp::Delete(pages)) => self.delete_pages(&pages),
             Some(PageOp::Duplicate(pages)) => self.duplicate_pages(&pages),
             Some(PageOp::Rotate(pages, deg)) => self.rotate_pages(&pages, deg),
+            Some(PageOp::RotateMany(pages)) => self.ask_rotate(&pages),
             Some(PageOp::Extract(pages)) => self.extract(&pages),
             None => {}
         }
@@ -10350,6 +10495,7 @@ impl eframe::App for App {
         self.find_bar(&ctx);
         self.new_doc_window(&ctx);
         self.insert_window(&ctx);
+        self.rotate_window(&ctx);
         self.page_op();
         self.finish_page_drag(&ctx);
         self.help(&ctx);
@@ -13648,6 +13794,87 @@ mod tests {
         assert_eq!(app.pages, sizes);
         let Kind::Line { a, .. } = app.find(line).unwrap().kind else { panic!() };
         assert_eq!(a, pos2(10.0, 20.0));
+    }
+
+    #[test]
+    fn rotate_pages_turns_a_range_or_its_odd_or_even_pages() {
+        let sizes = [vec2(600.0, 800.0); 6];
+        let mut app = with_pages(app(), &sizes);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        let turned = |app: &App| -> Vec<u16> { (0..6).map(|i| app.layout.as_ref().map_or(0, |l| l.pages[i].rotate)).collect() };
+        // Opened from the overview's picks, they're filled in.
+        app.overview = true;
+        app.page_sel = [1, 2, 4].into_iter().collect();
+        app.run_action(Action::RotatePages);
+        assert_eq!(app.rotate_win.as_ref().unwrap().range, "2-3, 5");
+        // Odd pages of 1-5, counterclockwise: 1, 3 and 5.
+        let w = app.rotate_win.as_mut().unwrap();
+        w.range = "1-5".into();
+        w.odd = Some(true);
+        w.degrees = -90;
+        app.apply_rotate_win();
+        assert!(app.rotate_win.is_none());
+        assert_eq!(turned(&app), [270, 0, 270, 0, 270, 0]);
+        assert_eq!(app.pages[0], vec2(800.0, 600.0));
+        // Even pages of all of them, 180°, as one undo step.
+        app.ask_rotate(&[]);
+        let w = app.rotate_win.as_mut().unwrap();
+        assert_eq!(w.range, "all");
+        w.odd = Some(false);
+        w.degrees = 180;
+        app.apply_rotate_win();
+        assert_eq!(turned(&app), [270, 180, 270, 180, 270, 180]);
+        app.undo();
+        assert_eq!(turned(&app), [270, 0, 270, 0, 270, 0]);
+        // A range with no page left in it, or one that isn't there, says so and stays open.
+        app.ask_rotate(&[1]);
+        let w = app.rotate_win.as_mut().unwrap();
+        w.odd = Some(true);
+        app.apply_rotate_win();
+        assert_eq!(app.rotate_win.as_ref().unwrap().error.as_deref(), Some("No pages chosen"));
+        app.rotate_win.as_mut().unwrap().range = "9".into();
+        app.apply_rotate_win();
+        assert!(app.rotate_win.as_ref().unwrap().error.as_deref().unwrap().contains("isn't there"));
+        assert_eq!(turned(&app), [270, 0, 270, 0, 270, 0]);
+        app.rotate_win.as_mut().unwrap().range = " ".into();
+        app.apply_rotate_win();
+        assert_eq!(app.rotate_win.as_ref().unwrap().error.as_deref(), Some("Type the pages, or all"), "an emptied range isn't every page");
+        // Keys while it's up are its own: Backspace doesn't delete the picked pages, Escape only closes it.
+        let ctx = egui::Context::default();
+        let key = |k: Key| vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        };
+        app.page_sel = [1, 2].into_iter().collect();
+        frame(&mut app, key(Key::Backspace));
+        frame(&mut app, key(Key::Delete));
+        assert_eq!(app.pages.len(), 6);
+        frame(&mut app, key(Key::Escape));
+        assert!(app.rotate_win.is_none());
+        assert_eq!(app.page_sel.len(), 2, "the picks stay");
+        // Enter turns them; a change to the pages closes it first.
+        app.ask_rotate(&[1]);
+        frame(&mut app, key(Key::Enter));
+        assert!(app.rotate_win.is_none());
+        assert_eq!(turned(&app)[1], 90);
+        app.ask_rotate(&[3]);
+        app.delete_pages(&[0]);
+        app.rotate_window(&ctx);
+        assert!(app.rotate_win.is_none(), "its page numbers would name other sheets now");
+        // Typing replaces what was filled in.
+        app.ask_rotate(&[0, 1]);
+        let mut window = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                app.shortcuts(ui.ctx());
+                app.rotate_window(ui.ctx());
+            }).textures_delta.clear();
+        };
+        window(&mut app, vec![]);
+        window(&mut app, vec![]);
+        window(&mut app, vec![egui::Event::Text("4".into())]);
+        assert_eq!(app.rotate_win.as_ref().unwrap().range, "4");
     }
 
     #[test]
