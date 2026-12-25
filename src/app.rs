@@ -442,6 +442,11 @@ struct InsertWin {
 struct RotateWin {
     /// The document it was opened on (it closes if another is shown).
     doc: Option<PathBuf>,
+    /// The pages' arrangement and count then: it closes if they change, as
+    /// its page numbers would name other sheets.
+    layout: (Option<crate::pages::Layout>, usize),
+    /// Put the typing cursor in the range (on opening, and after an error).
+    focus: bool,
     range: String,
     degrees: i32,
     /// None: all of them; Some(true): odd page numbers; Some(false): even.
@@ -5029,6 +5034,17 @@ impl App {
                 self.switch_tab((self.cur_tab + 1) % n);
             }
         }
+        // While the Rotate pages window is up, bare keys are its own (so a
+        // Backspace meant for its range can't delete the pages it names):
+        // Enter turns them, Escape closes it and nothing else.
+        if self.rotate_win.is_some() {
+            if take(Key::Escape, egui::Modifiers::NONE) {
+                self.rotate_win = None;
+            } else if !ctx.egui_wants_keyboard_input() && take(Key::Enter, egui::Modifiers::NONE) {
+                self.apply_rotate_win();
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -9424,11 +9440,14 @@ impl App {
             return;
         }
         let range = crate::pages::range_text(pages);
-        self.rotate_win = Some(RotateWin { doc: self.path.clone(), range: if range.is_empty() { "all".into() } else { range }, degrees: 90, odd: None, error: None });
+        self.rotate_win = Some(RotateWin { doc: self.path.clone(), layout: (self.layout.clone(), self.pages.len()), focus: true, range: if range.is_empty() { "all".into() } else { range }, degrees: 90, odd: None, error: None });
     }
 
     /// The pages the Rotate pages window would turn, from 0, in page order.
     fn rotate_targets(w: &RotateWin, n: usize) -> Result<Vec<usize>, String> {
+        if w.range.trim().is_empty() {
+            return Err("Type the pages, or all".into());
+        }
         let mut pages = crate::pages::parse_range(&w.range, n)?;
         pages.sort_unstable();
         pages.dedup();
@@ -9443,7 +9462,7 @@ impl App {
     fn rotate_window(&mut self, ctx: &egui::Context) {
         let n = self.pages.len();
         let Some(w) = &mut self.rotate_win else { return };
-        if w.doc != self.path {
+        if w.doc != self.path || w.layout.0 != self.layout || w.layout.1 != self.pages.len() {
             self.rotate_win = None;
             return;
         }
@@ -9452,6 +9471,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Pages");
                 let edit = ui.add(egui::TextEdit::singleline(&mut w.range).desired_width(160.0));
+                if std::mem::take(&mut w.focus) {
+                    edit.request_focus();
+                }
                 if edit.changed() {
                     w.error = None;
                 }
@@ -9483,9 +9505,6 @@ impl App {
                     cancel = true;
                 }
             });
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                cancel = true;
-            }
         });
         if !open || cancel {
             self.rotate_win = None;
@@ -9506,7 +9525,10 @@ impl App {
                 self.rotate_win = None;
                 self.rotate_pages(&pages, degrees);
             }
-            Err(e) => w.error = Some(e),
+            Err(e) => {
+                w.error = Some(e);
+                w.focus = true;
+            }
         }
     }
 
@@ -13808,6 +13830,32 @@ mod tests {
         app.apply_rotate_win();
         assert!(app.rotate_win.as_ref().unwrap().error.as_deref().unwrap().contains("isn't there"));
         assert_eq!(turned(&app), [270, 0, 270, 0, 270, 0]);
+        app.rotate_win.as_mut().unwrap().range = " ".into();
+        app.apply_rotate_win();
+        assert_eq!(app.rotate_win.as_ref().unwrap().error.as_deref(), Some("Type the pages, or all"), "an emptied range isn't every page");
+        // Keys while it's up are its own: Backspace doesn't delete the picked pages, Escape only closes it.
+        let ctx = egui::Context::default();
+        let key = |k: Key| vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        };
+        app.page_sel = [1, 2].into_iter().collect();
+        frame(&mut app, key(Key::Backspace));
+        frame(&mut app, key(Key::Delete));
+        assert_eq!(app.pages.len(), 6);
+        frame(&mut app, key(Key::Escape));
+        assert!(app.rotate_win.is_none());
+        assert_eq!(app.page_sel.len(), 2, "the picks stay");
+        // Enter turns them; a change to the pages closes it first.
+        app.ask_rotate(&[1]);
+        frame(&mut app, key(Key::Enter));
+        assert!(app.rotate_win.is_none());
+        assert_eq!(turned(&app)[1], 90);
+        app.ask_rotate(&[3]);
+        app.delete_pages(&[0]);
+        app.rotate_window(&ctx);
+        assert!(app.rotate_win.is_none(), "its page numbers would name other sheets now");
     }
 
     #[test]

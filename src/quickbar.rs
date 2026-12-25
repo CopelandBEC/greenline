@@ -246,7 +246,7 @@ impl Action {
             Action::RotateClockwise => "↻",
             Action::RotateCounterclockwise => "↺",
             Action::Rotate180 => "⇅",
-            Action::RotatePages => "⟳",
+            Action::RotatePages => "🔃",
             Action::Split => "◫",
             Action::Overview => "▦",
             Action::FitWidth => "↔",
@@ -498,6 +498,8 @@ mod tests {
     fn every_action_is_listed_once_and_saves_by_name() {
         let mut seen = std::collections::HashSet::new();
         assert!(Action::ALL.iter().all(|a| seen.insert(*a)));
+        let mut icons = std::collections::HashSet::new();
+        assert!(Action::ALL.iter().all(|a| icons.insert(a.icon())), "each icon tells its command apart");
         assert_eq!(serde_json::to_value(Action::RotateCounterclockwise).unwrap(), "rotate_counterclockwise");
         assert!(Action::ALL.iter().all(|a| !a.icon().is_empty() && !a.name().is_empty()));
         assert_eq!(Action::Pen.short(), "Pen");
