@@ -150,7 +150,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "Exporting and Bluebeam",
         intro: &[
-            "A flattened export draws your markups into a copy of the PDF, the same for anyone who opens it.",
+            "A flattened export draws your markups into a copy of the PDF, the same for anyone who opens it. Opened in Greenline again, its markups come back as markups (unless the page was changed elsewhere).",
             "An editable export keeps them as comments, which Bluebeam Revu and Acrobat can move and edit. Open that file in Greenline again and what was changed there comes back as Greenline markups.",
             "Comments carry your name (set it in Settings).",
         ],

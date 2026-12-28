@@ -19,11 +19,18 @@
 //! Annotations named for another export's token (pages inserted from one) are
 //! left as the PDF annotations they are, as is one whose markup can't come
 //! back (its image missing), so nothing carried is ever lost from view.
-//! Flattened markups are burned into the sheet, so they aren't carried. An
+//! Markups flattened in Greenline are part of the sheet, so they aren't carried. An
 //! annotation edited in another app (2.3's, which are native: its text,
 //! size, points, color, width, fill, ends) comes back edited
 //! (`native::revise`, from the file as saved there); a 2.2 stamp resized there
 //! comes back as it was exported, where it is now.
+//!
+//! A flattened export carries its markups too, burned into its pages rather
+//! than annotations: each page's burned markups are its last page objects
+//! (`Burned`, after any erasures). Opened with no markups of its own, a page
+//! still as exported (as many objects, the same size and turn) gives them
+//! back as markups and is shown without those objects (`strip`), so they can
+//! be edited or unflattened; a page changed since keeps them as drawing.
 
 use crate::annot::{Annot, Kind};
 use crate::measure::Scale;
@@ -58,6 +65,32 @@ pub struct Carried {
     /// (and 2.2's, whose stamps had none).
     #[serde(default)]
     pub format: u32,
+    /// A flattened export's: where each page's markups were burned in (none: an editable export).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub burned: Vec<Burned>,
+}
+
+/// Page `page`'s markups in a flattened export: its page objects `from..to`,
+/// the last of them (an erasure, part of the sheet, comes before).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Burned {
+    pub page: usize,
+    pub from: usize,
+    pub to: usize,
+}
+
+/// The burned pages of `c` that are still as exported in `doc` (the same
+/// place, size, turn and number of objects): theirs come back as markups.
+fn unburnable<'c>(doc: &PdfDocument, c: &'c Carried) -> Vec<&'c Burned> {
+    let sizes = crate::render::page_sizes(doc).unwrap_or_default();
+    c.burned
+        .iter()
+        .filter(|b| {
+            let (Some(then), Some(size), Ok(page)) = (c.pages.get(b.page), sizes.get(b.page), doc.pages().get(b.page as PdfPageIndex)) else { return false };
+            let rotate = page.rotation().map_or(u16::MAX, rotate_degrees);
+            b.from <= b.to && page.objects().len() == b.to && rotate == then.rotate && (egui::vec2(then.size[0], then.size[1]) - *size).length() <= 0.5
+        })
+        .collect()
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -243,6 +276,17 @@ fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool) -> anyhow::Resul
         return Ok(());
     }
     let Some(c) = parse(doc) else { return Ok(()) };
+    // A flattened export's markups, out of the pages they're burned into
+    // (where they come back as markups), the page's content written again
+    // without them (so a page copied elsewhere leaves them behind too).
+    for b in unburnable(doc, &c).into_iter().filter(|b| only(b.page)) {
+        let mut page = doc.pages().get(b.page as PdfPageIndex)?;
+        page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+        for i in (b.from..b.to).rev() {
+            page.objects_mut().remove_object_at_index(i as PdfPageObjectIndex)?;
+        }
+        page.regenerate_content()?;
+    }
     for (_, mut page) in doc.pages().iter().enumerate().filter(|(i, _)| only(*i)) {
         let ours: Vec<PdfPageAnnotationIndex> = page
             .annotations()
@@ -440,6 +484,10 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             out.push(b);
             out.extend(more);
         }
+    }
+    // A flattened export's, back where they were burned in, on pages still as exported.
+    for b in unburnable(doc, &c) {
+        out.extend(c.annots.iter().filter(|a| a.page == b.page && usable(a)).cloned());
     }
     let homes = homes(doc, &c, &sv);
     let mut scales = Vec::new();
