@@ -121,7 +121,7 @@ pub const SECTIONS: &[Section] = &[
             "Moving or deleting pages never touches the PDF: it's how Greenline shows and exports it.",
         ],
         rows: &[
-            row(&["Wheel", "Ctrl+wheel"], "Scroll / zoom at the pointer"),
+            row(&["Wheel", "Ctrl+wheel"], "Scroll / zoom at the pointer (Settings can swap them, as in Revu, set the wheel's speed and how documents open)"),
             row(&["Space+drag", "Middle drag"], "Pan (right-drag too)"),
             row(&["PgUp", "PgDn"], "Previous / next page (← → Home End too)"),
             row(&["W", "F", "G"], "Fit width / fit page / go to page"),

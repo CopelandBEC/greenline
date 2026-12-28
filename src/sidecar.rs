@@ -123,7 +123,37 @@ pub struct Prefs {
     pub recent_colors: Vec<[u8; 3]>,
     /// Whether split screen's two sides scroll together.
     pub split_sync: SplitSync,
+    /// The wheel zooms, and scrolls with Ctrl (as in Revu); off: the other way round.
+    pub wheel_zooms: bool,
+    /// How far a turn of the wheel scrolls or zooms (1: the standard amount).
+    pub wheel_speed: f32,
+    /// How a document is shown when it opens.
+    pub open_zoom: OpenZoom,
 }
+
+/// How a document is shown when it opens.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenZoom {
+    #[default]
+    FitWidth,
+    FitPage,
+    ActualSize,
+}
+
+impl OpenZoom {
+    pub const ALL: [OpenZoom; 3] = [OpenZoom::FitWidth, OpenZoom::FitPage, OpenZoom::ActualSize];
+    pub fn name(self) -> &'static str {
+        match self {
+            OpenZoom::FitWidth => "Fit width",
+            OpenZoom::FitPage => "Fit page",
+            OpenZoom::ActualSize => "Actual size",
+        }
+    }
+}
+
+/// The wheel speed's range in Settings (`Prefs::wheel_speed`).
+pub const WHEEL_SPEEDS: std::ops::RangeInclusive<f32> = 0.25..=3.0;
 
 /// How split screen's two sides follow each other.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -170,6 +200,9 @@ impl Default for Prefs {
             snap: true,
             template_dir: None,
             split_sync: SplitSync::Off,
+            wheel_zooms: false,
+            wheel_speed: 1.0,
+            open_zoom: OpenZoom::FitWidth,
         }
     }
 }
