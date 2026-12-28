@@ -179,10 +179,6 @@ struct FieldEdit {
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
 /// (pixels at that scale) and the scale's bits.
 type TileKey = (usize, [i32; 2], u32);
-/// Split screen scrolling together: what the last frame's sync left. A change of `key`
-/// (which side is active, the documents or page tab shown, the active side's size) is a
-/// new start, not a move to follow; `views` and `pages` (each side's top page) tell
-/// which side moved since.
 /// A turn of the wheel, when it zooms (`App::wheel_turn`): whether it zooms (once its
 /// first movement has decided), its last event, the keys it was decided by, and whether
 /// it's a touchpad gesture (from its start to its end).
@@ -201,6 +197,10 @@ fn strip_ctrl(m: &mut egui::Modifiers) {
     m.mac_cmd = false;
 }
 
+/// Split screen scrolling together: what the last frame's sync left. A change of `key`
+/// (which side is active, the documents or page tab shown, the active side's size) is a
+/// new start, not a move to follow; `views` and `pages` (each side's top page) tell
+/// which side moved since.
 #[derive(Clone, Copy, PartialEq)]
 struct SyncSeen {
     key: (bool, u64, Option<u64>, u64, Vec2),
@@ -2695,12 +2695,42 @@ impl App {
         for e in raw.events.iter_mut() {
             match e {
                 egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
-                egui::Event::PointerGone => self.pointer_at = None,
-                egui::Event::MouseWheel { delta, modifiers, phase, .. } => {
+                egui::Event::PointerGone => {
+                    self.pointer_at = None;
+                    self.wheel_turn = None;
+                }
+                egui::Event::MouseWheel { delta, modifiers, phase, unit } => {
+                    // A touchpad gesture's start and end, wherever the pointer is (egui keeps a
+                    // gesture's starting keys throughout: it starts clean, its keys kept here).
+                    if zooms {
+                        match phase {
+                            egui::TouchPhase::Start => {
+                                self.wheel_turn = Some(WheelTurn { zoom: None, at: std::time::Instant::now(), keys: *modifiers, gesture: true });
+                                strip_ctrl(modifiers);
+                                continue;
+                            }
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                                self.wheel_turn = None;
+                                strip_ctrl(modifiers);
+                                continue;
+                            }
+                            egui::TouchPhase::Move => {}
+                        }
+                        // A wheel's notches are never part of a touchpad gesture (its End missed).
+                        if *unit != egui::MouseWheelUnit::Point && self.wheel_turn.is_some_and(|t| t.gesture) {
+                            self.wheel_turn = None;
+                        }
+                    }
                     let Some(p) = self.pointer_at else { continue };
                     let on_drawing = self.pane_rects.iter().any(|r| r.contains(p)) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background);
                     if !on_drawing {
-                        self.wheel_turn = None;
+                        // Off the drawing a gesture still keeps its keys (egui does), other turns end.
+                        if self.wheel_turn.is_some_and(|t| !t.gesture) {
+                            self.wheel_turn = None;
+                        }
+                        if zooms && self.wheel_turn.is_some_and(|t| t.gesture) {
+                            strip_ctrl(modifiers);
+                        }
                         continue;
                     }
                     *delta *= speed;
@@ -2713,20 +2743,6 @@ impl App {
                     // other turns until a pause or other keys.
                     let now = std::time::Instant::now();
                     let held = *modifiers;
-                    match phase {
-                        egui::TouchPhase::Start => {
-                            // egui keeps a gesture's starting keys throughout: start it clean.
-                            self.wheel_turn = Some(WheelTurn { zoom: None, at: now, keys: held, gesture: true });
-                            strip_ctrl(modifiers);
-                            continue;
-                        }
-                        egui::TouchPhase::End | egui::TouchPhase::Cancel => {
-                            self.wheel_turn = None;
-                            strip_ctrl(modifiers);
-                            continue;
-                        }
-                        egui::TouchPhase::Move => {}
-                    }
                     let turn = self.wheel_turn.filter(|t| t.gesture || (t.keys == held && now.duration_since(t.at).as_secs_f32() < 0.3));
                     let keys = turn.map_or(held, |t| if t.gesture && t.zoom.is_none() { t.keys | held } else { t.keys });
                     let zoom = turn.and_then(|t| t.zoom).unwrap_or_else(|| !(keys.command || keys.ctrl || keys.shift || keys.alt) && delta.y.abs() >= delta.x.abs());
@@ -13308,6 +13324,15 @@ mod tests {
         for keys in [[ctrl; 3], [ctrl, none, none], [ctrl, ctrl, none], [none, ctrl, ctrl]] {
             assert_eq!(swipe_with(&mut app, &mut frame, down, keys), 1.0, "{keys:?}");
         }
+        // A gesture whose End came after the pointer left: a Ctrl+wheel notch later still scrolls.
+        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
+        frame(&mut app, vec![ev(Vec2::ZERO, egui::TouchPhase::Start, none), ev(vec2(0.0, -40.0), egui::TouchPhase::Move, none), egui::Event::PointerGone, ev(Vec2::ZERO, egui::TouchPhase::End, none)], none);
+        for _ in 0..30 {
+            frame(&mut app, vec![], none);
+        }
+        app.goto_page(2);
+        let (z, _) = turn(&mut app, &mut frame, on, ctrl, ctrl);
+        assert_eq!(z, 1.0);
         let z = swipe_with(&mut app, &mut frame, [vec2(0.0, -40.0), vec2(-30.0, -40.0)], [none, none, ctrl]);
         assert!((z - (-80.0f32 / 200.0).exp()).abs() < 0.01, "Ctrl pressed after it started: still a zoom, upright only: {z}");
         std::thread::sleep(std::time::Duration::from_millis(350));
