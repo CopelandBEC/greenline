@@ -207,6 +207,10 @@ struct InfoPop {
     author: String,
     /// The fields typed in since they were loaded: subject, comment, author.
     edited: [bool; 3],
+    /// Those the markups differed in when loaded (left blank: not put on them blank).
+    several: [bool; 3],
+    /// The document (render generation) the markups are in: ids are per document.
+    generation: u64,
 }
 
 /// Split screen scrolling together: what the last frame's sync left. A change of `key`
@@ -820,6 +824,9 @@ pub struct App {
     dim_edit: Option<(u64, String)>,
     /// The properties popover, when it's open (or pinned: `Prefs::props_pinned`).
     info_pop: Option<InfoPop>,
+    /// A properties field had the keyboard this frame: its Enter, Esc and Alt+Enter
+    /// are its own, not the drawing's (the pinned pane is drawn before `shortcuts`).
+    info_keys: bool,
     /// Match format: the look picked up, given to each markup clicked (Esc ends).
     matching: Option<Annot>,
     /// The color menu's custom picker, before it's used.
@@ -1071,6 +1078,7 @@ impl App {
             text_hl: None,
             dim_edit: None,
             info_pop: None,
+            info_keys: false,
             matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
@@ -2387,6 +2395,10 @@ impl App {
             any |= crate::annot::Info::stamp(a, &author, now, false);
         }
         self.dirty |= any;
+        // Fields shown untouched show the author and dates just given.
+        if any && self.info_pop.as_ref().is_some_and(|p| p.edited == [false; 3]) {
+            self.reload_info();
+        }
     }
 
     /// A date (and time) on this computer's clock, in the stamp panel's date format.
@@ -2441,19 +2453,16 @@ impl App {
     /// The fields as the selection has them (one shared value, else blank).
     fn load_info(&self) -> InfoPop {
         let picked: Vec<&Annot> = self.selected.iter().filter_map(|&id| self.find(id)).collect();
-        let same = |f: &dyn Fn(&Annot) -> &str| -> String {
+        let same = |f: &dyn Fn(&Annot) -> &str| -> (String, bool) {
             match picked.split_first() {
-                Some((a, rest)) if rest.iter().all(|b| f(b) == f(a)) => f(a).to_string(),
-                _ => String::new(),
+                Some((a, rest)) if rest.iter().all(|b| f(b) == f(a)) => (f(a).to_string(), false),
+                _ => (String::new(), picked.len() > 1),
             }
         };
-        InfoPop {
-            ids: picked.iter().map(|a| a.id).collect(),
-            subject: same(&|a| a.info.subject.as_str()),
-            comment: same(&|a| a.info.comment.as_str()),
-            author: same(&|a| a.info.author.as_str()),
-            edited: [false; 3],
-        }
+        let (subject, s) = same(&|a| a.info.subject.as_str());
+        let (comment, c) = same(&|a| a.info.comment.as_str());
+        let (author, w) = same(&|a| a.info.author.as_str());
+        InfoPop { ids: picked.iter().map(|a| a.id).collect(), subject, comment, author, edited: [false; 3], several: [s, c, w], generation: self.generation }
     }
 
     /// What was typed in the popover, put on the markups it showed (not locked
@@ -2463,7 +2472,15 @@ impl App {
         if pop.edited == [false; 3] {
             return;
         }
-        let edited = std::mem::take(&mut pop.edited);
+        let mut edited = std::mem::take(&mut pop.edited);
+        // Another document's markups have the same ids: what was typed for those isn't for these.
+        if pop.generation != self.generation {
+            return;
+        }
+        // A field the markups differed in, left blank, keeps what each has.
+        for (k, v) in [pop.subject.trim(), pop.comment.trim(), pop.author.trim()].into_iter().enumerate() {
+            edited[k] &= !(pop.several[k] && v.is_empty());
+        }
         let (ids, subject, comment, author) = (pop.ids.clone(), pop.subject.trim().to_string(), pop.comment.trim_end().to_string(), pop.author.trim().to_string());
         let mut new = Vec::new();
         for (i, a) in self.annots.iter().enumerate().filter(|(_, a)| ids.contains(&a.id) && !a.style.locked) {
@@ -2495,7 +2512,7 @@ impl App {
     fn info_popover(&mut self, ctx: &egui::Context) {
         // It follows the selection: what was typed goes on the markups it was typed for.
         let shown: Vec<u64> = self.selected.iter().copied().filter(|&id| self.find(id).is_some()).collect();
-        if self.info_pop.as_ref().is_some_and(|p| p.ids != shown) {
+        if self.info_pop.as_ref().is_some_and(|p| p.ids != shown || p.generation != self.generation) {
             self.commit_info();
             if shown.is_empty() && !self.prefs.props_pinned {
                 self.info_pop = None;
@@ -2506,12 +2523,15 @@ impl App {
         if self.prefs.props_pinned && self.info_pop.is_none() {
             self.info_pop = Some(self.load_info());
         }
+        if self.overview && !self.prefs.props_pinned {
+            self.close_info();
+        }
         if self.info_pop.is_none() || self.prefs.props_pinned || self.overview {
             return;
         }
         // Beside the selection on screen, kept in the window.
         let mut around = Rect::NOTHING;
-        for a in self.selected.iter().filter_map(|&id| self.find(id)) {
+        for a in self.selected.iter().filter_map(|&id| self.find(id)).filter(|a| a.page < self.pages.len()) {
             let b = a.bounds();
             around = around.union(Rect::from_two_pos(self.page_to_screen(a.page, b.min), self.page_to_screen(a.page, b.max)));
         }
@@ -2560,7 +2580,7 @@ impl App {
         let Some(mut pop) = self.info_pop.take() else { return };
         let locked = picked.iter().all(|a| a.style.locked);
         let comments = picked.iter().all(annot::Info::takes_comment);
-        let mut leave = false;
+        let (mut leave, mut keys) = (false, false);
         ui.add_enabled_ui(!locked, |ui| {
             egui::Grid::new("greenline-properties-grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                 let several = |f: &dyn Fn(&Annot) -> String| picked.iter().any(|b| f(b) != f(&picked[0]));
@@ -2569,6 +2589,7 @@ impl App {
                 let r = ui.add(egui::TextEdit::singleline(&mut pop.subject).hint_text(hint).desired_width(f32::INFINITY));
                 pop.edited[0] |= r.changed();
                 leave |= r.lost_focus();
+                keys |= r.has_focus() || r.lost_focus();
                 ui.end_row();
                 if comments {
                     ui.label("Comment");
@@ -2576,13 +2597,16 @@ impl App {
                     let r = ui.add(egui::TextEdit::multiline(&mut pop.comment).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
                     pop.edited[1] |= r.changed();
                     leave |= r.lost_focus();
+                    keys |= r.has_focus() || r.lost_focus();
                     ui.end_row();
                 }
                 ui.label("Author");
-                let hint = if several(&|a| a.info.author.clone()) { "Several".to_string() } else if picked[0].info.author.is_empty() { self.author() } else { String::new() };
+                // Not yet saved: who it will be put down to.
+                let hint = if several(&|a| a.info.author.clone()) { "Several".to_string() } else if picked[0].info.author.is_empty() && picked[0].info.seen.is_none() { self.author() } else { String::new() };
                 let r = ui.add(egui::TextEdit::singleline(&mut pop.author).hint_text(hint).desired_width(f32::INFINITY));
                 pop.edited[2] |= r.changed();
                 leave |= r.lost_focus();
+                keys |= r.has_focus() || r.lost_focus();
                 ui.end_row();
             });
         });
@@ -2593,11 +2617,15 @@ impl App {
                 _ => ui.weak("Notes and measurements keep their own text as their comment."),
             };
         }
+        self.info_keys |= keys;
         if let [a] = &picked[..] {
-            let date = |t: Option<i64>| t.map_or_else(|| "Not yet saved".to_string(), |t| self.local_date(t));
-            ui.weak(format!("Made {}", date(a.info.created)));
-            if a.info.modified.is_some() {
-                ui.weak(format!("Changed {}", date(a.info.modified)));
+            match a.info.created {
+                Some(t) => ui.weak(format!("Made {}", self.local_date(t))),
+                None if a.info.seen.is_none() => ui.weak("Not yet saved"),
+                None => ui.weak("Made before markups were dated"),
+            };
+            if let Some(t) = a.info.modified {
+                ui.weak(format!("Changed {}", self.local_date(t)));
             }
         }
         if locked {
@@ -2610,7 +2638,8 @@ impl App {
         if leave {
             self.commit_info();
         }
-        let mut lock = picked.iter().any(|a| a.style.locked);
+        // Ticked when all are locked; ticking a partly locked selection locks the rest.
+        let mut lock = locked;
         if ui.checkbox(&mut lock, "Locked (Ctrl+L)").on_hover_text("A locked markup can be selected but not moved, changed or deleted").changed() {
             self.commit_info();
             self.toggle_lock();
@@ -3060,6 +3089,7 @@ impl App {
     /// What each frame starts from: only the panes drawn this frame take the wheel
     /// (`adjust_wheel`), not the overview drawn over them.
     fn new_frame(&mut self) {
+        self.info_keys = false;
         self.pane_rects.clear();
     }
 
@@ -5645,7 +5675,7 @@ impl App {
             }
             return;
         }
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.info_keys {
             return;
         }
         // Read with the key's own modifiers, so a quick Ctrl+K isn't taken for K.
@@ -5952,16 +5982,16 @@ impl App {
         if self.page_drag.take().is_some() {
             return;
         }
-        // An open properties popover closes first (a pinned one stays).
-        if self.info_pop.is_some() && !self.prefs.props_pinned {
-            self.close_info();
-            return;
-        }
         // Cancel any gesture in progress (the rest of it is swallowed until release).
         let mut cancelled = false;
         if let Drag::Move { before, .. } | Drag::Handle { before, .. } = std::mem::replace(&mut self.drag, Drag::Ignore) {
             self.annots = before;
             cancelled = true;
+        }
+        // Then an open properties popover closes (a pinned one stays).
+        if !cancelled && self.info_pop.is_some() && !self.prefs.props_pinned {
+            self.close_info();
+            return;
         }
         if !cancelled && self.matching.take().is_some() {
             self.toast("Match format ended".into());
@@ -12170,6 +12200,28 @@ mod tests {
         app.close_info();
         app.save_sidecar();
         assert_eq!(info(&app, c).author, "Derrick");
+        // A field the markups differ in, typed in and emptied again, keeps each one's.
+        app.selected = vec![a, c];
+        app.open_info();
+        let pop = app.info_pop.as_mut().unwrap();
+        assert_eq!(pop.author, "", "Matt and Derrick");
+        pop.edited = [false, false, true];
+        app.close_info();
+        assert_eq!((info(&app, a).author.as_str(), info(&app, c).author.as_str()), ("Matt", "Derrick"));
+        // What was typed for another document's markups (same ids) isn't put on these.
+        app.open_info();
+        let pop = app.info_pop.as_mut().unwrap();
+        pop.subject = "Elsewhere".into();
+        pop.edited = [true, false, false];
+        pop.generation += 1;
+        app.commit_info();
+        assert_eq!(info(&app, a).subject, "Roof");
+        // While a properties field has the keyboard, Enter and Esc are its own.
+        app.close_info();
+        app.selected = vec![n];
+        app.info_keys = true;
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        assert!(app.editing.is_none(), "the note isn't opened for typing");
     }
 
     /// Markups get their author and dates as they're saved: made by whoever made them,
