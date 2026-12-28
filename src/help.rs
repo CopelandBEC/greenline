@@ -126,7 +126,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["PgUp", "PgDn"], "Previous / next page (← → Home End too)"),
             row(&["W", "F", "G"], "Fit width / fit page / go to page"),
             row(&["Z"], "Zoom to the selected markups"),
-            row(&["S", "O", "M"], "Page thumbnails / overview of all pages / markup list"),
+            row(&["S", "O", "M"], "Page thumbnails / overview of all pages / markup list (filter it: author:sean page:4 has:comment; ⏷ sorts it and adds details)"),
             row(&["Ctrl+F"], "Find text: Enter or F3 for the next, Shift+Enter or Shift+F3 the previous"),
             row(&["\\"], "Split screen: two places side by side. Click a side to work in it; pick or drag a tab onto it to show another document there"),
             row(&["Right-click the bar"], "Over a split screen: scroll the sides together, to the same page or the same place and zoom (to compare two issues of a set)"),

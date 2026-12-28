@@ -5,6 +5,7 @@ pub mod annot;
 pub mod app;
 pub mod carry;
 pub mod cli;
+pub mod filter;
 pub mod fonts;
 pub mod forms;
 pub mod help;

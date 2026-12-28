@@ -824,6 +824,8 @@ pub struct App {
     dim_edit: Option<(u64, String)>,
     /// The properties popover, when it's open (or pinned: `Prefs::props_pinned`).
     info_pop: Option<InfoPop>,
+    /// What's typed in the markup list's filter box (`filter::Filter`).
+    list_filter: String,
     /// A properties field had the keyboard this frame: its Enter, Esc and Alt+Enter
     /// are its own, not the drawing's (the pinned pane is drawn before `shortcuts`).
     info_keys: bool,
@@ -1078,6 +1080,7 @@ impl App {
             text_hl: None,
             dim_edit: None,
             info_pop: None,
+            list_filter: String::new(),
             info_keys: false,
             matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
@@ -10851,18 +10854,33 @@ impl App {
     }
 
     fn markup_list(&mut self, ui: &mut Ui) {
+        let filter = crate::filter::Filter::parse(&self.list_filter);
+        let shown = if filter.is_empty() { self.annots.len() } else { self.annots.iter().filter(|a| filter.matches(a, note_of(a))).count() };
         ui.horizontal(|ui| {
-            ui.strong(format!("Markups ({})", self.annots.len()));
+            let n = self.annots.len();
+            ui.strong(if filter.is_empty() { format!("Markups ({n})") } else { format!("Markups ({shown} of {n})") });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(self.path.is_some(), egui::Button::new("CSV")).on_hover_text("Save comment list → <name>_comments.csv").clicked() {
+                ui.menu_button("⏷", |ui| self.list_view_menu(ui)).response.on_hover_text("Sort the list, and what each row shows");
+                let tip = if filter.is_empty() { "Save comment list → <name>_comments.csv" } else { "Save the markups listed (filtered) → <name>_comments.csv" };
+                if ui.add_enabled(self.path.is_some(), egui::Button::new("CSV")).on_hover_text(tip).clicked() {
                     self.export_csv();
                 }
             });
         });
+        ui.horizontal(|ui| {
+            let clear = !self.list_filter.is_empty() && ui.small_button("✖").on_hover_text("Clear the filter").clicked();
+            if clear {
+                self.list_filter.clear();
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.list_filter).hint_text("Filter: words, author:sean page:4").desired_width(f32::INFINITY))
+                .on_hover_text(format!("Words in the text, type, subject or author; or {}", crate::filter::KEYS));
+        });
         ui.separator();
-        let mut order: Vec<&Annot> = self.annots.iter().collect();
-        order.sort_by_cached_key(|a| page_order(a));
-        let items: Vec<(u64, usize, Rgb, &'static str, &str)> = order.iter().map(|a| (a.id, a.page, a.color, a.kind_name(), note_of(a))).collect();
+        let filter = crate::filter::Filter::parse(&self.list_filter);
+        let order = listed(&self.annots, &filter, self.prefs.list_sort);
+        let cols = self.prefs.list_cols;
+        let by_page = self.prefs.list_sort == crate::filter::Sort::Page;
+        let items: Vec<(u64, usize, Rgb, &'static str, &str, String)> = order.iter().map(|a| (a.id, a.page, a.color, a.kind_name(), note_of(a), self.row_details(a, cols, by_page))).collect();
         let mut clicked = None;
         let mut heights = std::mem::take(&mut self.list_heights);
         // Rows of deleted markups linger harmlessly (ids aren't reused); now and then let them go.
@@ -10871,8 +10889,8 @@ impl App {
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut last_page = None;
-            for (id, page, color, kind, text) in &items {
-                if last_page != Some(*page) {
+            for (id, page, color, kind, text, details) in &items {
+                if by_page && last_page != Some(*page) {
                     last_page = Some(*page);
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(format!("Page {}", page + 1)).strong());
@@ -10882,7 +10900,7 @@ impl App {
                 let width = ui.available_width();
                 // A row scrolled out of sight takes the height it had when last laid
                 // out, without laying out its text again.
-                let key = (sidecar::fnv(note.as_bytes()) ^ width.to_bits() as u64, *kind);
+                let key = (sidecar::fnv(note.as_bytes()) ^ sidecar::fnv(details.as_bytes()).rotate_left(1) ^ width.to_bits() as u64, *kind);
                 if let Some(&(k, h)) = heights.get(id) {
                     let probe = Rect::from_min_size(ui.cursor().min, vec2(width, h));
                     if k == key && !ui.is_rect_visible(probe) {
@@ -10899,8 +10917,16 @@ impl App {
                 job.wrap.max_rows = 4;
                 job.wrap.overflow_character = Some('…');
                 let galley = ui.painter().layout_job(job);
-                heights.insert(*id, (key, galley.size().y + 6.0));
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y + 6.0), Sense::click());
+                // The details switched on, a line under it.
+                let below = (!details.is_empty()).then(|| {
+                    let mut job = egui::text::LayoutJob::simple(details.clone(), FontId::proportional(11.5), ui.visuals().weak_text_color(), (width - 26.0).max(40.0));
+                    job.wrap.max_rows = 2;
+                    job.wrap.overflow_character = Some('…');
+                    ui.painter().layout_job(job)
+                });
+                let h = galley.size().y + below.as_ref().map_or(0.0, |g| g.size().y + 1.0) + 6.0;
+                heights.insert(*id, (key, h));
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
                 let selected = self.selected.contains(id);
                 if selected || resp.hovered() {
                     let bg = if selected { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill };
@@ -10911,7 +10937,11 @@ impl App {
                 }
                 let sw = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(9.0, 9.0));
                 ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(color[0], color[1], color[2]));
+                let text_h = galley.size().y;
                 ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, color);
+                if let Some(g) = below {
+                    ui.painter().galley(rect.min + vec2(22.0, 4.0 + text_h), g, color);
+                }
                 // Who made it and when, worked out only while hovered.
                 let made = if resp.hovered() { self.find(*id).and_then(|a| self.made_by(a)) } else { None };
                 let resp = match (note.is_empty(), made) {
@@ -10925,7 +10955,7 @@ impl App {
                 }
             }
             if items.is_empty() {
-                ui.weak("No markups yet.");
+                ui.weak(if self.annots.is_empty() { "No markups yet." } else { "No markups match the filter." });
             }
         });
         self.list_heights = heights;
@@ -10940,14 +10970,62 @@ impl App {
         }
     }
 
-    /// Writes `<name>_comments.csv` next to the PDF: one row per markup, in page order.
+    /// The line under a row: the details switched on (the page, unless under its heading).
+    fn row_details(&self, a: &Annot, cols: crate::filter::Columns, by_page: bool) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if cols.page && !by_page {
+            parts.push(format!("p. {}", a.page + 1));
+        }
+        if cols.kind {
+            parts.push(a.kind_name().to_string());
+        }
+        if cols.subject {
+            parts.push(annot::Info::subject_of(a).to_string());
+        }
+        if cols.author && !a.info.author.trim().is_empty() {
+            parts.push(a.info.author.trim().to_string());
+        }
+        if cols.date {
+            if let Some(t) = a.info.when() {
+                parts.push(self.local_date(t));
+            }
+        }
+        if cols.lock && a.style.locked {
+            parts.push("🔒".into());
+        }
+        parts.join(" · ")
+    }
+
+    /// The list's ⏷ menu: how it's sorted, and which details its rows show.
+    fn list_view_menu(&mut self, ui: &mut Ui) {
+        ui.weak("Sort by");
+        for s in crate::filter::Sort::ALL {
+            if ui.radio(self.prefs.list_sort == s, s.name()).clicked() {
+                self.prefs.list_sort = s;
+                self.prefs_dirty = true;
+            }
+        }
+        ui.separator();
+        ui.weak("Show under each");
+        let mut cols = self.prefs.list_cols;
+        let mut changed = false;
+        for (name, on) in cols.each() {
+            changed |= ui.checkbox(on, name).changed();
+        }
+        if changed {
+            self.prefs.list_cols = cols;
+            self.prefs_dirty = true;
+        }
+    }
+
+    /// Writes `<name>_comments.csv` next to the PDF: one row per markup the list shows, in its order.
     fn export_csv(&mut self) {
         self.commit_edit();
         let Some(src) = &self.path else { return };
         let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
         let out = src.with_file_name(format!("{stem}_comments.csv"));
-        let mut order: Vec<&Annot> = self.annots.iter().collect();
-        order.sort_by_key(|a| page_order(a));
+        // What the list shows: filtered, in its order.
+        let order = listed(&self.annots, &crate::filter::Filter::parse(&self.list_filter), self.prefs.list_sort);
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let mut csv = String::from("No,Page,Type,Color,Comment,Subject,Author,Date\n");
         for (n, a) in order.iter().enumerate() {
@@ -11453,6 +11531,23 @@ fn trim_num(v: f32) -> String {
 }
 
 /// Sort key for lists and CSVs: page, then top to bottom, left to right.
+/// The markups the list shows: those passing `filter`, in the list's order.
+fn listed<'a>(annots: &'a [Annot], filter: &crate::filter::Filter, sort: crate::filter::Sort) -> Vec<&'a Annot> {
+    use crate::filter::Sort;
+    let mut order: Vec<&Annot> = annots.iter().filter(|a| filter.matches(a, note_of(a))).collect();
+    order.sort_by_cached_key(|a| page_order(a));
+    // (Stable: each kind of sort keeps page order within it.)
+    match sort {
+        Sort::Page => {}
+        Sort::Type => order.sort_by_key(|a| a.kind_name()),
+        Sort::Subject => order.sort_by_cached_key(|a| annot::Info::subject_of(a).to_lowercase()),
+        // Unknown authors last.
+        Sort::Author => order.sort_by_cached_key(|a| (a.info.author.trim().is_empty(), a.info.author.to_lowercase())),
+        Sort::Date => order.sort_by_key(|a| std::cmp::Reverse(a.info.when())),
+    }
+    order
+}
+
 fn page_order(a: &Annot) -> (usize, i64, i64) {
     let b = a.bounds();
     (a.page, b.min.y as i64, b.min.x as i64)
@@ -12222,8 +12317,48 @@ mod tests {
         app.close_info();
         app.selected = vec![n];
         app.info_keys = true;
-        let _ = ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
         assert!(app.editing.is_none(), "the note isn't opened for typing");
+    }
+
+    /// The markup list filters by its box, sorts as chosen, shows the details switched
+    /// on, and its CSV holds what it shows.
+    #[test]
+    fn the_markup_list_filters_sorts_and_shows_details() {
+        use crate::filter::{Columns, Filter, Sort};
+        let (mut app, dir) = reviewing("list");
+        app.prefs.author = "Matt".into();
+        let a = rect(&mut app, 10.0, 300.0);
+        let b = rect(&mut app, 10.0, 10.0);
+        app.changed();
+        app.save_sidecar();
+        let i = app.annots.iter().position(|x| x.id == a).unwrap();
+        app.annots[i].info.author = "Sean".into();
+        app.annots[i].info.subject = "Flashing".into();
+        app.annots[i].style.locked = true;
+        let ids = |app: &App, q: &str, sort: Sort| listed(&app.annots, &Filter::parse(q), sort).iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(ids(&app, "", Sort::Page), vec![b, a], "top to bottom");
+        assert_eq!(ids(&app, "author:sean", Sort::Page), vec![a]);
+        assert_eq!(ids(&app, "flashing", Sort::Page), vec![a]);
+        assert_eq!(ids(&app, "", Sort::Author), vec![b, a], "Matt before Sean");
+        assert_eq!(ids(&app, "", Sort::Subject), vec![a, b], "Flashing before Rectangle");
+        let cols = Columns { page: true, kind: true, subject: true, author: true, date: false, lock: true };
+        let la = app.find(a).unwrap().clone();
+        assert_eq!(app.row_details(&la, cols, false), "p. 1 · Rectangle · Flashing · Sean · 🔒");
+        assert_eq!(app.row_details(&la, cols, true), "Rectangle · Flashing · Sean · 🔒", "the page is its heading");
+        assert_eq!(app.row_details(&la, Columns::default(), false), "");
+        // Drawn with all of it on, without trouble.
+        app.prefs.list_cols = Columns { date: true, ..cols };
+        app.prefs.list_sort = Sort::Date;
+        app.list_filter = "-is:locked".into();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.markup_list(ui)).textures_delta.clear();
+        // The CSV holds what's listed.
+        app.path = Some(dir.join("doc.pdf"));
+        app.export_csv();
+        let csv = std::fs::read_to_string(dir.join("doc_comments.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 2, "{csv}");
+        assert!(csv.contains("\"Matt\""));
     }
 
     /// Markups get their author and dates as they're saved: made by whoever made them,

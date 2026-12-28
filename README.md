@@ -26,7 +26,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / italic / underline: while typing, the words selected (or what you type next); otherwise the whole of the selected notes (also the **B I U** buttons) |
 | `1`–`6`, `[` `]`, `{` `}` | Color (CopelandBEC medium green by default, then red, blue, black, orange, yellow), line width, text size; the swatch beside the colors sets a fill, its opacity and a hatch; the sample beside the width picks a line type (dashed, dotted, or from the pattern library) |
 | Pattern library | Bluebeam line type (`.blx`) and hatch (`.bhx`) files: import your own from the line type and hatch lists, or point Settings (`F1`) at a shared folder (your firm's standards); markups keep their pattern, so they draw the same elsewhere |
-| `S` `O` `M` `G` | Thumbnails, overview, markup list, go to page |
+| `S` `O` `M` `G` | Thumbnails, overview, markup list, go to page. The markup list's filter box takes words and terms (`author:sean page:2-5 type:cloud subject:flashing color:red is:locked has:comment`, `-` in front to leave out); its ⏷ sorts it by page, type, subject, author or date and adds those details under each row; its CSV holds what it lists |
 | `W` / `F` / `Z` | Fit width / fit page / zoom to the selected markups — or click the zoom % in the status bar for fit, actual size and presets |
 | `Ctrl+F` | Find text in the document: matches are highlighted on the sheets; `Enter` / `F3` next, `Shift` for previous, `Esc` closes |
 | Tabs | Opening another PDF opens it in a new tab (the strip appears once two are open); `Ctrl+Tab` / `Ctrl+Shift+Tab` switch, `Ctrl+W` or middle-click closes, drag a tab to reorder; each keeps its own markups, view and undo |
