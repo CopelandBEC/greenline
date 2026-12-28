@@ -849,6 +849,14 @@ pub struct App {
     /// The pane (`true`: the left) the wheel was last turned over, while its
     /// smoothed scroll plays out; `None` elsewhere, or once it has.
     wheel_on: Option<bool>,
+    /// A turn of the wheel is easing out (wherever it was turned): only the pane it was
+    /// turned over zooms with it, while a zoom with no wheel (a pinch) goes where it is.
+    wheel_turning: bool,
+    /// Where the panes take the wheel this frame, and the pointer as raw input last
+    /// placed it: wheel events there are adjusted to `Prefs::wheel_zooms` and `wheel_speed`
+    /// before egui reads them (`adjust_wheel`).
+    pane_rects: Vec<Rect>,
+    pointer_at: Option<Pos2>,
     /// Split screen scrolling together (`Prefs::split_sync`): the views as left by the last
     /// frame's sync (keyed by which side is active and the documents shown), to tell which
     /// side moved.
@@ -1055,6 +1063,9 @@ impl App {
             active_left: true,
             split: 0.5,
             wheel_on: None,
+            wheel_turning: false,
+            pane_rects: Vec::new(),
+            pointer_at: None,
             sync_seen: None,
             inactive: false,
             save_seq: 0,
@@ -2652,6 +2663,42 @@ impl App {
         self.offset = before.to_vec2() - (screen - self.canvas.min) / self.zoom;
     }
 
+    /// The wheel turned over the drawing (a pane, with no popup or window over it there),
+    /// as Settings has it, before egui reads it: scaled by `Prefs::wheel_speed`, and with
+    /// `Prefs::wheel_zooms` Ctrl taken off (so egui scrolls; Shift still scrolls sideways)
+    /// or put on (so egui zooms) a mostly upright turn of the wheel alone. egui keeps the
+    /// turn's choice of zoom or scroll while it eases out, whatever keys go down meanwhile.
+    fn adjust_wheel(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let (zooms, speed) = (self.prefs.wheel_zooms, self.prefs.wheel_speed.clamp(*sidecar::WHEEL_SPEEDS.start(), *sidecar::WHEEL_SPEEDS.end()));
+        for e in raw.events.iter_mut() {
+            match e {
+                egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
+                egui::Event::PointerGone => self.pointer_at = None,
+                egui::Event::MouseWheel { delta, modifiers, .. } => {
+                    let Some(p) = self.pointer_at else { continue };
+                    let on_drawing = self.pane_rects.iter().any(|r| r.contains(p)) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background);
+                    if !on_drawing {
+                        continue;
+                    }
+                    *delta *= speed;
+                    if !zooms {
+                        continue;
+                    }
+                    if modifiers.command || modifiers.ctrl {
+                        modifiers.command = false;
+                        modifiers.ctrl = false;
+                        modifiers.mac_cmd = false;
+                    } else if !modifiers.shift && !modifiers.alt && delta.y.abs() >= delta.x.abs() {
+                        modifiers.command = true;
+                        modifiers.ctrl = !cfg!(target_os = "macos");
+                        modifiers.mac_cmd = cfg!(target_os = "macos");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// A new view of a document: fitted as Settings says (`Prefs::open_zoom`).
     fn fit_on_open(&mut self) {
         match self.prefs.open_zoom {
@@ -2665,25 +2712,6 @@ impl App {
             }
             OpenZoom::ActualSize => {}
         }
-    }
-
-    /// What the wheel asks for this frame, as a scroll and a zoom factor:
-    /// swapped when the wheel zooms (`Prefs::wheel_zooms`, Ctrl+wheel then
-    /// scrolls), and scaled by `Prefs::wheel_speed`. A pinch (no Ctrl) zooms either way.
-    fn wheel_input(&self, i: &egui::InputState) -> (Vec2, f32) {
-        let (mut scroll, mut zoom) = (i.smooth_scroll_delta, i.zoom_delta());
-        if self.prefs.wheel_zooms {
-            if i.modifiers.command && zoom != 1.0 {
-                // Ctrl+wheel: back to the scroll it came from.
-                scroll = vec2(0.0, zoom.ln() / WHEEL_ZOOM);
-                zoom = 1.0;
-            } else if !i.modifiers.command && !i.modifiers.shift && scroll.y != 0.0 {
-                zoom = (scroll.y * WHEEL_ZOOM).exp();
-                scroll = Vec2::ZERO;
-            }
-        }
-        let speed = self.prefs.wheel_speed.clamp(*sidecar::WHEEL_SPEEDS.start(), *sidecar::WHEEL_SPEEDS.end());
-        (scroll * speed, if zoom == 1.0 { 1.0 } else { zoom.powf(speed) })
     }
 
     fn fit_width(&mut self) {
@@ -3213,10 +3241,13 @@ impl App {
         let full = ui.max_rect();
         // A turn of the wheel scrolls the pane it was turned over, until its smoothed scroll
         // has played out, wherever the pointer goes meanwhile (on to the other pane, say).
-        let (wheel, scrolling) = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })), i.smooth_scroll_delta != Vec2::ZERO));
+        // Zooming with the wheel (Ctrl, or the wheel alone when it zooms) eases out the same way.
+        let (wheel, scrolling) = ui.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })), i.smooth_scroll_delta != Vec2::ZERO || i.zoom_delta() != 1.0));
         if wheel || !scrolling {
             self.wheel_on = None;
         }
+        self.wheel_turning = wheel || (self.wheel_turning && scrolling);
+        self.pane_rects.clear();
         // Split screen: each pane's document named over it, and a button to swap them.
         let mid = self.split_x(full);
         let full = if self.other.is_some() {
@@ -3248,14 +3279,15 @@ impl App {
         if let Some(right) = right {
             let other_rect = if self.active_left { right } else { left };
             let r = ui.interact(grip(other_rect), pane_id(!self.active_left), Sense::click_and_drag());
+            self.pane_rects.push(grip(other_rect));
             if wheel && r.hovered() {
                 self.wheel_on = Some(!self.active_left);
             }
             if r.is_pointer_button_down_on() && matches!(self.drag, Drag::None | Drag::Ignore) {
                 self.activate_other();
             } else {
-                let ((scroll, zoom), hover, now) = ui.input(|i| (self.wheel_input(i), i.pointer.hover_pos(), i.time));
-                if zoom != 1.0 && r.hovered() {
+                let (scroll, zoom, hover, now) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.time));
+                if zoom != 1.0 && r.hovered() && (!self.wheel_turning || self.wheel_on == Some(!self.active_left)) {
                     if let Some(h) = hover {
                         self.with_other(|o| o.zoom_at(zoom, h));
                     }
@@ -3275,6 +3307,7 @@ impl App {
             self.fit_on_open();
         }
         let resp = ui.interact(grip(rect), pane_id(self.active_left), Sense::click_and_drag());
+        self.pane_rects.push(grip(rect));
         if wheel && resp.hovered() {
             self.wheel_on = Some(self.active_left);
         }
@@ -5601,8 +5634,7 @@ impl App {
     fn canvas_input(&mut self, ui: &Ui, resp: &egui::Response) {
         let ctx = ui.ctx().clone();
         let (hover, scroll, zoom_delta, space, press_origin, latest) = ctx.input(|i| {
-            let (scroll, zoom) = self.wheel_input(i);
-            (i.pointer.hover_pos(), scroll, zoom, i.key_down(Key::Space), i.pointer.press_origin(), i.pointer.latest_pos())
+            (i.pointer.hover_pos(), i.smooth_scroll_delta, i.zoom_delta(), i.key_down(Key::Space), i.pointer.press_origin(), i.pointer.latest_pos())
         });
         let mods = ctx.input(|i| Mods {
             add: i.modifiers.command || i.modifiers.shift,
@@ -5635,7 +5667,8 @@ impl App {
             }
         }
 
-        if resp.hovered() && zoom_delta != 1.0 {
+        // A zoom by the wheel turned over this pane, or a pinch.
+        if resp.hovered() && zoom_delta != 1.0 && (!self.wheel_turning || self.wheel_on == Some(self.active_left)) {
             if let Some(h) = hover {
                 self.zoom_at(zoom_delta, h);
             }
@@ -10713,8 +10746,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         raw.system_theme = crate::system::theme().or(raw.system_theme);
+        self.adjust_wheel(ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -13146,58 +13180,69 @@ mod tests {
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let mut t = 0.0;
+        // The panes take the window but a 150-point strip on the left (the sidebar).
         let mut frame = |app: &mut App, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
             t += 1.0 / 60.0;
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), time: Some(t), predicted_dt: 1.0 / 60.0, events: [vec![egui::Event::ModifiersChanged(modifiers)], events].concat(), ..Default::default() };
-            ctx.run_ui(input, |ui| app.panes(ui, t)).textures_delta.clear();
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1350.0, 900.0))), time: Some(t), predicted_dt: 1.0 / 60.0, events: [vec![egui::Event::ModifiersChanged(modifiers)], events].concat(), ..Default::default() };
+            app.adjust_wheel(&ctx, &mut input);
+            ctx.run_ui(input, |ui| {
+                let r = Rect::from_min_max(pos2(150.0, 0.0), pos2(1350.0, 900.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| app.panes(ui, t));
+            })
+            .textures_delta
+            .clear();
         };
-        let turn = |app: &mut App, frame: &mut dyn FnMut(&mut App, Vec<egui::Event>, egui::Modifiers), modifiers: egui::Modifiers| {
+        type Frame<'a> = dyn FnMut(&mut App, Vec<egui::Event>, egui::Modifiers) + 'a;
+        // A notch of the wheel at `at` with `held` down, then `after` held while it eases out over the drawing.
+        let turn = |app: &mut App, frame: &mut Frame, at: Pos2, held: egui::Modifiers, after: egui::Modifiers| {
             let before = (app.zoom, app.offset);
-            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers, phase: egui::TouchPhase::Move };
-            frame(app, vec![egui::Event::PointerMoved(pos2(600.0, 400.0)), wheel], modifiers);
-            for _ in 0..30 {
-                frame(app, vec![], modifiers);
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: held, phase: egui::TouchPhase::Move };
+            frame(app, vec![egui::Event::PointerMoved(at), wheel], held);
+            for _ in 0..40 {
+                frame(app, vec![egui::Event::PointerMoved(pos2(700.0, 400.0))], after);
             }
-            (app.zoom / before.0, app.offset.y - before.1.y)
+            (app.zoom / before.0, (app.offset.y - before.1.y) * app.zoom)
         };
-        let fresh = || {
+        let on = pos2(700.0, 400.0);
+        let (none, ctrl) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        let fresh = |frame: &mut Frame, f: &dyn Fn(&mut App)| {
             let mut app = with_pages(app(), &[vec2(600.0, 800.0); 6]);
             app.path = Some(PathBuf::from("/a.pdf"));
+            f(&mut app);
+            frame(&mut app, vec![egui::Event::PointerMoved(on)], egui::Modifiers::NONE);
             app.goto_page(2);
             app
         };
         // As it was: the wheel scrolls, Ctrl+wheel zooms.
-        let mut app = fresh();
-        frame(&mut app, vec![], egui::Modifiers::NONE);
-        app.goto_page(2);
-        let (z, dy) = turn(&mut app, &mut frame, egui::Modifiers::NONE);
-        assert!(z == 1.0 && dy > 0.0, "{z} {dy}");
-        let (z, _) = turn(&mut app, &mut frame, egui::Modifiers::COMMAND);
+        let mut app = fresh(&mut frame, &|_| {});
+        let (z, plain) = turn(&mut app, &mut frame, on, none, none);
+        assert!(z == 1.0 && plain > 0.0, "{z} {plain}");
+        let (z, _) = turn(&mut app, &mut frame, on, ctrl, ctrl);
         assert!(z < 1.0, "Ctrl+wheel down zooms out: {z}");
-        // The wheel zooms, Ctrl+wheel scrolls.
-        let mut app = fresh();
-        app.prefs.wheel_zooms = true;
-        frame(&mut app, vec![], egui::Modifiers::NONE);
-        app.goto_page(2);
-        let (z, dy) = turn(&mut app, &mut frame, egui::Modifiers::NONE);
+        // The wheel zooms, Ctrl+wheel scrolls (as far as the wheel did).
+        let mut app = fresh(&mut frame, &|a| a.prefs.wheel_zooms = true);
+        let (z, dy) = turn(&mut app, &mut frame, on, none, none);
         assert!(z < 1.0, "the wheel down zooms out: {z} {dy}");
-        let (z, dy) = turn(&mut app, &mut frame, egui::Modifiers::COMMAND);
-        assert!(z == 1.0 && dy > 0.0, "Ctrl+wheel scrolls: {z} {dy}");
+        app.goto_page(2);
+        let (z, dy) = turn(&mut app, &mut frame, on, ctrl, ctrl);
+        assert!(z == 1.0 && (dy - plain).abs() < plain * 0.02, "Ctrl+wheel scrolls: {z} {dy} vs {plain}");
+        // Ctrl let go while it eases out: still a scroll; pressed during a zoom: still a zoom.
+        app.goto_page(2);
+        let (z, dy) = turn(&mut app, &mut frame, on, ctrl, none);
+        assert!(z == 1.0 && (dy - plain).abs() < plain * 0.02, "{z} {dy}");
+        let (z, _) = turn(&mut app, &mut frame, on, none, ctrl);
+        assert!(z < 1.0, "{z}");
+        // Turned over the sidebar, easing out over the drawing: the drawing stays.
+        app.goto_page(2);
+        let (z, dy) = turn(&mut app, &mut frame, pos2(60.0, 400.0), none, none);
+        assert!(z == 1.0 && dy == 0.0, "{z} {dy}");
         // Faster: further for the same turn.
-        let mut slow = fresh();
-        frame(&mut slow, vec![], egui::Modifiers::NONE);
-        slow.goto_page(1);
-        let (_, a) = turn(&mut slow, &mut frame, egui::Modifiers::NONE);
-        let mut fast = fresh();
-        fast.prefs.wheel_speed = 2.0;
-        frame(&mut fast, vec![], egui::Modifiers::NONE);
-        fast.goto_page(1);
-        let (_, b) = turn(&mut fast, &mut frame, egui::Modifiers::NONE);
-        assert!(b > a * 1.5, "{a} {b}");
+        let mut fast = fresh(&mut frame, &|a| a.prefs.wheel_speed = 2.0);
+        let (_, b) = turn(&mut fast, &mut frame, on, none, none);
+        assert!((b - plain * 2.0).abs() < plain * 0.1, "{plain} {b}");
         // Opening: fit width, fit page, actual size.
         for (z, want) in [(OpenZoom::FitWidth, (1200.0 - 24.0) / 600.0), (OpenZoom::FitPage, (900.0 - 24.0) / 800.0), (OpenZoom::ActualSize, 1.0)] {
-            let mut app = fresh();
-            app.prefs.open_zoom = z;
+            let mut app = fresh(&mut frame, &|a| a.prefs.open_zoom = z);
             app.fit_pending = true;
             frame(&mut app, vec![], egui::Modifiers::NONE);
             assert!((app.zoom - want).abs() < 1e-3, "{z:?}: {}", app.zoom);
