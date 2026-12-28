@@ -125,6 +125,10 @@ pub struct Prefs {
     pub split_sync: SplitSync,
     /// The properties popover kept open as a pane at the side.
     pub props_pinned: bool,
+    /// How the markup list is sorted, and the details its rows show.
+    #[serde(deserialize_with = "crate::filter::lenient_sort")]
+    pub list_sort: crate::filter::Sort,
+    pub list_cols: crate::filter::Columns,
     /// The wheel zooms, and scrolls with Ctrl (as in Revu); off: the other way round.
     pub wheel_zooms: bool,
     /// How far a turn of the wheel scrolls or zooms (1: the standard amount).
@@ -203,6 +207,8 @@ impl Default for Prefs {
             template_dir: None,
             split_sync: SplitSync::Off,
             props_pinned: false,
+            list_sort: Default::default(),
+            list_cols: Default::default(),
             wheel_zooms: false,
             wheel_speed: 1.0,
             open_zoom: OpenZoom::FitWidth,
