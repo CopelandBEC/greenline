@@ -4119,6 +4119,8 @@ impl App {
 
     /// Gives form field `name` value `v` (one undo step) and shows the pages with it.
     fn set_field(&mut self, name: &str, v: String) {
+        // Properties typed in go on their markups first (the refill makes a new generation).
+        self.commit_info();
         if self.read_only {
             self.toast(format!("Not filled in: {}", self.read_only_why));
             return;
@@ -12220,7 +12222,7 @@ mod tests {
         app.close_info();
         app.selected = vec![n];
         app.info_keys = true;
-        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
+        let _ = ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() }, |ui| app.shortcuts(ui.ctx()));
         assert!(app.editing.is_none(), "the note isn't opened for typing");
     }
 
