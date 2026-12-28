@@ -23,6 +23,7 @@ pub enum Action {
     Area,
     Erase,
     Snapshot,
+    Cut,
     InsertImage,
     Stamps,
     Scale,
@@ -73,7 +74,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 62] = [
+    pub const ALL: [Action; 63] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -92,6 +93,7 @@ impl Action {
         Action::Area,
         Action::Erase,
         Action::Snapshot,
+        Action::Cut,
         Action::InsertImage,
         Action::Stamps,
         Action::Scale,
@@ -157,6 +159,7 @@ impl Action {
             Action::Area => "Measure area (E)",
             Action::Erase => "Erase part of the sheet (Shift+E)",
             Action::Snapshot => "Snapshot to the clipboard (Shift+S)",
+            Action::Cut => "Cut content to move it (Shift+X)",
             Action::InsertImage => "Insert image (Shift+I)",
             Action::Stamps => "Stamps (I)",
             Action::Scale => "Scale (U)",
@@ -225,6 +228,7 @@ impl Action {
             Action::Area => "📐",
             Action::Erase => "⊟",
             Action::Snapshot => "📷",
+            Action::Cut => "⬚",
             Action::InsertImage => "🖼",
             Action::Stamps => "⎆",
             Action::Scale => "⚖",
@@ -279,6 +283,7 @@ impl Action {
         match self {
             Action::InsertImage => "Insert image",
             Action::Snapshot => "Snapshot",
+            Action::Cut => "Cut content",
             Action::Erase => "Erase",
             Action::Breakline => "Break line",
             Action::Flatten => "Flatten",
@@ -382,7 +387,7 @@ impl Action {
     pub fn part(self) -> u8 {
         use Action::*;
         match self {
-            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | InsertImage | Stamps | Scale | Snap => 0,
+            Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | Cut | InsertImage | Stamps | Scale | Snap => 0,
             Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 | RotatePages => 2,
             _ => 3,
@@ -409,6 +414,7 @@ impl Action {
             Area => "square feet measure",
             Erase => "white out remove sheet",
             Snapshot => "copy picture clipboard crop",
+            Cut => "cut move relocate content drawing area erase paste clipboard",
             InsertImage => "photo picture png jpeg",
             Stamps => "seal signature date",
             Scale => "calibrate measure units",
