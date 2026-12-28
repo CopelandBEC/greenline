@@ -279,7 +279,89 @@ pub fn describe(a: &Annot, on: &On, at: [f32; 4]) -> Option<Dictionary> {
         }
         _ => return None,
     }
+    info(&mut d, a);
     Some(d)
+}
+
+/// Who made `a` and when, its subject and comment (`annot::Info`), as Revu and Acrobat
+/// read them: `/T` (unset: the export's author), `/CreationDate` and `/M`, `/Subj`
+/// (its kind's unless given), `/Contents` (a note's text, else its comment or label).
+fn info(d: &mut Dictionary, a: &Annot) {
+    if !a.info.author.trim().is_empty() {
+        d.set("T", string(a.info.author.trim()));
+    }
+    if let Some(t) = a.info.created {
+        d.set("CreationDate", string(&pdf_date(t)));
+    }
+    if let Some(t) = a.info.when() {
+        d.set("M", string(&pdf_date(t)));
+    }
+    if !a.info.subject.trim().is_empty() {
+        d.set("Subj", string(a.info.subject.trim()));
+    }
+    d.set("Contents", string(contents(a)));
+}
+
+/// Who made `a` and when, its subject and comment, as changed in another app since
+/// it was exported (`was`: what `info` wrote). An author or date only where one was
+/// written (an export's own `/T` for a markup with none isn't taken for one).
+fn revise_info(a: &mut Annot, was: &Dictionary, now: &Dictionary) {
+    let text = |d: &Dictionary, key: &[u8]| d.get(key).ok().and_then(text_of);
+    let changed = |key: &[u8]| text(was, key) != text(now, key);
+    if was.has(b"T") && changed(b"T") {
+        a.info.author = text(now, b"T").unwrap_or_default().trim().to_string();
+    }
+    if was.has(b"M") && changed(b"M") {
+        if let Some(t) = text(now, b"M").and_then(|m| parse_pdf_date(&m)) {
+            a.info.modified = Some(t);
+        }
+    }
+    if changed(b"Subj") {
+        let subj = text(now, b"Subj").unwrap_or_default().trim().to_string();
+        a.info.subject = if subj == a.revu_subject() { String::new() } else { subj };
+    }
+    // A note's `/Contents` is its text (`revise_note`).
+    if a.text_size().is_none() && changed(b"Contents") {
+        let c = text(now, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n").trim().to_string();
+        a.info.comment = if c == a.label().trim() { String::new() } else { c };
+    }
+}
+
+/// What an exported markup's `/Contents` says: a note's text, else its comment, else its label.
+pub fn contents(a: &Annot) -> &str {
+    if a.text_size().is_none() && !a.info.comment.trim().is_empty() {
+        a.info.comment.trim()
+    } else {
+        a.label().trim()
+    }
+}
+
+/// A PDF date (`D:YYYYMMDDHHmmSSZ`) for `t` seconds since 1970, UTC.
+pub fn pdf_date(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("D:%Y%m%d%H%M%SZ").to_string()).unwrap_or_default()
+}
+
+/// The time a PDF date (`D:YYYYMMDDHHmmSS` and an offset, parts after the year optional) names.
+pub fn parse_pdf_date(s: &str) -> Option<i64> {
+    let s = s.trim().strip_prefix("D:").unwrap_or(s.trim());
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    let part = |i: usize, n: usize, default: u32| digits.get(i..i + n).and_then(|p| p.parse::<u32>().ok()).unwrap_or(default);
+    let date = chrono::NaiveDate::from_ymd_opt(part(0, 4, 0) as i32, part(4, 2, 1), part(6, 2, 1))?;
+    let local = date.and_hms_opt(part(8, 2, 0), part(10, 2, 0), part(12, 2, 0))?;
+    // The offset from UTC: Z, or +HH'mm' / -HH'mm'.
+    let rest = &s[digits.len()..];
+    let offset = match rest.chars().next() {
+        Some(c @ ('+' | '-')) => {
+            let n: String = rest[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+            let (h, m) = (n.get(0..2).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0), n.get(2..4).and_then(|p| p.parse::<i64>().ok()).unwrap_or(0));
+            (h * 3600 + m * 60) * if c == '-' { -1 } else { 1 }
+        }
+        _ => 0,
+    };
+    Some(local.and_utc().timestamp() - offset)
 }
 
 /// A measure dictionary (`/Measure`, `/Subtype /RL`) for scale `s` at `k` PDF
@@ -911,6 +993,7 @@ pub fn revise(a: &mut Annot, was: &Dictionary, now: &Dictionary, m: &ViewToUser,
         }
     }
 
+    revise_info(a, was, now);
     if matches!(a.kind, Kind::Text { .. } | Kind::Callout { .. }) {
         revise_note(a, was, now, k, view_rect, rd);
         return more;
@@ -1878,7 +1961,59 @@ mod tests {
     use std::sync::Arc;
 
     fn annot(kind: Kind) -> Annot {
-        Annot { id: 1, page: 0, color: [0, 88, 220], width: 2.0, kind, wrap_w: None, group: None, style: Style::default() }
+        Annot { id: 1, page: 0, color: [0, 88, 220], width: 2.0, kind, wrap_w: None, group: None, info: Default::default(), style: Style::default() }
+    }
+
+    /// Who made a markup and when, its subject and comment: written as Revu reads
+    /// them, and taken back as changed there (an export's own `/T` for a markup with
+    /// no author isn't).
+    #[test]
+    fn properties_go_out_and_come_back() {
+        let m = ViewToUser::from_parts([0.0, 792.0, 1.0, 0.0, 0.0, -1.0]);
+        let on = On { m: &m, rotate: 0, scales: &[], format: FORMAT };
+        let mut a = annot(Kind::Rect { rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 40.0)) });
+        let text = |d: &Dictionary, k: &str| d.get(k.as_bytes()).ok().and_then(text_of);
+        // None given: its kind's subject and label, no author or dates.
+        let d = exported(&a, &on).unwrap();
+        assert_eq!((text(&d, "Subj").as_deref(), text(&d, "Contents").as_deref(), d.has(b"T"), d.has(b"M")), (Some("Rectangle"), Some("Rectangle"), false, false));
+        a.info.author = "Sean".into();
+        a.info.created = Some(1_798_000_000);
+        a.info.modified = Some(1_798_003_600);
+        a.info.subject = "Flashing".into();
+        a.info.comment = "Lap the membrane 6\" min.".into();
+        let was = exported(&a, &on).unwrap();
+        assert_eq!(text(&was, "T").as_deref(), Some("Sean"));
+        assert_eq!(text(&was, "Subj").as_deref(), Some("Flashing"));
+        assert_eq!(text(&was, "Contents").as_deref(), Some("Lap the membrane 6\" min."));
+        assert_eq!(text(&was, "CreationDate").and_then(|t| parse_pdf_date(&t)), Some(1_798_000_000));
+        assert_eq!(text(&was, "M").and_then(|t| parse_pdf_date(&t)), Some(1_798_003_600));
+        // Unchanged there: unchanged here.
+        let mut b = a.clone();
+        revise(&mut b, &was, &was, &m, egui::Vec2::ZERO, FORMAT);
+        assert_eq!(b.info, a.info);
+        // Changed in Revu: author, date, subject back to its kind's, comment.
+        let mut now = was.clone();
+        now.set("T", string("Derrick"));
+        now.set("M", string("D:20261229093000-05'00'"));
+        now.set("Subj", string("Rectangle"));
+        now.set("Contents", string("Lap 8\" min."));
+        let mut b = a.clone();
+        revise(&mut b, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
+        assert_eq!((b.info.author.as_str(), b.info.subject.as_str(), b.info.comment.as_str()), ("Derrick", "", "Lap 8\" min."));
+        assert_eq!(b.info.modified, parse_pdf_date("D:20261229143000Z"));
+        assert_eq!(b.info.created, a.info.created);
+        // A markup with no author: the exporter's name in the file isn't taken for one.
+        let mut c = annot(Kind::Rect { rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(50.0, 40.0)) });
+        let was = exported(&c, &on).unwrap();
+        let mut now = was.clone();
+        now.set("T", string("Exporter"));
+        revise(&mut c, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
+        assert!(c.info.author.is_empty());
+        // Dates as other apps write them.
+        assert_eq!(parse_pdf_date("D:2026"), parse_pdf_date("D:20260101000000Z"));
+        assert_eq!(parse_pdf_date("D:20261229143000+01'00'"), parse_pdf_date("D:20261229133000Z"));
+        assert_eq!(parse_pdf_date("garbage"), None);
+        assert_eq!(parse_pdf_date(&pdf_date(1_798_000_000)), Some(1_798_000_000));
     }
 
     /// A callout copied on its page: each copy's leader is found by its

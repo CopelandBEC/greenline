@@ -171,7 +171,7 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
                 })
             }
         };
-        let mut a = Annot { id: first_id + batch.annots.len() as u64, page, color, width, kind, wrap_w: None, group, style: Default::default() };
+        let mut a = Annot { id: first_id + batch.annots.len() as u64, page, color, width, kind, wrap_w: None, group, info: Default::default(), style: Default::default() };
         let is_note = matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
         let chars: Vec<char> = a.text().chars().collect();
         let mut fmts = vec![annot::Fmt::default(); chars.len()];
@@ -276,7 +276,7 @@ pub fn parse(ops: &Value, pages: &[Vec2], first_id: u64, first_group: u64) -> Re
             "breakline" => {
                 // The erased area first, then the line over it, as the app adds them.
                 let (_, hidden) = f.breakline(page).map_err(ctx)?;
-                let erase = Annot { kind: Kind::Poly { pts: hidden, closed: true }, style: Style { erase: true, flat: true, ..Style::default() }, ..a.clone() };
+                let erase = Annot { kind: Kind::Poly { pts: hidden, closed: true }, info: Default::default(), style: Style { erase: true, flat: true, ..Style::default() }, ..a.clone() };
                 a.id += 1;
                 a.style.breakline = true;
                 batch.annots.push(erase);
@@ -548,7 +548,7 @@ fn trim(v: f64) -> String {
 pub fn grid(page: usize, size: Vec2, step: f32) -> Vec<Annot> {
     let mut out = Vec::new();
     let c: Rgb = [0, 150, 255];
-    let mk = |kind| Annot { id: 0, page, color: c, width: 0.3, kind, wrap_w: None, group: None, style: Default::default() };
+    let mk = |kind| Annot { id: 0, page, color: c, width: 0.3, kind, wrap_w: None, group: None, info: Default::default(), style: Default::default() };
     let mut x = step;
     while x < size.x {
         out.push(mk(Kind::Line { a: pos2(x, 0.0), b: pos2(x, size.y) }));

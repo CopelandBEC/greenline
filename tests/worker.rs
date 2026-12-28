@@ -99,7 +99,7 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     // back, and its page shows without the stamps (the app draws the markups).
     let out = dir.join("editable.pdf");
     let rect = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(300.0, 200.0));
-    let annot = greenline::annot::Annot { id: 1, page: 0, color: [255, 0, 0], width: 2.0, kind: greenline::annot::Kind::Highlight { rect }, wrap_w: None, group: None, style: Default::default() };
+    let annot = greenline::annot::Annot { id: 1, page: 0, color: [255, 0, 0], width: 2.0, kind: greenline::annot::Kind::Highlight { rect }, wrap_w: None, group: None, info: Default::default(), style: Default::default() };
     w.send(Req::Export { src: pdf.clone(), layout: None, fields: Default::default(), out: out.clone(), annots: vec![annot], mode: greenline::render::ExportMode::Editable, author: "test".into(), scales: Vec::new() });
     assert!(matches!(next(&w), Resp::Exported(Ok(_))));
     w.send(Req::Open { generation: 3, path: out.clone(), layout: None, restore: true, fields: Default::default() });

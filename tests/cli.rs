@@ -262,7 +262,7 @@ fn an_editable_export_carries_its_markups() {
     let seal = format!("{:016x}.png", greenline::sidecar::fnv(&png));
     std::fs::write(data.join("images").join(&seal), &png).unwrap();
     let rect = egui::Rect::from_min_max(egui::pos2(400.0, 300.0), egui::pos2(472.0, 372.0));
-    let a = |id, kind| Annot { id, page: 0, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style: Default::default() };
+    let a = |id, kind| Annot { id, page: 0, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, info: Default::default(), style: Default::default() };
     let annots = vec![a(1, Kind::Cloud { rect: rect.translate(egui::vec2(-300.0, -200.0)) }), a(2, Kind::Image { rect, image: seal.clone(), name: "Seal".into() })];
     let canon = dunce::canonicalize(&env.pdf).unwrap();
     let file = data.join(format!("sheet-{:016x}.json", greenline::sidecar::fnv(canon.as_os_str().as_encoded_bytes())));

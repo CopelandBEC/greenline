@@ -1246,12 +1246,12 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         let bounds = stamp_bounds(part, &m);
                         let mut stamp = page.annotations_mut().create_stamp_annotation()?;
                         stamp.set_bounds(bounds)?;
-                        stamp.set_creator(author)?;
+                        stamp.set_creator(if a.info.author.trim().is_empty() { author } else { a.info.author.trim() })?;
                         stamp.set_is_printed(true)?;
                         // Revu and Acrobat keep a locked markup where it is too.
                         stamp.set_is_locked(a.style.locked)?;
                         if k == 0 {
-                            stamp.set_contents(a.label().trim())?;
+                            stamp.set_contents(crate::native::contents(a))?;
                         }
                         emit_prims(&mut doc, stamp.objects_mut(), &m, part.prims(), &mut fonts, &mut images)?;
                         let rect = [bounds.left().value, bounds.bottom().value, bounds.right().value, bounds.top().value];
@@ -1638,7 +1638,7 @@ pub(crate) mod tests {
     }
 
     fn annot(page: usize, kind: Kind) -> Annot {
-        Annot { id: 0, page, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style: Default::default() }
+        Annot { id: 0, page, color: [255, 0, 0], width: 2.0, kind, wrap_w: None, group: None, info: Default::default(), style: Default::default() }
     }
 
     /// A slide deck's text stretched (`Tz`, which outlives its text object) and
@@ -2026,11 +2026,18 @@ pub(crate) mod tests {
         doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
         doc.save_to_file(&f("src.pdf")).unwrap();
         drop(doc);
-        let annots = vec![
+        let mut annots = vec![
             annot(0, Kind::Callout { anchor: pos2(330.0, 420.0), pos: pos2(60.0, 250.0), box_w: 160.0, text: "Tip moved".into(), size: 14.0, leaders: vec![] }),
             annot(0, Kind::Callout { anchor: pos2(330.0, 120.0), pos: pos2(60.0, 50.0), box_w: 160.0, text: "Moved whole".into(), size: 14.0, leaders: vec![pos2(300.0, 180.0)] }),
             annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(250.0, 450.0), egui::vec2(100.0, 60.0)) }),
         ];
+        // Who made them and when, and a shape's subject and comment.
+        for a in &mut annots {
+            a.info.author = "Matt".into();
+            a.info.created = Some(1_798_000_000);
+        }
+        annots[2].info.subject = "Flashing".into();
+        annots[2].info.comment = "Lap the membrane".into();
         export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
         let m = {
             let pdf = pdfium.load_pdf_from_file(&f("src.pdf"), None).unwrap();
@@ -2060,8 +2067,14 @@ pub(crate) mod tests {
             let r = nums(d, b"Rect");
             d.set("Rect", real(&[r[0] + 20.0, r[1], r[2] + 20.0, r[3]]));
         });
-        // Dashed, with the standard's dashes.
-        edit(":2", &|d| d.set("BS", lopdf::dictionary! { "S" => "D", "W" => 2 }));
+        // Dashed, with the standard's dashes; and taken over by Derrick, with another comment.
+        let text = |d: &lopdf::Dictionary, k: &[u8]| lopdf::decode_text_string(d.get(k).unwrap()).unwrap();
+        edit(":2", &|d| {
+            assert_eq!((text(d, b"T"), text(d, b"Subj"), text(d, b"Contents")), ("Matt".into(), "Flashing".into(), "Lap the membrane".into()));
+            d.set("BS", lopdf::dictionary! { "S" => "D", "W" => 2 });
+            d.set("T", lopdf::Object::string_literal("Derrick"));
+            d.set("Contents", lopdf::Object::string_literal("Lap 8 in."));
+        });
         let page = lo.get_object_mut(page).unwrap().as_dict_mut().unwrap();
         page.set("MediaBox", real(&[0.0, 0.0, 500.0, 700.0]));
         page.set("CropBox", real(&[50.0, 50.0, 450.0, 650.0]));
@@ -2078,6 +2091,8 @@ pub(crate) mod tests {
         let Kind::Rect { rect } = &back[2].kind else { panic!() };
         assert!(near(rect.min, pos2(250.0, 450.0) + shift), "{rect:?}");
         assert!(back[2].style.line.is_some(), "dashed");
+        assert_eq!((back[2].info.author.as_str(), back[2].info.subject.as_str(), back[2].info.comment.as_str()), ("Derrick", "Flashing", "Lap 8 in."));
+        assert_eq!((back[0].info.author.as_str(), back[0].info.created), ("Matt", Some(1_798_000_000)), "left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3626,7 +3641,7 @@ pub(crate) mod tests {
     fn snapshots_take_the_sheet_its_flattened_markups_and_its_comments() {
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
-        let mk = |kind: Kind, style: crate::annot::Style| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style };
+        let mk = |kind: Kind, style: crate::annot::Style| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind, wrap_w: None, group: None, info: Default::default(), style };
         let filled = |r: Rect| {
             let mut a = mk(Kind::Rect { rect: r }, crate::annot::Style { flat: true, ..Default::default() });
             a.style.fill = Some(crate::annot::Fill { color: [0, 0, 0], alpha: 255 });
@@ -3885,7 +3900,7 @@ pub(crate) mod tests {
         let mut flat_pages = FlatPages::default();
         // A picture that can't be read is left out; the rest still drawn.
         let gone = annot(0, Kind::Image { rect: Rect::from_min_size(pos2(500.0, 500.0), vec2(50.0, 50.0)), image: "no-such-picture.png".into(), name: "Gone".into() });
-        let flat = [erase.clone(), Annot { style: erase.style.clone(), ..gone }];
+        let flat = [erase.clone(), Annot { info: Default::default(), style: erase.style.clone(), ..gone }];
         for _ in 0..2 {
             // Made once for this set, drawn from again: nothing more added.
             let p = flat_pages.get(open, (1, 0, 7), &flat).unwrap();
@@ -3941,7 +3956,7 @@ mod sample {
         let mut annots: Vec<Annot> = Vec::new();
         let mut next = 1;
         let mut add = |annots: &mut Vec<Annot>, page: usize, color, kind| {
-            annots.push(Annot { id: next, page, color, width: 1.5, kind, wrap_w: None, group: None, style: Default::default() });
+            annots.push(Annot { id: next, page, color, width: 1.5, kind, wrap_w: None, group: None, info: Default::default(), style: Default::default() });
             next += 1;
             annots.len() - 1
         };
@@ -4053,7 +4068,7 @@ mod sample {
         let out = src.with_file_name("sample_markup.pdf");
         let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let pdfium = test_pdfium();
-        let mk = |page, kind| Annot { id: 0, page, color: [228, 0, 0], width: 2.0, kind, wrap_w: None, group: None, style: Default::default() };
+        let mk = |page, kind| Annot { id: 0, page, color: [228, 0, 0], width: 2.0, kind, wrap_w: None, group: None, info: Default::default(), style: Default::default() };
         let annots = vec![
             mk(0, Kind::Callout { anchor: pos2(600.0, 500.0), pos: pos2(800.0, 300.0), box_w: 192.0, text: "Confirm drain locations vs. structural — typ. all roof areas".into(), size: 12.0, leaders: vec![pos2(300.0, 620.0)] }),
             mk(0, Kind::Cloud { rect: egui::Rect::from_min_max(pos2(500.0, 420.0), pos2(700.0, 560.0)) }),
