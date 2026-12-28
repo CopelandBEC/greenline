@@ -211,8 +211,6 @@ struct InfoPop {
     several: [bool; 3],
     /// The document (render generation) the markups are in: ids are per document.
     generation: u64,
-    /// A reply being written (posted with Ctrl+Enter or Reply).
-    reply: String,
 }
 
 /// Split screen scrolling together: what the last frame's sync left. A change of `key`
@@ -826,6 +824,9 @@ pub struct App {
     dim_edit: Option<(u64, String)>,
     /// The properties popover, when it's open (or pinned: `Prefs::props_pinned`).
     info_pop: Option<InfoPop>,
+    /// Replies being written, not yet posted, by document (generation) and markup:
+    /// kept while the selection, the popover or the file's state change.
+    reply_drafts: HashMap<(u64, u64), String>,
     /// What's typed in the markup list's filter box (`filter::Filter`).
     list_filter: String,
     /// A properties field had the keyboard this frame: its Enter, Esc and Alt+Enter
@@ -840,6 +841,9 @@ pub struct App {
     clip: Option<(String, Vec<Annot>)>,
     /// Pastes of them made beside where they were, each a step further on.
     clip_steps: u32,
+    /// The markups on the clipboard were cut: their first paste moves them (they
+    /// keep who made them, when, and their replies).
+    clip_cut: bool,
     /// A tab dragged down onto a split-screen pane (its index, where dropped).
     tab_to_pane: Option<(usize, Pos2)>,
     /// The last snapshot copied (its pixel size) and its size in points: a
@@ -1082,6 +1086,7 @@ impl App {
             text_hl: None,
             dim_edit: None,
             info_pop: None,
+            reply_drafts: HashMap::new(),
             list_filter: String::new(),
             info_keys: false,
             matching: None,
@@ -1089,6 +1094,7 @@ impl App {
             notice: None,
             clip: None,
             clip_steps: 0,
+            clip_cut: false,
             tab_to_pane: None,
             grab: None,
             cut_ready: None,
@@ -2467,7 +2473,7 @@ impl App {
         let (subject, s) = same(&|a| a.info.subject.as_str());
         let (comment, c) = same(&|a| a.info.comment.as_str());
         let (author, w) = same(&|a| a.info.author.as_str());
-        InfoPop { ids: picked.iter().map(|a| a.id).collect(), subject, comment, author, edited: [false; 3], several: [s, c, w], generation: self.generation, reply: String::new() }
+        InfoPop { ids: picked.iter().map(|a| a.id).collect(), subject, comment, author, edited: [false; 3], several: [s, c, w], generation: self.generation }
     }
 
     /// What was typed in the popover, put on the markups it showed (not locked
@@ -2551,7 +2557,8 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(w);
-                    self.info_ui(ui);
+                    // A long thread scrolls within the window.
+                    egui::ScrollArea::vertical().id_salt("greenline-properties-scroll").max_height((screen.max.y - y - 16.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| self.info_ui(ui));
                 });
             });
     }
@@ -2661,7 +2668,7 @@ impl App {
         let me = self.author();
         let mut remove = None;
         ui.strong(if a.info.replies.is_empty() { "Replies".to_string() } else { format!("Replies ({})", a.info.replies.len()) });
-        egui::ScrollArea::vertical().id_salt("greenline-replies").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("greenline-replies", self.generation, a.id)).max_height(220.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
             for r in &a.info.replies {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(if r.author.trim().is_empty() { "Someone" } else { r.author.trim() }).strong());
@@ -2678,19 +2685,23 @@ impl App {
                 ui.add_space(4.0);
             }
         });
-        let Some(pop) = self.info_pop.as_mut() else { return };
-        let r = ui.add(egui::TextEdit::multiline(&mut pop.reply).id_salt("greenline-reply").hint_text("Reply… (Ctrl+Enter)").desired_rows(2).desired_width(f32::INFINITY));
+        let key = (self.generation, a.id);
+        let mut draft = self.reply_drafts.remove(&key).unwrap_or_default();
+        let r = ui.add(egui::TextEdit::multiline(&mut draft).id_salt(("greenline-reply", key)).hint_text("Reply… (Ctrl+Enter)").desired_rows(2).desired_width(f32::INFINITY));
         let typing = r.has_focus();
         self.info_keys |= typing || r.lost_focus();
         let send = typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
-        let empty = pop.reply.trim().is_empty();
+        let empty = draft.trim().is_empty();
         let clicked = ui.add_enabled(!empty, egui::Button::new("Reply")).clicked();
         if (send || clicked) && !empty {
-            let text = std::mem::take(&mut pop.reply).trim().to_string();
-            self.add_reply(a.id, &text);
+            self.add_reply(a.id, draft.trim());
+            draft.clear();
             if send {
                 r.request_focus();
             }
+        }
+        if !draft.is_empty() {
+            self.reply_drafts.insert(key, draft);
         }
         if let Some(id) = remove {
             self.snapshot();
@@ -5184,6 +5195,11 @@ impl App {
     /// Adds copies of `src`, moved by `d` (and onto `page`, if given), and
     /// selects them; copies of a group form a new group. One undo step.
     fn add_copies(&mut self, src: Vec<Annot>, page: Option<usize>, d: Vec2) {
+        self.add_copies_as(src, page, d, false);
+    }
+
+    /// `moved`: a cut's first paste, the same markups somewhere else (keeping their properties and replies).
+    fn add_copies_as(&mut self, src: Vec<Annot>, page: Option<usize>, d: Vec2, moved: bool) {
         if src.is_empty() {
             return;
         }
@@ -5202,8 +5218,13 @@ impl App {
                 })
             });
             // A copy is to be placed: it starts unlocked, and is new (made now, by whoever pastes it).
-            let mut b = Annot { id, group, info: a.info.copied(), ..a };
+            let info = if moved { a.info.clone() } else { a.info.copied() };
+            let mut b = Annot { id, group, info, ..a };
             b.style.locked = false;
+            if moved {
+                // As it was, under its new id.
+                annot::Info::stamp(&mut b, "", 0, true);
+            }
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
             b.translate_whole(d);
@@ -5228,10 +5249,13 @@ impl App {
         let n = copies.len();
         self.clip = Some((text, copies));
         self.clip_steps = 0;
+        self.clip_cut = cut;
         if cut {
             self.delete_selected();
-            // Locked ones were copied but stay (and delete_selected has said so).
+            // Locked ones were copied but stay (and delete_selected has said so):
+            // pasted, they're copies.
             if !self.selected.is_empty() {
+                self.clip_cut = false;
                 self.status.push_str(note);
                 return;
             }
@@ -5288,7 +5312,8 @@ impl App {
         let Some((_, copies)) = self.clip.clone() else { return };
         let one_page = copies.iter().all(|a| a.page == copies[0].page);
         let page = at.filter(|p| self.canvas.contains(*p)).and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
-        self.add_copies(copies, one_page.then_some(page), Vec2::ZERO);
+        let moved = std::mem::take(&mut self.clip_cut);
+        self.add_copies_as(copies, one_page.then_some(page), Vec2::ZERO, moved);
         let n = self.selected.len();
         self.toast(format!("Pasted {n} markup{} in place", if n == 1 { "" } else { "s" }));
     }
@@ -5305,16 +5330,17 @@ impl App {
         // What's on the clipboard is still what was copied here: the markups.
         if let Some((_, copies)) = self.clip.as_ref().filter(|c| c.0 == text) {
             let copies = copies.clone();
+            let moved = std::mem::take(&mut self.clip_cut);
             let one_page = copies.iter().all(|a| a.page == copies[0].page);
             let bb = copies.iter().map(|a| a.bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
             match target {
-                Some((page, p)) if one_page => self.add_copies(copies, Some(page), p - bb.min),
+                Some((page, p)) if one_page => self.add_copies_as(copies, Some(page), p - bb.min, moved),
                 _ => {
                     // Each paste a step further on, so they don't stack (the copies
                     // themselves stay where they were, for pasting in place).
                     self.clip_steps += 1;
                     let d = vec2(12.0, 12.0) / self.zoom.max(0.1) * self.clip_steps as f32;
-                    self.add_copies(copies, None, d);
+                    self.add_copies_as(copies, None, d, moved);
                 }
             }
             return;
@@ -12429,14 +12455,30 @@ mod tests {
         app.open_info();
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| app.info_ui(ui)).textures_delta.clear();
-        // Not copied with it.
+        // A reply being written outlasts autosave, the selection and the popover closing.
+        app.reply_drafts.insert((app.generation, a), "Half a tho".into());
+        app.selected.clear();
+        app.close_info();
+        app.changed();
+        app.autosave();
+        app.selected = vec![a];
+        app.open_info();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.info_ui(ui)).textures_delta.clear();
+        assert_eq!(app.reply_drafts.get(&(app.generation, a)).map(String::as_str), Some("Half a tho"));
+        // Not copied with it; moved (cut and pasted), kept with who made it.
         let src = vec![m.clone()];
         app.add_copies(src, None, vec2(20.0, 20.0));
         assert!(app.annots.last().unwrap().info.replies.is_empty());
+        app.add_copies_as(vec![m.clone()], None, vec2(20.0, 20.0), true);
+        let moved = app.annots.last().unwrap().clone();
+        assert_eq!((moved.info.replies.len(), moved.info.author.as_str()), (2, "Matt"));
+        app.changed();
+        app.save_sidecar();
+        assert_eq!(app.annots.last().unwrap().info.author, "Matt", "as it was, though Derrick pasted it");
         // Undone.
-        app.undo();
-        app.undo();
-        app.undo();
+        for _ in 0..4 {
+            app.undo();
+        }
         assert_eq!(app.find(a).unwrap().info.replies.len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
