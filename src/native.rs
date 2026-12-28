@@ -658,7 +658,7 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
             for r in &f.replies {
                 let mut r = r.clone();
                 let nothing = doc.new_document.add_object(lopdf::Stream::new(
-                    lopdf::dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(0), Object::Integer(0)] },
+                    lopdf::dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(1), Object::Integer(1)] },
                     Vec::new(),
                 ));
                 r.set("AP", lopdf::dictionary! { "N" => nothing });
