@@ -5394,6 +5394,15 @@ impl App {
         }
     }
 
+    /// Back to Select, keeping the selection (as a click on a markup with a drawing
+    /// tool does): the tool left gives its saved look back.
+    fn to_select(&mut self) {
+        if self.tool != Tool::Select {
+            self.tool = Tool::Select;
+            self.enter_tool_look(Tool::Select);
+        }
+    }
+
     /// The width, text and fill opacity in use for `t`: its saved look's, if it
     /// has one, else those in use before a tool with one took over (`general`).
     fn enter_tool_look(&mut self, t: Tool) {
@@ -5502,7 +5511,11 @@ impl App {
         let name = tool_key(t);
         self.prefs.tool_defaults.retain(|d| d.tool != name);
         self.prefs_dirty = true;
-        self.toast(format!("{} no longer have a saved look (they keep the one in use until Greenline restarts)", capitalized(&tool_label(t))));
+        // In hand: what was in use before it comes back now.
+        if self.tool == t {
+            self.enter_tool_look(t);
+        }
+        self.toast(format!("{} no longer have a saved look: their color, fill, line and ends stay as they are until Greenline restarts", capitalized(&tool_label(t))));
     }
 
     /// Whether the lead selected markup's tool has a saved look.
@@ -7019,7 +7032,7 @@ impl App {
             _ => {
                 // Clicking an existing markup with a drawing tool selects it for quick edits.
                 if let Some(id) = self.hit(page, p) {
-                    self.tool = Tool::Select;
+                    self.to_select();
                     self.selected = self.with_group(id, mods.single);
                 }
             }
@@ -7408,7 +7421,7 @@ impl App {
                 self.scale_win.calib = None;
                 self.scale_win.target = Some((page, Rect::from_two_pos(start, end)));
                 self.scale_win.open = true;
-                self.tool = Tool::Select;
+                self.to_select();
                 self.toast("Region drawn: now choose or calibrate its scale in the scale window".into());
             }
             _ => {}
@@ -7705,7 +7718,7 @@ impl App {
     }
 
     fn set_calibration(&mut self, page: usize, a: Pos2, b: Pos2) {
-        self.tool = Tool::Select;
+        self.to_select();
         if (b - a).length() * self.zoom < 10.0 {
             self.toast("Calibration line too short: zoom in and drag along a longer dimension".into());
             return;
@@ -8302,7 +8315,7 @@ impl App {
             }
         }
         // Ready to nudge it into the box.
-        self.tool = Tool::Select;
+        self.to_select();
         self.selected = vec![id];
         if let Some(next) = self.queued_pictures.pop_front() {
             self.start_placing(next);
@@ -13008,6 +13021,12 @@ mod tests {
         third.set_tool(Tool::Select);
         third.add_breakline(0, pos2(100.0, 300.0), pos2(400.0, 300.0), pos2(250.0, 100.0));
         assert_eq!(third.default_source().map(|(_, t)| t), Some(Tool::Breakline));
+        // Clicking a markup with a drawing tool in hand goes to Select, giving the look back.
+        third.set_tool(Tool::Select);
+        let general = third.width;
+        third.set_tool(Tool::Callout);
+        third.to_select();
+        assert!(third.general.is_none() && third.width == general);
         // Prefs from a newer version with a tool this one lacks still load.
         let newer: sidecar::Prefs = serde_json::from_str(r#"{"tool_defaults": [{"tool": "Hologram", "look": 5}], "author": "M"}"#).unwrap();
         assert_eq!((newer.tool_defaults.len(), newer.author.as_str()), (0, "M"));
