@@ -61,6 +61,33 @@ pub struct Info {
     /// a new markup (a copy, say), another hash a change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen: Option<(u64, u64)>,
+    /// The thread under it: replies, oldest first. Not part of the markup's look
+    /// (a reply doesn't change it), and not copied with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<Reply>,
+}
+
+/// A reply on a markup: who wrote what, when.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reply {
+    /// Its own, unique among the markup's replies (for finding it again in an export).
+    pub id: u64,
+    pub author: String,
+    /// When it was written (seconds since 1970, UTC).
+    pub at: i64,
+    pub text: String,
+}
+
+impl Reply {
+    /// A new reply by `author` now, with an id none of `others` has.
+    pub fn new(author: &str, at: i64, text: &str, others: &[Reply]) -> Reply {
+        let mut id = (at as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ crate::sidecar::fnv(text.as_bytes());
+        while id == 0 || others.iter().any(|r| r.id == id) {
+            id = id.wrapping_add(1);
+        }
+        Reply { id, author: author.to_string(), at, text: text.to_string() }
+    }
 }
 
 impl Info {
