@@ -44,6 +44,9 @@ pub struct Entry {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Library {
     pub entries: Vec<Entry>,
+    /// The width (pt) each of the team folder's stamps was last placed at, by stored image.
+    #[serde(default)]
+    pub team_widths: std::collections::HashMap<String, f32>,
 }
 
 fn images_dir() -> PathBuf {
@@ -93,6 +96,54 @@ impl Library {
         self.save()?;
         Ok((self.entries.len() - 1, p.knocked_out))
     }
+}
+
+/// The team folder's stamps (`team::stamp_files`) as entries, each image taken
+/// into the store as an imported one is. What each file made is kept in
+/// `<data dir>/team-stamps.json` by its path, size and time, so a file is read
+/// again only once it's changed. Files that can't be read are left out, with why.
+pub fn team_entries(files: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
+    team_entries_with(files, &crate::sidecar::dir().join("team-stamps.json"))
+}
+
+fn team_entries_with(files: &[PathBuf], cache: &Path) -> (Vec<Entry>, Vec<String>) {
+    // None there (no team folder, or its drive not connected): what was kept stays for next time.
+    if files.is_empty() {
+        return Default::default();
+    }
+    #[derive(Serialize, Deserialize, Default)]
+    struct Seen(std::collections::HashMap<String, (u64, i64, Entry)>);
+    let was: Seen = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut now = Seen::default();
+    let (mut out, mut problems) = (Vec::new(), Vec::new());
+    for f in files {
+        let key = f.to_string_lossy().into_owned();
+        let Ok(meta) = std::fs::metadata(f) else { continue };
+        let stamp = (meta.len(), meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64));
+        let kept = was.0.get(&key).filter(|(len, at, e)| (*len, *at) == stamp && path(&e.image).is_some_and(|p| p.exists()));
+        let entry = match kept {
+            Some((_, _, e)) => e.clone(),
+            None => match std::fs::read(f).map_err(anyhow::Error::from).and_then(|b| prepare(&b, true)).and_then(|p| Ok((store(&p)?, p))) {
+                Ok((image, p)) => Entry {
+                    image,
+                    name: f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Stamp".into()),
+                    kind: Use::Stamp,
+                    width: Use::Stamp.default_width(),
+                    aspect: p.w as f32 / p.h.max(1) as f32,
+                },
+                Err(e) => {
+                    problems.push(format!("{}: {e}", f.display()));
+                    continue;
+                }
+            },
+        };
+        now.0.insert(key, (stamp.0, stamp.1, entry.clone()));
+        out.push(entry);
+    }
+    if now.0.len() != was.0.len() || now.0.iter().any(|(k, (l, t, e))| was.0.get(k).is_none_or(|(l2, t2, e2)| (l, t, &e.image) != (l2, t2, &e2.image))) {
+        let _ = cache.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(cache, serde_json::to_vec(&now).unwrap_or_default()));
+    }
+    (out, problems)
 }
 
 /// Writes a prepared image into the store (once) and returns its stored name.
@@ -325,6 +376,34 @@ mod tests {
         assert_eq!((p.ext, p.w, p.h, p.knocked_out), ("jpg", 2400, 800, false));
         let back = image::load_from_memory(&p.bytes).unwrap().to_rgba8();
         assert_eq!(back.get_pixel(5, 5)[3], 255, "white stays opaque");
+    }
+
+    /// A team folder's seals are taken in once, and again only once changed.
+    #[test]
+    fn team_stamps_are_read_again_only_when_changed() {
+        let dir = std::env::temp_dir().join(format!("greenline-test-team-stamps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (seal, bad, cache) = (dir.join("Oregon.png"), dir.join("Broken.png"), dir.join("cache.json"));
+        let mut img = RgbaImage::from_pixel(20, 10, Rgba([255, 255, 255, 255]));
+        img.put_pixel(3, 3, Rgba([0, 0, 0, 255]));
+        img.save(&seal).unwrap();
+        std::fs::write(&bad, b"not a picture").unwrap();
+        let (got, problems) = team_entries_with(&[seal.clone(), bad.clone()], &cache);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].name.as_str(), got[0].kind, got[0].aspect), ("Oregon", Use::Stamp, 2.0));
+        assert!(path(&got[0].image).unwrap().exists());
+        assert!(problems[0].contains("Broken.png"), "{problems:?}");
+        // Unchanged: from what was kept.
+        let (again, _) = team_entries_with(&[seal.clone()], &cache);
+        assert_eq!(again[0].image, got[0].image);
+        // Changed: read again.
+        img.put_pixel(5, 5, Rgba([0, 0, 0, 255]));
+        img.save(&seal).unwrap();
+        std::fs::File::options().write(true).open(&seal).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        let (changed, _) = team_entries_with(&[seal], &cache);
+        assert_ne!(changed[0].image, got[0].image);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -114,6 +114,8 @@ pub struct Prefs {
     pub tool_float: Option<[f32; 2]>,
     /// Shared folder of document templates (PDFs a new document can start from).
     pub template_dir: Option<PathBuf>,
+    /// The team folder (`team`): patterns, templates, stamps and words a firm shares.
+    pub team_dir: Option<PathBuf>,
     /// Misspelled words underlined while typing a note.
     pub spellcheck: bool,
     /// Measuring and line tools catch the drawing's line ends and the
@@ -205,6 +207,7 @@ impl Default for Prefs {
             spellcheck: true,
             snap: true,
             template_dir: None,
+            team_dir: None,
             split_sync: SplitSync::Off,
             props_pinned: false,
             list_sort: Default::default(),

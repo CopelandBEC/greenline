@@ -25,5 +25,6 @@ pub mod spell;
 pub mod stamps;
 pub mod templates;
 pub mod system;
+pub mod team;
 pub mod theme;
 pub mod thumbs;

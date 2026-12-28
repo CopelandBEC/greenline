@@ -35,7 +35,7 @@ pub const SECTIONS: &[Section] = &[
         ],
         rows: &[
             row(&["Ctrl+O"], "Open a PDF"),
-            row(&["Ctrl+N"], "New document: blank pages, or a copy of a template (see Settings)"),
+            row(&["Ctrl+N"], "New document: blank pages, or a copy of a template (yours, or the team folder's)"),
             row(&["Ctrl+K"], "Find a command: type a few letters, press Enter"),
             row(&["Ctrl+Shift+T"], "Tool panel: buttons for the tools and actions you pick (Panels ⏷ ▸ Customize tool panel…). Drag its grip to any edge, or leave it floating"),
             row(&["Ctrl+Z", "Ctrl+Y"], "Undo / redo (Ctrl+Shift+Z redoes too)"),
@@ -104,7 +104,7 @@ pub const SECTIONS: &[Section] = &[
         title: "Color, line and fill",
         intro: &[
             "The toolbar's color, width, line and fill set the look of what you draw next, and change the selected markups at once.",
-            "Line types and hatches come from Bluebeam's own files: import .blx and .bhx files from the line and fill menus, or point Settings at your firm's shared folder of them.",
+            "Line types and hatches come from Bluebeam's own files: import .blx and .bhx files from the line and fill menus, or point Settings at your team folder, whose Patterns folder holds the firm's.",
         ],
         rows: &[
             row(&["1–6"], "Color"),
@@ -170,7 +170,7 @@ pub const SECTIONS: &[Section] = &[
 ];
 
 /// Words that find the Settings page.
-pub const SETTINGS_WORDS: &str = "settings name author appearance theme dark light pattern library folder line types hatches spelling templates data autosave";
+pub const SETTINGS_WORDS: &str = "settings name author appearance theme dark light pattern library folder team folder shared drive stamps seals words line types hatches spelling templates data autosave";
 
 /// Which page the guide shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

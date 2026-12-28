@@ -1,0 +1,168 @@
+//! The team folder (Help (F1) ▸ Settings): one shared folder, on a synced
+//! drive say, that everyone at a firm points Greenline at, for what they share:
+//!
+//! - `Patterns/`: Bluebeam line type (.blx) and hatch (.bhx) files (subfolders too),
+//! - `Templates/`: PDFs a new document can start from (subfolders as groups),
+//! - `Stamps/`: PNG or JPEG seals, listed in the Stamps pane under Team,
+//! - `words.txt`: words the spell check takes, one a line.
+//!
+//! Names are matched without regard to case. Nothing in it is ever written by
+//! Greenline: it's read as it is, and a stamp placed from it is copied into
+//! one's own image store, as an imported one is.
+
+use std::path::{Path, PathBuf};
+
+/// The folders and files read from a team folder.
+pub const PATTERNS: &str = "Patterns";
+pub const TEMPLATES: &str = "Templates";
+pub const STAMPS: &str = "Stamps";
+pub const WORDS: &str = "words.txt";
+
+/// `dir`'s entry named `name`, whatever its case (`Stamps`, `stamps`), if it has one.
+/// Spelt as it is on disk (so the same folder is named the same way on Windows too).
+pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
+    let found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))).collect();
+    // Two that differ only in case (on Linux): the one spelt as asked, else the first.
+    found.iter().find(|p| p.file_name().is_some_and(|n| n == name)).or(found.first()).cloned()
+}
+
+/// Where line types and hatches are read from besides one's own: the team
+/// folder's, then a library folder chosen before there was a team folder.
+pub fn pattern_dirs(team: Option<&Path>, older: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = team.and_then(|t| child(t, PATTERNS)).into_iter().collect();
+    out.extend(older.map(Path::to_path_buf).filter(|p| !out.contains(p)));
+    out
+}
+
+/// Where templates are read from besides one's own (as `pattern_dirs`).
+pub fn template_dirs(team: Option<&Path>, older: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = team.and_then(|t| child(t, TEMPLATES)).into_iter().collect();
+    out.extend(older.map(Path::to_path_buf).filter(|p| !out.contains(p)));
+    out
+}
+
+/// The team's words for the spell check.
+pub fn words(team: Option<&Path>) -> Vec<String> {
+    team.and_then(|t| child(t, WORDS))
+        .and_then(|f| std::fs::read(f).ok())
+        .map(|b| text(&b).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
+        .unwrap_or_default()
+}
+
+/// A hand-edited text file as text: UTF-8 (a byte order mark dropped), UTF-16
+/// with its mark (as Notepad can save it), else Windows-1252's letters as they read in Latin-1,
+/// except its curly quotes and dashes.
+fn text(b: &[u8]) -> String {
+    match b {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        _ => match std::str::from_utf8(b) {
+            Ok(s) => s.to_string(),
+            Err(_) => b
+                .iter()
+                .map(|&c| match c {
+                    0x91 | 0x92 => '\'',
+                    0x93 | 0x94 => '"',
+                    0x96 | 0x97 => '-',
+                    c => c as char,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// The team's stamp images (PNG, JPEG), by name; two levels down at most.
+pub fn stamp_files(team: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = team.and_then(|t| child(t, STAMPS)) else { return Vec::new() };
+    let mut out = Vec::new();
+    walk(&dir, 0, &mut out);
+    out.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    out
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for p in rd.flatten().map(|e| e.path()) {
+        if p.is_dir() {
+            if depth < 1 {
+                walk(&p, depth + 1, out);
+            }
+        } else if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            // (A Mac's ._ files beside each picture on a shared drive, and the like.)
+        } else if p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "png" | "jpg" | "jpeg")) {
+            out.push(p);
+        }
+    }
+}
+
+/// What a team folder has, for Settings: line type and hatch files,
+/// templates, stamps, and whether it has words.
+pub fn summary(team: &Path) -> String {
+    let count = |sub: &str, exts: &[&str]| -> usize {
+        fn go(d: &Path, depth: usize, exts: &[&str]) -> usize {
+            let Ok(rd) = std::fs::read_dir(d) else { return 0 };
+            rd.flatten()
+                .map(|e| e.path())
+                .map(|p| {
+                    if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                        0
+                    } else if p.is_dir() {
+                        if depth < 1 { go(&p, depth + 1, exts) } else { 0 }
+                    } else {
+                        usize::from(p.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str())))
+                    }
+                })
+                .sum()
+        }
+        child(team, sub).map_or(0, |d| go(&d, 0, exts))
+    };
+    if !team.is_dir() {
+        return "Can't be read (is the drive connected?)".into();
+    }
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    let words = words(Some(team)).len();
+    // (Counted as they're listed.)
+    let templates = template_dirs(Some(team), None);
+    format!(
+        "{}, {}, {}, {}",
+        n(count(PATTERNS, &["blx", "bhx"]), "pattern file", "pattern files"),
+        n(crate::templates::list(&templates).len(), "template", "templates"),
+        n(stamp_files(Some(team)).len(), "stamp", "stamps"),
+        n(words, "word", "words"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_team_folder_is_read_whatever_the_case_of_its_names() {
+        let dir = std::env::temp_dir().join(format!("greenline-test-team-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("patterns/Hatches")).unwrap();
+        std::fs::create_dir_all(dir.join("TEMPLATES")).unwrap();
+        std::fs::create_dir_all(dir.join("Stamps/Washington")).unwrap();
+        std::fs::write(dir.join("patterns/Hatches/Brick.bhx"), "").unwrap();
+        std::fs::write(dir.join("TEMPLATES/Sketch.pdf"), "").unwrap();
+        std::fs::write(dir.join("Stamps/Oregon seal.png"), "").unwrap();
+        std::fs::write(dir.join("Stamps/Washington/Seal.JPG"), "").unwrap();
+        std::fs::write(dir.join("Stamps/notes.txt"), "").unwrap();
+        std::fs::write(dir.join("Words.txt"), b"\xEF\xBB\xBF# trade words\r\nCopelandBEC\r\n\r\nWRB\r\n").unwrap();
+        std::fs::write(dir.join("Stamps/._Oregon seal.png"), "").unwrap();
+        let older = PathBuf::from("/elsewhere");
+        assert_eq!(pattern_dirs(Some(&dir), Some(&older)), [dir.join("patterns"), older.clone()]);
+        assert_eq!(template_dirs(Some(&dir), None), [dir.join("TEMPLATES")]);
+        assert_eq!(template_dirs(None, Some(&older)), [older]);
+        assert_eq!(words(Some(&dir)), ["CopelandBEC", "WRB"]);
+        let stamps: Vec<String> = stamp_files(Some(&dir)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(stamps, ["Oregon seal.png", "Seal.JPG"]);
+        assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 2 words");
+        assert!(stamp_files(None).is_empty());
+        // Saved as Windows-1252, curly apostrophe and all; or as UTF-16.
+        assert_eq!(text(b"Owner\x92s rep"), "Owner's rep");
+        assert_eq!(text(b"\xFF\xFEW\0R\0B\0"), "WRB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

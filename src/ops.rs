@@ -74,7 +74,10 @@ share a name, write "library/name" (built-ins are "built-in/dashed").
 /// The pattern library (built-ins, the user's own, the shared folder in prefs), read once.
 pub fn library() -> &'static crate::patterns::Library {
     static LIB: std::sync::OnceLock<crate::patterns::Library> = std::sync::OnceLock::new();
-    LIB.get_or_init(|| crate::patterns::Library::load(crate::sidecar::load_prefs().pattern_dir.as_deref()))
+    LIB.get_or_init(|| {
+        let prefs = crate::sidecar::load_prefs();
+        crate::patterns::Library::load(&crate::team::pattern_dirs(prefs.team_dir.as_deref(), prefs.pattern_dir.as_deref()))
+    })
 }
 
 /// The pattern `want` names among (library, name, pattern) entries: by name, or
