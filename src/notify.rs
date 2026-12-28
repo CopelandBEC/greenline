@@ -20,7 +20,7 @@ pub fn tagged<'a>(text: &str, staff: &'a [Person]) -> Vec<&'a Person> {
         while let Some(i) = low[from..].find(&tag).map(|i| i + from) {
             let end = i + tag.len();
             // A whole name: not the start of a longer word, and not inside a longer name's tag.
-            let whole = !low[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+            let whole = !low[end..].chars().next().is_some_and(|c| c.is_alphanumeric()) && !low[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric());
             if whole && !taken.iter().any(|&(a, b)| i < b && a < end) {
                 taken.push((i, end));
                 if !found.iter().any(|f| std::ptr::eq(*f, p)) {
@@ -43,7 +43,8 @@ pub fn typing_tag(text: &str, cursor: usize) -> Option<(usize, String)> {
     let so_far = &before[at + 1..];
     // On its own line, at a word's start, and not too long ago (a name or two).
     let starts = before[..at].chars().next_back().is_none_or(|c| c.is_whitespace() || "([,".contains(c));
-    (starts && !so_far.contains('\n') && so_far.chars().count() <= 30 && so_far.split_whitespace().count() <= 2).then(|| (at, so_far.to_string()))
+    let edged = so_far.starts_with(char::is_whitespace) || so_far.ends_with(char::is_whitespace);
+    (starts && !edged && !so_far.contains('\n') && so_far.chars().count() <= 30 && so_far.split_whitespace().count() <= 2).then(|| (at, so_far.to_string()))
 }
 
 /// Puts `@name ` in place of the `@` at byte `at` and what was typed after it
@@ -80,9 +81,9 @@ pub struct Summary {
 }
 
 /// Writes up what's new in `annots` since `since` (unix seconds): new replies,
-/// and markups made or changed since with a comment. `note` gives a markup's
-/// comment or text; `date` formats a time.
-pub fn summary(doc: &Path, annots: &[Annot], since: i64, staff: &[Person], note: &dyn Fn(&Annot) -> String, date: &dyn Fn(i64) -> String) -> Summary {
+/// and markups made since with a comment (a note's or callout's own text);
+/// `date` formats a time.
+pub fn summary(doc: &Path, annots: &[Annot], since: i64, staff: &[Person], date: &dyn Fn(i64) -> String) -> Summary {
     let name = doc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut order: Vec<&Annot> = annots.iter().collect();
     order.sort_by_key(|a| a.page);
@@ -90,11 +91,11 @@ pub fn summary(doc: &Path, annots: &[Annot], since: i64, staff: &[Person], note:
     let mut texts = String::new();
     let mut count = 0;
     for a in order {
-        let changed = a.info.when().is_some_and(|t| t > since);
-        let comment = note(a);
-        let comment = comment.trim();
+        // (Made since: a markup moved or restyled since isn't news.)
+        let made = a.info.created.is_some_and(|t| t > since);
+        let comment = comment_of(a).trim();
         let new: Vec<_> = a.info.replies.iter().filter(|r| r.at > since).collect();
-        let shows_comment = changed && !comment.is_empty() && Info::takes_comment(a);
+        let shows_comment = made && !comment.is_empty();
         if new.is_empty() && !shows_comment {
             continue;
         }
@@ -123,8 +124,16 @@ pub fn summary(doc: &Path, annots: &[Annot], since: i64, staff: &[Person], note:
     let to: Vec<Person> = tagged(&texts, staff).into_iter().cloned().collect();
     let subject = format!("Markup comments: {name}");
     let head = format!("New on {name}{}:\n\n", if since > 0 { format!(" since {}", date(since)) } else { String::new() });
-    let tail = format!("File: {}\n", doc.display());
-    Summary { subject, body: if count == 0 { String::new() } else { format!("{head}{body}{tail}") }, to, count }
+    Summary { subject, body: if count == 0 { String::new() } else { format!("{head}{body}") }, to, count }
+}
+
+/// What a markup says: its comment, or a note's or callout's text (not a measurement's value, nor a stamp's name).
+fn comment_of(a: &Annot) -> &str {
+    if Info::takes_comment(a) {
+        &a.info.comment
+    } else {
+        a.text()
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -139,12 +148,18 @@ pub fn mailto(s: &Summary) -> (String, bool) {
     let mut body = s.body.clone();
     let mut cut = false;
     let note = "\n… (the rest is on the clipboard)";
-    while enc(&body).len() + enc(note).len() > MOST {
+    let head = format!("mailto:{}?subject={}&body=", to.join(","), enc(&s.subject)).len();
+    while !body.is_empty() && head + enc(&body).len() > MOST {
         cut = true;
         let keep = body.char_indices().map(|(i, _)| i).nth(body.chars().count() * 9 / 10).unwrap_or(0);
         body.truncate(keep);
     }
     if cut {
+        // Room for the note too.
+        while !body.is_empty() && head + enc(&body).len() + enc(note).len() > MOST {
+            let keep = body.char_indices().map(|(i, _)| i).nth(body.chars().count() * 9 / 10).unwrap_or(0);
+            body.truncate(keep);
+        }
         body += note;
     }
     (format!("mailto:{}?subject={}&body={}", to.join(","), enc(&s.subject), enc(&body)), cut)
@@ -200,6 +215,7 @@ mod tests {
         assert_eq!(names("@derrick jones and @Sean Smith, see this"), ["Derrick Jones", "Sean Smith"]);
         assert_eq!(names("@Sean? @Seanna"), ["Sean"]);
         assert_eq!(names("email sean@example.com"), Vec::<String>::new());
+        assert_eq!(names("bob@edward.com"), Vec::<String>::new());
         assert_eq!(names("@Edward"), ["Edward"]);
     }
 
@@ -210,6 +226,8 @@ mod tests {
         assert_eq!(typing_tag("Lap it @Sean Sm and", 15), Some((7, "Sean Sm".into())));
         assert_eq!(typing_tag("mail sean@exa", 13), None, "an address");
         assert_eq!(typing_tag("@a\nb", 4), None);
+        assert_eq!(typing_tag("cc @ ", 5), None, "a space after the @");
+        assert_eq!(typing_tag("cc @Sean ", 9), None, "a name and a space: done");
         assert_eq!(typing_tag("é @d", 4), Some((3, "d".into())), "chars, not bytes");
         let mut t = "Lap it @se and done".to_string();
         assert_eq!(complete(&mut t, 7, 10, "Sean Smith"), 19);
@@ -233,7 +251,7 @@ mod tests {
         b.info.replies = vec![Reply::new("Sean", 50, "old", &[])];
         let s = staff();
         let doc = Path::new("/jobs/Bauer Labs.pdf");
-        let out = summary(doc, &[b, a], 200, &s, &|_| String::new(), &|t| format!("t{t}"));
+        let out = summary(doc, &[b.clone(), a.clone()], 200, &s, &|t| format!("t{t}"));
         assert_eq!(out.count, 1);
         assert_eq!(out.to, [s[0].clone()]);
         assert!(out.body.starts_with("New on Bauer Labs.pdf since t200:\n\nPage 3 · Rectangle · Flashing\n  Matt (t300): Lap it @derrick jones\n"), "{}", out.body);
@@ -243,7 +261,20 @@ mod tests {
         assert!(link.starts_with("mailto:derrick@example.com?subject=Markup%20comments%3A%20Bauer%20Labs.pdf&body=New%20on"), "{link}");
         assert!(link.contains("%0D%0A"));
         // Nothing new: nothing to say.
-        assert_eq!(summary(doc, &[], 0, &s, &|_| String::new(), &|t| t.to_string()).count, 0);
+        assert_eq!(summary(doc, &[], 0, &s, &|t| t.to_string()).count, 0);
+        // A callout made since, tagging someone, is news; a seal placed isn't; nor a shape moved since.
+        let mut callout = a.clone();
+        callout.info.replies.clear();
+        callout.kind = Kind::Callout { anchor: egui::pos2(0.0, 0.0), pos: egui::pos2(5.0, 5.0), box_w: 50.0, text: "@Edward fix this".into(), size: 12.0, leaders: vec![] };
+        callout.info.created = Some(250);
+        let mut seal = callout.clone();
+        seal.kind = Kind::Image { image: "0123.png".into(), name: "Oregon seal".into(), rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(9.0, 9.0)) };
+        let mut moved = b.clone();
+        moved.info.comment = "old note".into();
+        moved.info.created = Some(10);
+        moved.info.modified = Some(260);
+        let out = summary(doc, &[callout, seal, moved], 200, &s, &|t| t.to_string());
+        assert_eq!((out.count, out.to.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()), (1, vec!["Edward"]), "{}", out.body);
         // Too long for a link: cut short, saying so.
         let long = Summary { body: "word ".repeat(2000), ..out };
         let (link, cut) = mailto(&long);
