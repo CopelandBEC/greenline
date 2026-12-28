@@ -211,6 +211,8 @@ struct InfoPop {
     several: [bool; 3],
     /// The document (render generation) the markups are in: ids are per document.
     generation: u64,
+    /// A reply being written (posted with Ctrl+Enter or Reply).
+    reply: String,
 }
 
 /// Split screen scrolling together: what the last frame's sync left. A change of `key`
@@ -2465,7 +2467,7 @@ impl App {
         let (subject, s) = same(&|a| a.info.subject.as_str());
         let (comment, c) = same(&|a| a.info.comment.as_str());
         let (author, w) = same(&|a| a.info.author.as_str());
-        InfoPop { ids: picked.iter().map(|a| a.id).collect(), subject, comment, author, edited: [false; 3], several: [s, c, w], generation: self.generation }
+        InfoPop { ids: picked.iter().map(|a| a.id).collect(), subject, comment, author, edited: [false; 3], several: [s, c, w], generation: self.generation, reply: String::new() }
     }
 
     /// What was typed in the popover, put on the markups it showed (not locked
@@ -2647,6 +2649,67 @@ impl App {
             self.commit_info();
             self.toggle_lock();
         }
+        if let [a] = &picked[..] {
+            self.thread_ui(ui, a);
+        }
+    }
+
+    /// A markup's replies, oldest first, and a box to add one (on a locked markup
+    /// too: a reply doesn't change it). Your own can be taken back.
+    fn thread_ui(&mut self, ui: &mut Ui, a: &Annot) {
+        ui.separator();
+        let me = self.author();
+        let mut remove = None;
+        ui.strong(if a.info.replies.is_empty() { "Replies".to_string() } else { format!("Replies ({})", a.info.replies.len()) });
+        egui::ScrollArea::vertical().id_salt("greenline-replies").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+            for r in &a.info.replies {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(if r.author.trim().is_empty() { "Someone" } else { r.author.trim() }).strong());
+                    ui.weak(self.local_date(r.at));
+                    if r.author.trim() == me.trim() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").on_hover_text("Take back this reply").clicked() {
+                                remove = Some(r.id);
+                            }
+                        });
+                    }
+                });
+                ui.add(egui::Label::new(&r.text).wrap());
+                ui.add_space(4.0);
+            }
+        });
+        let Some(pop) = self.info_pop.as_mut() else { return };
+        let r = ui.add(egui::TextEdit::multiline(&mut pop.reply).id_salt("greenline-reply").hint_text("Reply… (Ctrl+Enter)").desired_rows(2).desired_width(f32::INFINITY));
+        let typing = r.has_focus();
+        self.info_keys |= typing || r.lost_focus();
+        let send = typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+        let empty = pop.reply.trim().is_empty();
+        let clicked = ui.add_enabled(!empty, egui::Button::new("Reply")).clicked();
+        if (send || clicked) && !empty {
+            let text = std::mem::take(&mut pop.reply).trim().to_string();
+            self.add_reply(a.id, &text);
+            if send {
+                r.request_focus();
+            }
+        }
+        if let Some(id) = remove {
+            self.snapshot();
+            if let Some(m) = self.annots.iter_mut().find(|m| m.id == a.id) {
+                m.info.replies.retain(|r| r.id != id);
+            }
+            self.changed();
+        }
+    }
+
+    /// A reply on markup `id`, by you, now: one undo step.
+    fn add_reply(&mut self, id: u64, text: &str) {
+        let (me, now) = (self.author(), chrono::Utc::now().timestamp());
+        self.snapshot();
+        if let Some(m) = self.annots.iter_mut().find(|m| m.id == id) {
+            let r = annot::Reply::new(&me, now, text, &m.info.replies);
+            m.info.replies.push(r);
+        }
+        self.changed();
     }
 
     /// "By … · date" for a markup, as far as it's known.
@@ -10998,6 +11061,10 @@ impl App {
         if cols.lock && a.style.locked {
             parts.push("🔒".into());
         }
+        if cols.replies && !a.info.replies.is_empty() {
+            let n = a.info.replies.len();
+            parts.push(format!("{n} repl{}", if n == 1 { "y" } else { "ies" }));
+        }
         parts.join(" · ")
     }
 
@@ -11033,11 +11100,12 @@ impl App {
         let order = if as_listed { listed(&self.annots, &crate::filter::Filter::parse(&self.list_filter), self.prefs.list_sort) } else { listed(&self.annots, &Default::default(), crate::filter::Sort::Page) };
         let what = if order.len() < self.annots.len() { format!("{} of {} markups: ", order.len(), self.annots.len()) } else { String::new() };
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut csv = String::from("No,Page,Type,Color,Comment,Subject,Author,Date\n");
+        let mut csv = String::from("No,Page,Type,Color,Comment,Subject,Author,Date,Replies\n");
         for (n, a) in order.iter().enumerate() {
             let color = annot::color_name(a.color).unwrap_or("Custom");
             let date = a.info.when().map(|t| self.local_date(t)).unwrap_or_default();
-            csv += &format!("{},{},{},{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()), q(annot::Info::subject_of(a)), q(&a.info.author), q(&date));
+            let replies: Vec<String> = a.info.replies.iter().map(|r| format!("{} ({}): {}", r.author.trim(), self.local_date(r.at), r.text.trim())).collect();
+            csv += &format!("{},{},{},{},{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()), q(annot::Info::subject_of(a)), q(&a.info.author), q(&date), q(&replies.join(" | ")));
         }
         match std::fs::write(&out, csv) {
             Ok(()) => self.notify("Comment list exported", format!("{what}{}", file_and_folder(&out)), Some(out), true),
@@ -12327,6 +12395,52 @@ mod tests {
         assert!(app.editing.is_none(), "the note isn't opened for typing");
     }
 
+    /// Replies go under a markup (a locked one too) by you, now, as an undo step; they
+    /// don't make the markup changed, aren't copied with it, and show in the list and CSV.
+    #[test]
+    fn replies_thread_under_a_markup() {
+        let (mut app, dir) = reviewing("replies");
+        app.prefs.author = "Matt".into();
+        let a = rect(&mut app, 10.0, 10.0);
+        app.changed();
+        app.save_sidecar();
+        app.selected = vec![a];
+        app.toggle_lock();
+        app.save_sidecar();
+        let steps = app.undo.len();
+        app.add_reply(a, "Lap it 4\"");
+        app.prefs.author = "Derrick".into();
+        app.add_reply(a, "Agreed");
+        assert_eq!(app.undo.len(), steps + 2);
+        app.save_sidecar();
+        let m = app.find(a).unwrap().clone();
+        assert_eq!(m.info.replies.iter().map(|r| (r.author.as_str(), r.text.as_str())).collect::<Vec<_>>(), [("Matt", "Lap it 4\""), ("Derrick", "Agreed")]);
+        assert_ne!(m.info.replies[0].id, m.info.replies[1].id);
+        assert!(m.info.modified.is_none(), "a reply doesn't change the markup");
+        // Kept in the file, found by the filter, in the CSV.
+        let saved = sidecar::load_file(&dir.join("doc.json")).unwrap();
+        assert_eq!(saved.annots[0].info.replies.len(), 2);
+        assert_eq!(listed(&app.annots, &crate::filter::Filter::parse("has:reply derrick"), crate::filter::Sort::Page).len(), 1);
+        app.path = Some(dir.join("doc.pdf"));
+        app.export_csv(false);
+        let csv = std::fs::read_to_string(dir.join("doc_comments.csv")).unwrap();
+        assert!(csv.contains("Matt (") && csv.contains(" | Derrick ("), "{csv}");
+        // Drawn in the popover without trouble.
+        app.open_info();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.info_ui(ui)).textures_delta.clear();
+        // Not copied with it.
+        let src = vec![m.clone()];
+        app.add_copies(src, None, vec2(20.0, 20.0));
+        assert!(app.annots.last().unwrap().info.replies.is_empty());
+        // Undone.
+        app.undo();
+        app.undo();
+        app.undo();
+        assert_eq!(app.find(a).unwrap().info.replies.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The markup list filters by its box, sorts as chosen, shows the details switched
     /// on, and its CSV holds what it shows.
     #[test]
@@ -12348,7 +12462,7 @@ mod tests {
         assert_eq!(ids(&app, "flashing", Sort::Page), vec![a]);
         assert_eq!(ids(&app, "", Sort::Author), vec![b, a], "Matt before Sean");
         assert_eq!(ids(&app, "", Sort::Subject), vec![a, b], "Flashing before Rectangle");
-        let cols = Columns { page: true, kind: true, subject: true, author: true, date: false, lock: true };
+        let cols = Columns { page: true, kind: true, subject: true, author: true, date: false, lock: true, replies: false };
         let la = app.find(a).unwrap().clone();
         assert_eq!(app.row_details(&la, cols, false), "p. 1 · Rectangle · Flashing · Sean · 🔒");
         assert_eq!(app.row_details(&la, cols, true), "Rectangle · Flashing · Sean · 🔒", "the page is its heading");

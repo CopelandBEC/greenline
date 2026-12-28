@@ -23,10 +23,11 @@ enum Term {
     Page(usize, usize),
     Locked,
     Comment,
+    Replies,
 }
 
 /// The keys a term can start with, for the box's hint and the help.
-pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, is:locked, has:comment; - in front leaves out";
+pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, is:locked, has:comment, has:reply; - in front leaves out";
 
 impl Filter {
     /// Reads the box: words and terms split at spaces ("quoted words" stay together),
@@ -50,6 +51,7 @@ impl Filter {
                     continue;
                 }
                 Some(("has", "comment" | "comments" | "text")) => Term::Comment,
+                Some(("has", "reply" | "replies" | "thread")) => Term::Replies,
                 Some(("page" | "p", v)) => match page_range(v) {
                     Some((a, b)) => Term::Page(a, b),
                     None => Term::Word(t.clone()),
@@ -70,7 +72,7 @@ impl Filter {
         let has = |hay: &str, needle: &str| hay.to_lowercase().contains(needle);
         self.terms.iter().all(|(not, t)| {
             let yes = match t {
-                Term::Word(w) => has(note, w) || has(a.kind_name(), w) || has(Info::subject_of(a), w) || has(&a.info.author, w),
+                Term::Word(w) => has(note, w) || has(a.kind_name(), w) || has(Info::subject_of(a), w) || has(&a.info.author, w) || a.info.replies.iter().any(|r| has(&r.text, w) || has(&r.author, w)),
                 Term::Author(w) => has(&a.info.author, w),
                 Term::Subject(w) => has(Info::subject_of(a), w),
                 Term::Type(w) => has(a.kind_name(), w),
@@ -78,6 +80,7 @@ impl Filter {
                 Term::Page(from, to) => (*from..=*to).contains(&(a.page + 1)),
                 Term::Locked => a.style.locked,
                 Term::Comment => !note.trim().is_empty(),
+                Term::Replies => !a.info.replies.is_empty(),
             };
             yes != *not
         })
@@ -166,12 +169,13 @@ pub struct Columns {
     pub author: bool,
     pub date: bool,
     pub lock: bool,
+    pub replies: bool,
 }
 
 impl Columns {
     /// Each one's name and switch, for the menu.
-    pub fn each(&mut self) -> [(&'static str, &mut bool); 6] {
-        [("Page", &mut self.page), ("Type", &mut self.kind), ("Subject", &mut self.subject), ("Author", &mut self.author), ("Date", &mut self.date), ("Locked", &mut self.lock)]
+    pub fn each(&mut self) -> [(&'static str, &mut bool); 7] {
+        [("Page", &mut self.page), ("Type", &mut self.kind), ("Subject", &mut self.subject), ("Author", &mut self.author), ("Date", &mut self.date), ("Locked", &mut self.lock), ("Replies", &mut self.replies)]
     }
 }
 
@@ -209,6 +213,10 @@ mod tests {
         assert!(f("has:comment").matches(&sean, "x") && !f("has:comment").matches(&sean, " "));
         assert!(!f("-author:sean").matches(&sean, "") && f("-author:sean").matches(&matt, ""));
         assert!(f("color:green").matches(&sean, ""));
+        let mut thread = markup(0, "Matt", "", false);
+        thread.info.replies.push(crate::annot::Reply::new("Derrick", 1, "Agreed, lap it", &[]));
+        assert!(f("has:reply").matches(&thread, "") && !f("has:reply").matches(&sean, ""));
+        assert!(f("derrick").matches(&thread, "") && f("lap").matches(&thread, ""), "words in the thread");
         // Not a term it knows: a word.
         assert!(f("page:x").matches(&sean, "see page:x") && !f("page:x").matches(&sean, ""));
         assert!(f("-").matches(&sean, "a - b") && !f("-").matches(&sean, ""));
