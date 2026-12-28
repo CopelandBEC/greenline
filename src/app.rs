@@ -2558,7 +2558,7 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(w);
                     // A long thread scrolls within the window.
-                    egui::ScrollArea::vertical().id_salt("greenline-properties-scroll").max_height((screen.max.y - y - 16.0).max(160.0)).min_scrolled_height((screen.max.y - y - 16.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| self.info_ui(ui));
+                    egui::ScrollArea::vertical().id_salt("greenline-properties-scroll").max_height((screen.height() - 56.0).max(160.0)).min_scrolled_height((screen.height() - 56.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| self.info_ui(ui));
                 });
             });
     }
@@ -5209,7 +5209,8 @@ impl App {
             self.clip_cut.remove(&a.id);
             return true;
         }
-        !self.annots.iter().any(|x| x.info.replies == a.info.replies)
+        // Here already if any markup holds one of its replies (pasted before, replied to since).
+        !self.annots.iter().any(|x| x.info.replies.iter().any(|r| a.info.replies.iter().any(|q| q.id == r.id)))
     }
 
     /// `cut`: the clipboard's markups, those that were cut moved by this paste
@@ -5238,8 +5239,13 @@ impl App {
             let mut b = Annot { id, group, info, ..a };
             b.style.locked = false;
             if moved {
-                // As it was, under its new id.
+                // As it was, under its new id (with the reply being written to it).
                 annot::Info::stamp(&mut b, "", 0, true);
+                let draft = self.reply_drafts.iter().find(|(k, _)| *k == &(self.generation, a.id)).map(|(k, v)| (*k, v.clone()));
+                if let Some((k, text)) = draft {
+                    self.reply_drafts.remove(&k);
+                    self.reply_drafts.insert((self.generation, id), text);
+                }
             }
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
@@ -12504,6 +12510,13 @@ mod tests {
         // Pasted again with its thread here already: a copy.
         app.add_copies_as(vec![m.clone()], None, vec2(40.0, 40.0), true);
         assert!(app.annots.last().unwrap().info.replies.is_empty());
+        // Replied to since, and pasted again: still here, a copy.
+        let moved_id = moved.id;
+        app.add_reply(moved_id, "One more");
+        app.add_copies_as(vec![m.clone()], None, vec2(60.0, 60.0), true);
+        assert!(app.annots.last().unwrap().info.replies.is_empty());
+        app.undo();
+        app.undo();
         // Undone.
         for _ in 0..6 {
             app.undo();
@@ -12529,6 +12542,33 @@ mod tests {
         app.reply_drafts.insert((app.generation, id), "Half".into());
         app.rotate_pages(&[0], 90);
         assert_eq!(app.reply_drafts.get(&(app.generation, id)).map(String::as_str), Some("Half"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The popover grows with a markup's thread and stays in the window, low on it too.
+    #[test]
+    fn the_properties_popover_fits_its_thread_in_the_window() {
+        let (mut app, dir) = reviewing("popover");
+        let a = rect(&mut app, 10.0, 10.0);
+        for k in 0..12 {
+            app.add_reply(a, &format!("Reply {k}: a sentence or two about the flashing lap at the sill"));
+        }
+        app.selected = vec![a];
+        app.open_info();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        for low in [false, true] {
+            // Low: the markup drawn near the bottom of the window.
+            app.canvas = screen;
+            app.offset = if low { vec2(0.0, -650.0) / app.zoom } else { Vec2::ZERO };
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                ctx.run_ui(input, |ui| app.info_popover(ui.ctx())).textures_delta.clear();
+            }
+            let r = ctx.memory(|m| m.area_rect(egui::Id::new("greenline-properties"))).expect("shown");
+            assert!(r.max.y <= screen.max.y + 0.5 && r.min.y >= screen.min.y, "{r:?}");
+            assert!(r.height() > 400.0, "grown to the thread: {r:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
