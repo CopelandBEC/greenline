@@ -8,7 +8,7 @@ use crate::proposals::{self, Proposals};
 use crate::quickbar::{Action, Dock};
 use crate::forms;
 use crate::render::{ExportMode, FormField, Layer, Req, Resp, Worker};
-use crate::sidecar;
+use crate::sidecar::{self, SplitSync};
 use crate::stamps;
 use egui::emath::GuiRounding;
 use egui::{
@@ -179,6 +179,16 @@ struct FieldEdit {
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
 /// (pixels at that scale) and the scale's bits.
 type TileKey = (usize, [i32; 2], u32);
+/// Split screen scrolling together: what the last frame's sync left. A change of `key`
+/// (which side is active, the documents or page tab shown, the active side's size) is a
+/// new start, not a move to follow; `views` and `pages` (each side's top page) tell
+/// which side moved since.
+#[derive(Clone, Copy, PartialEq)]
+struct SyncSeen {
+    key: (bool, u64, Option<u64>, u64, Vec2),
+    views: [(f32, Vec2); 2],
+    pages: [usize; 2],
+}
 
 /// Tile size, in physical pixels.
 const TILE_PX: i32 = 512;
@@ -837,6 +847,10 @@ pub struct App {
     /// The pane (`true`: the left) the wheel was last turned over, while its
     /// smoothed scroll plays out; `None` elsewhere, or once it has.
     wheel_on: Option<bool>,
+    /// Split screen scrolling together (`Prefs::split_sync`): the views as left by the last
+    /// frame's sync (keyed by which side is active and the documents shown), to tell which
+    /// side moved.
+    sync_seen: Option<SyncSeen>,
     /// Painting the other pane (with its state swapped in): no gestures or previews.
     inactive: bool,
     /// Saves asked for so far, and by markups file the number of its latest: only that one's outcome counts.
@@ -1039,6 +1053,7 @@ impl App {
             active_left: true,
             split: 0.5,
             wheel_on: None,
+            sync_seen: None,
             inactive: false,
             save_seq: 0,
             save_seqs: HashMap::new(),
@@ -3217,7 +3232,9 @@ impl App {
         if rect != self.canvas {
             self.canvas = rect;
         }
-        if self.fit_pending && !self.pages.is_empty() && rect.width() > 50.0 {
+        // A new document fitted: not a move for the other side to follow.
+        let fitted = self.fit_pending && !self.pages.is_empty() && rect.width() > 50.0;
+        if fitted {
             self.fit_pending = false;
             self.fit_width();
         }
@@ -3229,6 +3246,7 @@ impl App {
         self.canvas_input(ui, &resp);
         self.markup_menu(&resp);
         self.clamp_offset();
+        self.sync_split(fitted);
         if self.zoom != self.view_key.0 {
             self.last_view_change = now;
         }
@@ -3289,12 +3307,134 @@ impl App {
             let p = ui.painter_at(Rect::from_x_y_ranges(x0..=x1, bar.y_range()));
             p.text(pos2(x0, bar.center().y), Align2::LEFT_CENTER, name, font.clone(), if active { accent } else { weak });
         }
+        // Right-click: whether the two sides scroll together.
+        let menu = ui.interact(bar, egui::Id::new("greenline-split-bar"), Sense::click());
+        let hint = format!("Right-click: scroll the two sides together (now: {})", self.prefs.split_sync.name());
+        menu.on_hover_text(hint).context_menu(|ui| self.sync_menu(ui));
         let b = Rect::from_center_size(pos2(mid, bar.center().y), vec2(36.0, 20.0));
         let r = ui.put(b, egui::Button::new("⇄").small()).on_hover_text("Swap the two sides (or drag a tab onto a side to show it there)");
         if r.clicked() {
             self.active_left = !self.active_left;
             // Each document keeps the room it was given.
             self.split = 1.0 - self.split;
+        }
+    }
+
+    /// Off / Same page / Same view, for split screen's two sides.
+    fn sync_menu(&mut self, ui: &mut Ui) {
+        ui.label(egui::RichText::new("Scroll the two sides together").weak());
+        for m in SplitSync::ALL {
+            if ui.radio(self.prefs.split_sync == m, m.name()).clicked() {
+                self.set_split_sync(m);
+                ui.close();
+            }
+        }
+    }
+
+    fn set_split_sync(&mut self, m: SplitSync) {
+        self.prefs.split_sync = m;
+        self.prefs_dirty = true;
+        self.sync_seen = None;
+        self.status = match m {
+            SplitSync::Off => "Split screen: each side scrolls on its own".into(),
+            SplitSync::Page => "Split screen: both sides go to the same page".into(),
+            SplitSync::View => "Split screen: both sides show the same page, place and zoom".into(),
+        };
+    }
+
+    /// Where this view looks, from its page: the page at the top (`top_page`), the view's
+    /// corner from that page's corner (document points), and the zoom.
+    fn view_anchor(&self) -> Option<(usize, Vec2, f32)> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let i = self.top_page();
+        Some((i, self.offset - self.page_doc_rect(i).min.to_vec2(), self.zoom))
+    }
+
+    /// The page at the top of the view: the one `goto_page` brings there (the
+    /// page in the middle can be the next, with short landscape sheets), read a
+    /// quarter of the way down so a nudge either way doesn't change it.
+    fn top_page(&self) -> usize {
+        // No further down than halfway into a page, for pages short beside the view.
+        let quarter = self.canvas.height() / self.zoom / 4.0;
+        let n = self.pages.len().min(self.page_y.len());
+        (0..n).find(|&i| self.page_y[i] + self.pages[i].y > self.offset.y + quarter.min(self.pages[i].y / 2.0).max(GAP)).unwrap_or(n.saturating_sub(1))
+    }
+
+    /// Brings this view to `anchor` (from the other side): to the same page,
+    /// or with `view` to the same place on it at the same zoom.
+    fn follow_anchor(&mut self, (i, d, zoom): (usize, Vec2, f32), view: bool) {
+        if self.pages.is_empty() {
+            return;
+        }
+        // Fewer pages here: as far as it goes.
+        let i = i.min(self.pages.len() - 1);
+        if view {
+            self.zoom = zoom;
+            self.offset = self.page_doc_rect(i).min.to_vec2() + d;
+            self.clamp_offset();
+        } else if self.top_page() != i {
+            self.goto_page(i);
+            self.clamp_offset();
+        }
+    }
+
+    /// Split screen scrolling together: whichever side moved since the last
+    /// frame leads, and the other follows (`Prefs::split_sync`). Nothing moves
+    /// when a side is made active, shows another document or page tab, or is
+    /// resized, or when `fitted` (this side fitted to a document just opened):
+    /// only scrolling and zooming lead, or turning it on (the active side
+    /// leads). Same page follows only a side whose own top page changed.
+    fn sync_split(&mut self, fitted: bool) {
+        let mode = self.prefs.split_sync;
+        // The overview (over both sides) leaves where they were as they were.
+        if self.overview {
+            return;
+        }
+        if mode == SplitSync::Off || self.other.is_none() {
+            self.sync_seen = None;
+            return;
+        }
+        let key = (self.active_left, self.generation, self.other.as_ref().and_then(|o| o.doc), self.view_id, self.canvas.size());
+        let Some((theirs, their_page)) = self.with_other(|a| ((a.zoom, a.offset), a.top_page())) else { return };
+        let (mine, my_page) = ((self.zoom, self.offset), self.top_page());
+        let view = mode == SplitSync::View;
+        // Which side leads: `Some(true)` the other.
+        let lead = match self.sync_seen {
+            None => Some(false),
+            Some(seen) if seen.key != key => None,
+            Some(seen) => {
+                let moved = |now: (f32, Vec2), page: usize, k: usize| if view { now != seen.views[k] } else { page != seen.pages[k] };
+                if moved(mine, my_page, 0) && !fitted {
+                    Some(false)
+                } else if mine == seen.views[0] && moved(theirs, their_page, 1) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(other_leads) = lead {
+            let anchor = if other_leads { self.with_other(|a| a.view_anchor()).flatten() } else { self.view_anchor() };
+            if let Some(anchor) = anchor {
+                if other_leads {
+                    self.follow_anchor(anchor, view);
+                } else {
+                    self.with_other(|a| a.follow_anchor(anchor, view));
+                }
+            }
+        }
+        let (theirs, their_page) = self.with_other(|a| ((a.zoom, a.offset), a.top_page())).unwrap_or((theirs, their_page));
+        self.sync_seen = Some(SyncSeen { key, views: [(self.zoom, self.offset), theirs], pages: [self.top_page(), their_page] });
+    }
+
+    /// The other side's view changed without anyone scrolling it (fitted, sent
+    /// to a page, kept in bounds as it's resized): not a move for this side to follow.
+    fn sync_absorb_other(&mut self, now: (f32, Vec2), page: usize) {
+        if let Some(seen) = self.sync_seen.as_mut() {
+            seen.views[1] = now;
+            seen.pages[1] = page;
         }
     }
 
@@ -3341,6 +3481,9 @@ impl App {
             app.paint(ui);
             app.inactive = false;
         });
+        if let Some((v, p)) = self.with_other(|a| ((a.zoom, a.offset), a.top_page())) {
+            self.sync_absorb_other(v, p);
+        }
     }
 
     /// The document now shown is being left for another tab: with the screen
@@ -7248,6 +7391,7 @@ impl App {
             Action::Stamps => self.show_stamps,
             Action::Scale => self.scale_win.open,
             Action::Split => self.other.is_some(),
+            Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -7278,6 +7422,7 @@ impl App {
             Action::ExtractPages => doc && self.path.is_some(),
             Action::Export => self.path.is_some(),
             Action::Stamps => true,
+            Action::SyncSplit => self.other.is_some(),
             _ => doc,
         }
     }
@@ -7334,6 +7479,12 @@ impl App {
                 self.ask_rotate(&pages);
             }
             Action::Split => self.toggle_split(),
+            Action::SyncSplit if self.other.is_none() => self.status = "Split the screen first (\\), then its sides can scroll together".into(),
+            Action::SyncSplit => {
+                let all = SplitSync::ALL;
+                let next = all[(all.iter().position(|&m| m == self.prefs.split_sync).unwrap_or(0) + 1) % all.len()];
+                self.set_split_sync(next);
+            }
             Action::Snap => self.toggle_snap(),
             Action::Overview => self.toggle_overview(),
             Action::FitWidth => self.fit_width(),
@@ -12705,6 +12856,148 @@ mod tests {
         assert_eq!(app.with_other(|o| o.annots.len()), Some(1));
         app.toggle_split();
         assert!(app.other.is_none() && app.active_left);
+    }
+
+    /// Split screen scrolling together: same page moves the other side only
+    /// when the page changes; same view matches place and zoom on the page,
+    /// whichever side moved; off leaves them alone.
+    #[test]
+    fn split_sides_scroll_together_by_page_or_view() {
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        three_pages(&mut app);
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(700.0, 500.0));
+        app.zoom = 1.0;
+        app.goto_page(0);
+        app.toggle_split();
+        app.with_other(|o| o.canvas = Rect::from_min_size(pos2(700.0, 0.0), vec2(700.0, 500.0)));
+        let other_page = |app: &mut App| app.with_other(|o| o.current_page()).unwrap();
+        // Off: the other side stays.
+        app.goto_page(2);
+        app.sync_split(false);
+        assert_eq!(other_page(&mut app), 0);
+        // Same page: it follows to page 3, and scrolling within that page doesn't drag it along.
+        app.set_split_sync(SplitSync::Page);
+        app.sync_split(false);
+        assert_eq!(other_page(&mut app), 2);
+        let there = app.with_other(|o| o.offset).unwrap();
+        app.offset.y += 40.0;
+        app.sync_split(false);
+        assert_eq!(app.with_other(|o| o.offset), Some(there), "same page: no nudge");
+        // The other side going to page 2 brings this one along.
+        app.with_other(|o| o.goto_page(1));
+        app.sync_split(false);
+        assert_eq!(app.current_page(), 1);
+        // Same view: the other side takes this one's place on the page and zoom.
+        app.set_split_sync(SplitSync::View);
+        app.zoom = 2.0;
+        app.offset = app.page_doc_rect(1).min.to_vec2() + vec2(50.0, 120.0);
+        app.sync_split(false);
+        let mine = (app.zoom, app.offset);
+        assert_eq!(app.with_other(|o| (o.zoom, o.offset)), Some(mine));
+        // And the other way round, when only the other side moves.
+        app.with_other(|o| o.offset.y += 30.0);
+        app.sync_split(false);
+        assert_eq!(app.offset.y, mine.1.y + 30.0);
+        assert_eq!(app.with_other(|o| (o.zoom, o.offset)), Some((app.zoom, app.offset)));
+        // Making the other side active moves nothing, nor does a fit of a document just opened.
+        app.with_other(|o| o.offset.x -= 25.0);
+        let before = (app.offset, app.with_other(|o| o.offset).unwrap());
+        app.activate_other();
+        app.sync_split(false);
+        assert_eq!((app.with_other(|o| o.offset).unwrap(), app.offset), before, "a click on a side moves neither");
+        app.zoom = 0.7;
+        app.sync_split(true);
+        assert_eq!(app.with_other(|o| o.zoom), Some(2.0), "fitted: not followed");
+        app.activate_other();
+        // The other side sent somewhere by the app (a page opened there): absorbed, not followed.
+        app.with_other(|o| o.goto_page(2));
+        let (v, p) = app.with_other(|o| ((o.zoom, o.offset), o.top_page())).unwrap();
+        app.sync_absorb_other(v, p);
+        let mine = app.offset;
+        app.sync_split(false);
+        assert_eq!(app.offset, mine);
+        assert!(app.prefs_dirty, "the choice is saved");
+        // Off again: independent.
+        app.set_split_sync(SplitSync::Off);
+        app.offset.y += 100.0;
+        app.sync_split(false);
+        assert_ne!(app.with_other(|o| o.offset), Some(app.offset));
+    }
+
+    /// Same page with short landscape sheets (the page in the middle of a fit-width
+    /// view is the next one): the other side goes to the page brought to the top.
+    #[test]
+    fn same_page_matches_the_page_at_the_top() {
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.generation = 1;
+        app.pages = vec![vec2(2592.0, 1728.0); 8];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 900.0));
+        app.fit_width();
+        app.toggle_split();
+        app.with_other(|o| {
+            o.canvas = Rect::from_min_size(pos2(400.0, 0.0), vec2(1000.0, 900.0));
+            o.fit_width();
+        });
+        app.set_split_sync(SplitSync::Page);
+        app.sync_split(false);
+        assert_eq!((app.top_page(), app.with_other(|o| o.top_page())), (0, Some(0)));
+        app.goto_page(3);
+        app.clamp_offset();
+        app.sync_split(false);
+        assert_eq!(app.with_other(|o| o.top_page()), Some(3));
+        // Nudging the other side within its page leaves this one where it is.
+        let mine = app.offset;
+        app.with_other(|o| o.offset.y += 5.0);
+        app.sync_split(false);
+        assert_eq!(app.offset, mine);
+        // The last page: the wide side can't bring it to its top. Nudging it doesn't pull this one back.
+        app.goto_page(7);
+        app.clamp_offset();
+        app.sync_split(false);
+        let mine = app.offset;
+        let theirs = app.with_other(|o| o.top_page()).unwrap();
+        app.with_other(|o| {
+            o.offset.y -= 5.0;
+            o.clamp_offset();
+        });
+        app.sync_split(false);
+        assert_eq!(app.offset, mine, "the other side stayed on page {theirs}");
+        // Resized (the window, the divider, a panel shown): a new start, nothing follows.
+        app.set_split_sync(SplitSync::View);
+        app.sync_split(false);
+        let theirs = app.with_other(|o| (o.zoom, o.offset));
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 900.0));
+        app.clamp_offset();
+        app.sync_split(false);
+        assert_eq!(app.with_other(|o| (o.zoom, o.offset)), theirs);
+        // Another page tab of the same document in this side: nothing follows either.
+        app.view_id += 1;
+        app.goto_page(1);
+        app.sync_split(false);
+        assert_eq!(app.with_other(|o| (o.zoom, o.offset)), theirs);
+    }
+
+    /// The top page stays the one brought to the top however far out the view is.
+    #[test]
+    fn the_top_page_is_the_one_brought_there_at_any_zoom() {
+        let mut app = app();
+        app.pages = vec![vec2(2592.0, 1728.0); 12];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        for (w, h) in [(400.0, 1300.0), (200.0, 900.0), (540.0, 1800.0), (1400.0, 600.0)] {
+            app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            app.fit_width();
+            for i in [0, 3, 8] {
+                app.goto_page(i);
+                assert_eq!(app.top_page(), i, "{w}x{h}");
+            }
+        }
+        app.zoom = 0.02;
+        app.goto_page(5);
+        assert_eq!(app.top_page(), 5);
     }
 
     fn three_pages(app: &mut App) {
