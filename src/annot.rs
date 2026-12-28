@@ -77,12 +77,12 @@ impl Info {
         let look = Self::look(a);
         match a.info.seen {
             Some((id, h)) if id == a.id && h == look => false,
-            Some((id, _)) if id == a.id => {
-                a.info.modified = Some(now);
+            _ if adopt => {
                 a.info.seen = Some((a.id, look));
                 true
             }
-            _ if adopt => {
+            Some((id, _)) if id == a.id => {
+                a.info.modified = Some(now);
                 a.info.seen = Some((a.id, look));
                 true
             }
@@ -96,10 +96,44 @@ impl Info {
         }
     }
 
-    /// A hash of all `a` is but its id and properties.
-    fn look(a: &Annot) -> u64 {
-        let bare = Annot { id: 0, info: Info::default(), ..a.clone() };
-        crate::sidecar::fnv(&serde_json::to_vec(&bare).unwrap_or_default())
+    /// A hash of what `a` is: not its id, page, group, lock or properties (a page
+    /// moved, markups grouped or locked change nothing about them), nor a
+    /// measurement's value (worked out from its points, in the units shown).
+    /// Hashed as it's written out, without a copy.
+    fn look(a: &mut Annot) -> u64 {
+        struct Fnv(u64);
+        impl std::io::Write for Fnv {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                for &x in b {
+                    self.0 = (self.0 ^ x as u64).wrapping_mul(0x100000001b3);
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let info = std::mem::take(&mut a.info);
+        let kept = (a.id, a.page, a.group.take(), std::mem::replace(&mut a.style.locked, false));
+        (a.id, a.page) = (0, 0);
+        let value = match &mut a.kind {
+            Kind::Measure { value, .. } => Some(std::mem::take(value)),
+            _ => None,
+        };
+        let mut h = Fnv(0xcbf29ce484222325);
+        let _ = serde_json::to_writer(&mut h, &*a);
+        (a.id, a.page, a.group, a.style.locked) = kept;
+        if let (Kind::Measure { value: v, .. }, Some(value)) = (&mut a.kind, value) {
+            *v = value;
+        }
+        a.info = info;
+        h.0
+    }
+
+    /// Whether it has a comment of its own: not a note (its text is) nor a
+    /// measurement (its `/Contents` is its value).
+    pub fn takes_comment(a: &Annot) -> bool {
+        a.text_size().is_none() && !matches!(a.kind, Kind::Measure { .. })
     }
 
     /// Its subject: the one given, else its kind's.

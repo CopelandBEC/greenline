@@ -320,8 +320,8 @@ fn revise_info(a: &mut Annot, was: &Dictionary, now: &Dictionary) {
         let subj = text(now, b"Subj").unwrap_or_default().trim().to_string();
         a.info.subject = if subj == a.revu_subject() { String::new() } else { subj };
     }
-    // A note's `/Contents` is its text (`revise_note`).
-    if a.text_size().is_none() && changed(b"Contents") {
+    // A note's `/Contents` is its text (`revise_note`), a measurement's its value.
+    if crate::annot::Info::takes_comment(a) && changed(b"Contents") {
         let c = text(now, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n").trim().to_string();
         a.info.comment = if c == a.label().trim() { String::new() } else { c };
     }
@@ -329,7 +329,7 @@ fn revise_info(a: &mut Annot, was: &Dictionary, now: &Dictionary) {
 
 /// What an exported markup's `/Contents` says: a note's text, else its comment, else its label.
 pub fn contents(a: &Annot) -> &str {
-    if a.text_size().is_none() && !a.info.comment.trim().is_empty() {
+    if crate::annot::Info::takes_comment(a) && !a.info.comment.trim().is_empty() {
         a.info.comment.trim()
     } else {
         a.label().trim()
@@ -2009,6 +2009,13 @@ mod tests {
         now.set("T", string("Exporter"));
         revise(&mut c, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
         assert!(c.info.author.is_empty());
+        // A measurement's `/Contents` is its value: rewritten there, it's no comment.
+        let mut d = annot(Kind::Measure { pts: vec![egui::pos2(10.0, 10.0), egui::pos2(110.0, 10.0)], area: false, name: String::new(), value: "8'-4\"".into(), typed: None, size: 10.0 });
+        let was = exported(&d, &on).unwrap();
+        let mut now = was.clone();
+        now.set("Contents", string("8'-0\""));
+        revise(&mut d, &was, &now, &m, egui::Vec2::ZERO, FORMAT);
+        assert!(d.info.comment.is_empty());
         // Dates as other apps write them.
         assert_eq!(parse_pdf_date("D:2026"), parse_pdf_date("D:20260101000000Z"));
         assert_eq!(parse_pdf_date("D:20261229143000+01'00'"), parse_pdf_date("D:20261229133000Z"));
