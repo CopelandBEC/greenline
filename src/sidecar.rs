@@ -83,6 +83,21 @@ pub fn load_file(f: &Path) -> anyhow::Result<Sidecar> {
     Ok(serde_json::from_slice(&std::fs::read(f)?)?)
 }
 
+/// A tool's saved look: a markup made with it (`tool`, as the app names its
+/// tools), whose color, width, fill, lines, ends, hatch and text settings new
+/// ones take; its place and words aside.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct ToolDefault {
+    pub tool: String,
+    pub look: Annot,
+}
+
+/// Reads the saved defaults, skipping any this version can't (saved by a newer one).
+fn lenient_defaults<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ToolDefault>, D::Error> {
+    let v: Vec<serde_json::Value> = Deserialize::deserialize(d)?;
+    Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
+}
+
 /// Window preferences that persist across launches.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -116,6 +131,9 @@ pub struct Prefs {
     pub template_dir: Option<PathBuf>,
     /// The team folder (`team`): patterns, templates, stamps and words a firm shares.
     pub team_dir: Option<PathBuf>,
+    /// Each tool's look as set from a markup (Set as default), kept from one launch to the next.
+    #[serde(deserialize_with = "lenient_defaults")]
+    pub tool_defaults: Vec<ToolDefault>,
     /// Misspelled words underlined while typing a note.
     pub spellcheck: bool,
     /// Measuring and line tools catch the drawing's line ends and the
@@ -208,6 +226,7 @@ impl Default for Prefs {
             snap: true,
             template_dir: None,
             team_dir: None,
+            tool_defaults: Vec::new(),
             split_sync: SplitSync::Off,
             props_pinned: false,
             list_sort: Default::default(),

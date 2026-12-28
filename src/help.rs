@@ -113,6 +113,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Fill swatch"], "Beside the colors: fill color, opacity and hatch"),
             row(&["Line sample"], "Beside the width: dashed, dotted, or a line type from the library"),
             row(&["Arrow sample"], "Beside the line type: how arrows and callouts end (arrow, open arrow, dot, dash, slash or none)"),
+            row(&["Set as default"], "On a markup's right-click menu: new ones of its kind look like it, after a restart too (Forget default lets that go)"),
         ],
     },
     Section {
