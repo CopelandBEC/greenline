@@ -354,6 +354,23 @@ enum Place {
     Image { image: String, name: String, aspect: f32, width: f32 },
     /// The panel's date text.
     Date,
+    /// A tool from the chest: its markups, centered where clicked.
+    Tool(crate::chest::Saved),
+}
+
+/// A line in the command finder: an action, or a saved tool to place.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Act(Action),
+    Tool(usize),
+}
+
+/// What a right-click on a saved tool asked for.
+enum ToolRow {
+    None,
+    Up,
+    Down,
+    Remove,
 }
 
 /// A box dragged leftwards catches what it touches; rightwards, only what it
@@ -971,6 +988,10 @@ pub struct App {
     copy_pages: String,
     /// Library entry being renamed, and the name so far.
     renaming: Option<(usize, String)>,
+    /// Markups saved to place again (the tool chest).
+    chest: crate::chest::Chest,
+    /// Tool in the chest being renamed, and the name so far.
+    renaming_tool: Option<(usize, String)>,
 
     /// Screen text scale correction so Liberation Sans matches Helvetica widths,
     /// and its baseline offset as a fraction of the font size.
@@ -1058,6 +1079,10 @@ impl App {
         app.saver = sidecar::Saver::spawn(move || ctx.request_repaint());
         app.repaint = Some(cc.egui_ctx.clone());
         app.library = stamps::Library::load();
+        app.chest = crate::chest::Chest::load();
+        if let Some(why) = app.chest.unread.clone() {
+            app.toast(format!("Some saved tools couldn't be read ({why}); the file is kept as tools.json.bak when tools are next saved"));
+        }
         app.reload_team();
         if let Some(p) = path {
             app.open(p);
@@ -1215,6 +1240,8 @@ impl App {
             copy_all: true,
             copy_pages: String::new(),
             renaming: None,
+            chest: crate::chest::Chest::default(),
+            renaming_tool: None,
             text_k: None,
             saver: sidecar::Saver::spawn(|| {}),
             parked_seq: 0,
@@ -5456,6 +5483,36 @@ impl App {
         }
     }
 
+    /// Save as tool: the selected markups on the lead one's page, kept in the
+    /// chest to place again; its name is then typed in the Stamps pane.
+    fn save_tool(&mut self) {
+        self.commit_edit();
+        let Some(page) = self.lead().map(|a| a.page) else {
+            self.toast("Select the markups to save as a tool first".into());
+            return;
+        };
+        let src: Vec<Annot> = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)).cloned().collect();
+        let name = crate::chest::default_name(&src);
+        self.chest.tools.push(crate::chest::make(&name, &src));
+        let i = self.chest.tools.len() - 1;
+        if let Err(e) = self.chest.save() {
+            self.chest.tools.pop();
+            self.toast(format!("Could not save the tool: {e}"));
+            return;
+        }
+        if !self.show_stamps {
+            self.toggle_right_panel(true);
+        }
+        self.renaming_tool = Some((i, name));
+        self.toast(format!("Saved as a tool ({} markup{}): name it in the Stamps pane, then click it there or find it with Ctrl+K to place it", src.len(), if src.len() == 1 { "" } else { "s" }));
+    }
+
+    fn save_chest(&mut self) {
+        if let Err(e) = self.chest.save() {
+            self.toast(format!("Could not save the tools: {e}"));
+        }
+    }
+
     /// Set as default: new markups of the lead selected one's kind look like it,
     /// from now on (kept in prefs).
     fn set_default(&mut self) {
@@ -5995,6 +6052,10 @@ impl App {
                     self.forget_default();
                     ui.close();
                 }
+            }
+            if ui.button("Save as tool").on_hover_text("Keep these markups in the Stamps pane, to place again in one click (also in Ctrl+K)").clicked() {
+                self.save_tool();
+                ui.close();
             }
             let lock = if self.free_selected().is_empty() { "Unlock" } else { "Lock" };
             if ui.add(egui::Button::new(lock).shortcut_text("Ctrl+L")).on_hover_text("A locked markup can be selected but not moved, changed or deleted").clicked() {
@@ -8268,6 +8329,7 @@ impl App {
         let what = match &place {
             Place::Image { name, .. } => format!("\"{name}\""),
             Place::Date => "the date".into(),
+            Place::Tool(t) => format!("\"{}\"", t.name),
         };
         self.placing = Some(place);
         self.selected.clear();
@@ -8290,11 +8352,20 @@ impl App {
                 let h = annot::box_rect(Pos2::ZERO, box_w, &text, size).height();
                 Kind::Text { pos: start - vec2(box_w, h) / 2.0, box_w, text, size }
             }
+            // Not asked for: a tool places its own markups (`Saved::placed`).
+            Place::Tool(_) => Kind::Rect { rect: Rect::from_two_pos(start, end) },
         }
     }
 
     fn place(&mut self, page: usize, start: Pos2, end: Pos2) {
         let Some(place) = self.placing.take() else { return };
+        if let Place::Tool(t) = &place {
+            let Some(&sheet) = self.pages.get(page) else { return };
+            self.to_select();
+            // As copies are: unlocked, new, grouped as they were saved.
+            self.add_copies_as(t.placed(page, start, sheet), Some(page), Vec2::ZERO, false);
+            return;
+        }
         if matches!(place, Place::Date) && self.date_text.trim().is_empty() {
             self.toast("Type a date in the stamp panel first".into());
             return;
@@ -8439,7 +8510,7 @@ impl App {
             Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
             Action::Properties => self.info_pop.is_some() || self.prefs.props_pinned,
             Action::Notify => self.notify.is_some(),
-            Action::SetDefault => false,
+            Action::SetDefault | Action::SaveTool => false,
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -8460,7 +8531,7 @@ impl App {
         match a {
             Action::Undo => !self.undo.is_empty(),
             Action::Redo => !self.redo.is_empty(),
-            Action::Flatten | Action::BringToFront | Action::BringForward | Action::SendBackward | Action::SendToBack | Action::Group | Action::Ungroup | Action::Lock => sel,
+            Action::Flatten | Action::BringToFront | Action::BringForward | Action::SendBackward | Action::SendToBack | Action::Group | Action::Ungroup | Action::Lock | Action::SaveTool => sel,
             Action::TurnClockwise | Action::TurnCounterclockwise | Action::FlipHorizontal | Action::FlipVertical | Action::Duplicate | Action::Delete | Action::FitBox => sel,
             Action::MatchFormat => self.selected.len() == 1 || self.matching.is_some(),
             Action::Open | Action::New | Action::Commands | Action::Help | Action::Pages | Action::Markups | Action::Review => true,
@@ -8500,6 +8571,7 @@ impl App {
             Action::Properties => self.toggle_info(),
             Action::Notify => self.open_notify(),
             Action::SetDefault => self.set_default(),
+            Action::SaveTool => self.save_tool(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -8921,8 +8993,12 @@ impl App {
     fn palette_win(&mut self, ctx: &egui::Context) {
         let Some(query) = self.palette.as_ref().map(|p| p.query.clone()) else { return };
         // Those that can be done now first, keeping their order.
-        let (mut hits, later): (Vec<Action>, Vec<Action>) = crate::quickbar::find(&query).into_iter().partition(|a| self.action_enabled(*a));
-        hits.extend(later);
+        let (now, later): (Vec<Action>, Vec<Action>) = crate::quickbar::find(&query).into_iter().partition(|a| self.action_enabled(*a));
+        // Saved tools by name, after what can be done now (first when typed for and nothing else is).
+        let tools: Vec<Hit> = if query.trim().is_empty() { Vec::new() } else { (0..self.chest.tools.len()).filter(|&i| crate::chest::matches(&self.chest.tools[i].name, &query)).map(Hit::Tool).collect() };
+        let mut hits: Vec<Hit> = now.into_iter().map(Hit::Act).collect();
+        hits.extend(tools);
+        hits.extend(later.into_iter().map(Hit::Act));
         let Some(pal) = self.palette.as_mut() else { return };
         let (up, down, enter, esc) = ctx.input_mut(|i| {
             (
@@ -8941,7 +9017,17 @@ impl App {
         pal.pick = pal.pick.min(hits.len().saturating_sub(1));
         let mut run = if enter { hits.get(pal.pick).copied() } else { None };
         let mut close = esc;
-        let enabled: Vec<bool> = hits.iter().map(|a| self.action_enabled(*a)).collect();
+        let enabled: Vec<bool> = hits.iter().map(|h| if let Hit::Act(a) = h { self.action_enabled(*a) } else { !self.pages.is_empty() }).collect();
+        let names: Vec<(String, &'static str, String)> = hits
+            .iter()
+            .map(|h| match h {
+                Hit::Act(a) => match a.name().rsplit_once(" (") {
+                    Some((n, k)) if k.ends_with(')') => (n.to_string(), a.icon(), k.trim_end_matches(')').to_string()),
+                    _ => (a.name().to_string(), a.icon(), String::new()),
+                },
+                Hit::Tool(i) => (format!("Place tool: {}", self.chest.tools[*i].name), Action::SaveTool.icon(), String::new()),
+            })
+            .collect();
         let Some(pal) = self.palette.as_mut() else { return };
         let shown = egui::Area::new(egui::Id::new("greenline-palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
@@ -8957,11 +9043,8 @@ impl App {
                         ui.weak("Nothing by that name. Try another word, or F1 for help.");
                     }
                     for (i, a) in hits.iter().enumerate() {
-                        let (name, key) = match a.name().rsplit_once(" (") {
-                            Some((n, k)) if k.ends_with(')') => (n, k.trim_end_matches(')')),
-                            _ => (a.name(), ""),
-                        };
-                        let b = egui::Button::selectable(i == pal.pick, (egui::RichText::new(a.icon()).size(15.0), name, egui::Atom::grow())).shortcut_text(key).min_size(vec2(ui.available_width(), 24.0));
+                        let (name, icon, key) = &names[i];
+                        let b = egui::Button::selectable(i == pal.pick, (egui::RichText::new(*icon).size(15.0), name.as_str(), egui::Atom::grow())).shortcut_text(key.as_str()).min_size(vec2(ui.available_width(), 24.0));
                         let r = ui.add_enabled(enabled[i], b);
                         if i == pal.pick && (up || down) {
                             r.scroll_to_me(None);
@@ -8981,10 +9064,12 @@ impl App {
         if ctx.input(|i| i.pointer.any_pressed()) && outside {
             close = true;
         }
-        if let Some(a) = run {
+        if let Some(h) = run {
             self.palette = None;
-            if self.action_enabled(a) {
-                self.run_action(a);
+            match h {
+                Hit::Act(a) if self.action_enabled(a) => self.run_action(a),
+                Hit::Tool(i) => self.place_tool(i),
+                _ => {}
             }
         } else if close {
             self.palette = None;
@@ -9015,6 +9100,8 @@ impl App {
                 Some(Place::Image { image, .. }) => Some(image),
                 _ => None,
             })
+            // Pictures in saved tools, for their previews.
+            .chain(self.chest.tools.iter().flat_map(|t| t.markups.iter()).filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image) } else { None }))
             .filter(|n| !self.textures.contains_key(*n) && !self.tex_failed.contains(*n))
             .cloned()
             .collect();
@@ -9300,7 +9387,17 @@ impl App {
                     Drag::Place { page, start, cur } => (*page == i).then_some((*start, *cur)),
                     _ => self.hover.filter(|h| self.page_at(*h) == Some(i)).map(|h| self.screen_to_page(i, h)).map(|p| (p, p)),
                 };
-                if let Some((start, cur)) = at {
+                if let (Some((start, _)), Place::Tool(t)) = (at, place) {
+                    let placed = t.placed(i, start, self.pages[i]);
+                    let mut bb = Rect::NOTHING;
+                    for a in &placed {
+                        let mut a = a.clone();
+                        measure::relabel(std::slice::from_mut(&mut a), &self.scales, self.prefs.units);
+                        paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.6, &self.textures);
+                        bb = bb.union(a.bounds());
+                    }
+                    pp.rect_stroke(Rect::from_min_max(self.page_to_screen(i, bb.min), self.page_to_screen(i, bb.max)), 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
+                } else if let Some((start, cur)) = at {
                     let color = if matches!(place, Place::Date) { DATE_COLOR } else { self.color() };
                     let a = Annot { id: 0, page: i, color, width: self.width, kind: self.placed_kind(place, start, cur), wrap_w: None, group: None, info: Default::default(), style: Default::default() };
                     paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.6, &self.textures);
@@ -11262,9 +11359,35 @@ impl App {
     }
 
     fn stamp_panel(&mut self, ui: &mut Ui) {
-        ui.strong("Stamps & signatures");
+        ui.strong("Tools & stamps");
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.strong("Tools");
+            if self.chest.tools.is_empty() {
+                ui.weak("Select markups you use again and again (a typical note, a callout with its cloud), right-click, Save as tool.");
+            }
+            let mut gone = None;
+            let mut moved = None;
+            for i in 0..self.chest.tools.len() {
+                match self.tool_row(ui, i) {
+                    ToolRow::Remove => gone = Some(i),
+                    ToolRow::Up if i > 0 => moved = Some((i, i - 1)),
+                    ToolRow::Down if i + 1 < self.chest.tools.len() => moved = Some((i, i + 1)),
+                    _ => {}
+                }
+            }
+            if let Some(i) = gone {
+                let t = self.chest.tools.remove(i);
+                self.renaming_tool = None;
+                self.save_chest();
+                self.toast(format!("Removed the tool \"{}\"; markups already placed stay", t.name));
+            }
+            if let Some((a, b)) = moved {
+                self.chest.tools.swap(a, b);
+                self.renaming_tool = None;
+                self.save_chest();
+            }
+            ui.add_space(10.0);
             let mut remove = None;
             for kind in [stamps::Use::Stamp, stamps::Use::Signature] {
                 ui.horizontal(|ui| {
@@ -11394,6 +11517,85 @@ impl App {
         remove
     }
 
+    /// One saved tool: a small picture of it and its name. Click to place it;
+    /// right-click to rename, move or remove it.
+    fn tool_row(&mut self, ui: &mut Ui, i: usize) -> ToolRow {
+        let t = self.chest.tools[i].clone();
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+        let active = matches!(&self.placing, Some(Place::Tool(p)) if *p == t);
+        if active || resp.hovered() {
+            let bg = if active { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill };
+            ui.painter().rect_filled(rect, 3.0, bg);
+        }
+        let slot = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(64.0, 44.0));
+        ui.painter().rect_filled(slot, 2.0, Color32::WHITE);
+        let inner = slot.shrink(3.0);
+        let bb = t.bounds();
+        if bb.is_finite() {
+            let z = (inner.width() / bb.width().max(1.0)).min(inner.height() / bb.height().max(1.0)).min(1.0);
+            let origin = inner.center() - bb.center().to_vec2() * z;
+            let k = self.text_k.unwrap_or((1.0, 0.8));
+            let painter = ui.painter().with_clip_rect(slot);
+            for a in &t.markups {
+                paint_prims(&painter, origin, z, &a.prims(), k, 1.0, &self.textures);
+            }
+        }
+        let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
+        if let Some((_, buf)) = self.renaming_tool.as_mut().filter(|(r, _)| *r == i) {
+            let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf));
+            if edit.lost_focus() {
+                let name = buf.trim().to_string();
+                self.renaming_tool = None;
+                if !name.is_empty() && name != t.name {
+                    self.chest.tools[i].name = name;
+                    self.save_chest();
+                }
+            } else if !edit.has_focus() {
+                edit.request_focus();
+            }
+        } else {
+            let color = ui.visuals().text_color();
+            let galley = ui.painter().layout(t.name.clone(), FontId::proportional(13.0), color, name_rect.width());
+            ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
+        }
+        let n = t.markups.len();
+        let resp = resp.on_hover_text(format!("{n} markup{}. Click, then click on the sheet to place it. Right-click to rename, move or remove it.", if n == 1 { "" } else { "s" }));
+        if resp.clicked() {
+            self.place_tool(i);
+        }
+        let mut out = ToolRow::None;
+        resp.context_menu(|ui| {
+            if ui.button("Rename").clicked() {
+                self.renaming_tool = Some((i, t.name.clone()));
+                ui.close();
+            }
+            if ui.button("Move up").clicked() {
+                out = ToolRow::Up;
+                ui.close();
+            }
+            if ui.button("Move down").clicked() {
+                out = ToolRow::Down;
+                ui.close();
+            }
+            if ui.button("Remove").on_hover_text("Markups already placed stay").clicked() {
+                out = ToolRow::Remove;
+                ui.close();
+            }
+        });
+        out
+    }
+
+    /// Starts placing the chest's tool `i`.
+    fn place_tool(&mut self, i: usize) {
+        let Some(t) = self.chest.tools.get(i).cloned() else { return };
+        if self.pages.is_empty() {
+            self.toast("Open a PDF first".into());
+        } else {
+            self.start_placing(Place::Tool(t));
+        }
+    }
+
     /// Group / ungroup and copy-to-pages for the current selection.
     fn copy_controls(&mut self, ui: &mut Ui) {
         ui.strong("Selection");
@@ -11410,6 +11612,9 @@ impl App {
             let grouped = self.annots.iter().any(|a| self.selected.contains(&a.id) && a.group.is_some());
             if ui.add_enabled(grouped, egui::Button::new("Ungroup")).on_hover_text("Ctrl+Shift+G").clicked() {
                 self.ungroup_selected();
+            }
+            if ui.button("Save as tool").on_hover_text("Keep them under Tools, to place again in one click").clicked() {
+                self.save_tool();
             }
         });
         ui.add_space(6.0);
@@ -12958,6 +13163,52 @@ mod tests {
     /// Replies go under a markup (a locked one too) by you, now, as an undo step; they
     /// don't make the markup changed, aren't copied with it, and show in the list and CSV.
     /// Set as default: a markup's look is its tool's from then on, after a restart too.
+    #[test]
+    fn saved_tools_place_their_markups_together() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("greenline-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.chest.path = Some(dir.join("tools.json"));
+        app.pages.push(vec2(600.0, 800.0));
+        app.page_y.push(820.0);
+        app.save_tool();
+        assert!(app.chest.tools.is_empty(), "nothing selected, nothing saved");
+        let a = app.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(100.0, 100.0), vec2(40.0, 20.0)) });
+        let b = app.add(0, Kind::Text { pos: pos2(160.0, 100.0), box_w: 80.0, text: "Typical sealant joint".into(), size: 12.0 });
+        let other = app.add(1, Kind::Rect { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(5.0, 5.0)) });
+        app.selected = vec![a, b];
+        app.group_selected();
+        app.selected = vec![other, a, b];
+        app.find_mut(a).unwrap().style.locked = true;
+        app.save_tool();
+        assert_eq!(app.chest.tools.len(), 1);
+        let t = app.chest.tools[0].clone();
+        assert_eq!(t.markups.len(), 2, "only the lead's page");
+        assert_eq!(app.renaming_tool.as_ref().map(|r| r.0), Some(0));
+        assert!(app.show_stamps);
+        assert_eq!(crate::chest::Chest::load_from(&dir.join("tools.json")).tools, app.chest.tools);
+
+        let before = app.annots.len();
+        app.set_tool(Tool::Rect);
+        app.place_tool(0);
+        assert!(matches!(app.placing, Some(Place::Tool(_))));
+        app.place(1, pos2(300.0, 400.0), pos2(300.0, 400.0));
+        assert_eq!(app.annots.len(), before + 2);
+        assert_eq!(app.tool, Tool::Select);
+        let placed: Vec<Annot> = app.selected.iter().map(|&id| app.find(id).unwrap().clone()).collect();
+        assert_eq!(placed.len(), 2);
+        assert!(placed.iter().all(|p| p.page == 1 && !p.style.locked));
+        let bb = placed.iter().map(|p| p.bounds()).reduce(|x, y| x.union(y)).unwrap();
+        assert!((bb.center() - pos2(300.0, 400.0)).length() < 0.01);
+        let orig = app.find(a).unwrap().clone();
+        assert!(placed[0].group.is_some() && placed[0].group == placed[1].group && placed[0].group != orig.group, "a group of its own");
+        assert_eq!(placed[1].bounds().min - placed[0].bounds().min, app.find(b).unwrap().bounds().min - orig.bounds().min);
+        // One undo step takes them away.
+        app.undo();
+        assert_eq!(app.annots.len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn set_as_default_keeps_a_tools_look() {
         let mut app = app();

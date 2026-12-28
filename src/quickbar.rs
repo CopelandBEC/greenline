@@ -41,6 +41,7 @@ pub enum Action {
     Properties,
     Notify,
     SetDefault,
+    SaveTool,
     InsertPage,
     DuplicatePage,
     ExtractPages,
@@ -78,7 +79,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 67] = [
+    pub const ALL: [Action; 68] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -115,6 +116,7 @@ impl Action {
         Action::Properties,
         Action::Notify,
         Action::SetDefault,
+        Action::SaveTool,
         Action::MatchFormat,
         Action::TurnClockwise,
         Action::TurnCounterclockwise,
@@ -185,6 +187,7 @@ impl Action {
             Action::Properties => "Properties: subject, comment, author and dates (Alt+Enter)",
             Action::Notify => "Notify: what's new in the replies, to those tagged",
             Action::SetDefault => "Set as default: new markups of its kind look like the selected one",
+            Action::SaveTool => "Save as tool: keep the selected markups to place again in one click",
             Action::InsertPage => "Insert a blank page after this one",
             Action::DuplicatePage => "Duplicate this page with its markups",
             Action::ExtractPages => "Extract this page: save it as a PDF of its own, with its markups",
@@ -258,6 +261,7 @@ impl Action {
             Action::Properties => "🏷",
             Action::Notify => "✉",
             Action::SetDefault => "★",
+            Action::SaveTool => "🛠",
             Action::InsertPage => "➕",
             Action::DuplicatePage => "📄",
             Action::ExtractPages => "📑",
@@ -320,6 +324,7 @@ impl Action {
             Action::Properties => "Properties",
             Action::Notify => "Notify",
             Action::SetDefault => "Set as default",
+            Action::SaveTool => "Save as tool",
             Action::FitBox => "Fit box to text",
             Action::BringForward => "Bring forward",
             Action::SendBackward => "Send backward",
@@ -408,7 +413,7 @@ impl Action {
         use Action::*;
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | Cut | InsertImage | Stamps | Scale | Snap => 0,
-            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | Properties | Notify | SetDefault | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
+            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | Properties | Notify | SetDefault | SaveTool | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 | RotatePages => 2,
             _ => 3,
         }
@@ -436,7 +441,7 @@ impl Action {
             Snapshot => "copy picture clipboard crop",
             Cut => "cut move relocate content drawing area erase paste clipboard",
             InsertImage => "photo picture png jpeg",
-            Stamps => "seal signature date",
+            Stamps => "seal signature date tools chest saved typical",
             Scale => "calibrate measure units",
             Flatten => "burn",
             BringToFront | BringForward | SendBackward | SendToBack => "layer order stack arrange over under above below raise lower",
@@ -446,6 +451,7 @@ impl Action {
             Duplicate => "copy clone",
             Lock => "unlock protect freeze pin fix keep",
             SetDefault => "default style look remember keep save tool properties configuration preset",
+            SaveTool => "tool chest typical detail note reuse favorite save library preset group place",
             Notify => "email mail send tell team tag mention slack comments replies summary assigned",
             Properties => "info details subject comment description note author who date created modified changed inspector panel",
             FitBox => "shrink tight size note text box callout",
