@@ -265,12 +265,14 @@ pub struct Held {
     path: PathBuf,
     /// The file with form fields filled in (`forms::fill`), read instead of it.
     filled: Option<std::sync::Arc<Vec<u8>>>,
+    /// Replies to the markups it carries (`carry::replies_in`), once read.
+    theirs: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<std::collections::HashMap<String, String>>>>,
 }
 
 impl Held {
     pub fn open(path: &Path) -> anyhow::Result<Held> {
         let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf(), filled: None })
+        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf(), filled: None, theirs: Default::default() })
     }
 
     /// The held file as it is, every byte.
@@ -285,15 +287,28 @@ impl Held {
     /// The same file read with `values` filled into its form fields (none: as it is).
     pub fn filled(&self, pdfium: &Pdfium, values: &crate::forms::Values) -> anyhow::Result<Held> {
         let filled = if values.is_empty() { None } else { Some(std::sync::Arc::new(filled(pdfium, self.bytes()?, values)?)) };
-        Ok(Held { filled, ..self.clone() })
+        Ok(Held { filled, theirs: Default::default(), ..self.clone() })
     }
 
     /// The document as Greenline shows it: stamps standing for markups it
     /// carries (`carry`) left out, as the markups are drawn instead.
     fn load<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
         let doc = self.load_whole(pdfium)?;
-        crate::carry::strip(&doc)?;
+        crate::carry::strip(&doc, &|token| self.theirs(token))?;
         Ok(doc)
+    }
+
+    /// The replies to the markups it carries, read from the file once.
+    fn theirs(&self, token: &str) -> std::sync::Arc<std::collections::HashMap<String, String>> {
+        self.theirs
+            .get_or_init(|| {
+                let bytes = match &self.filled {
+                    Some(b) => Ok(b.to_vec()),
+                    None => self.bytes(),
+                };
+                std::sync::Arc::new(bytes.map(|b| crate::carry::replies_in(&b, token)).unwrap_or_default())
+            })
+            .clone()
     }
 
     /// `load`, its form taken out (`forms::unform`): to copy pages from.
@@ -303,7 +318,7 @@ impl Held {
             None => self.bytes()?,
         };
         let doc = pdfium.load_pdf_from_byte_vec(crate::forms::unform(bytes)?, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))?;
-        crate::carry::strip(&doc)?;
+        crate::carry::strip(&doc, &|token| self.theirs(token))?;
         Ok(doc)
     }
 

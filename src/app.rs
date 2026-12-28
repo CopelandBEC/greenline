@@ -14930,7 +14930,7 @@ mod tests {
         let mut app = with_pages(app(), &[vec2(600.0, 800.0)]);
         let ctx = egui::Context::default();
         let key = |pressed: bool, command: bool| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE } };
-        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
             ctx.run_ui(input, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
             std::mem::take(&mut app.pictures_in_flight)
