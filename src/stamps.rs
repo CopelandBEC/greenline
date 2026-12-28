@@ -140,11 +140,13 @@ pub fn store_picture(src: &Path) -> anyhow::Result<(String, String, Vec2)> {
 }
 
 /// A picture from the clipboard (RGBA rows), stored like `store_picture`.
-pub fn store_pasted(size: [usize; 2], rgba: &[u8]) -> anyhow::Result<(String, String, Vec2)> {
+/// `full`: kept at its own resolution (a snapshot or cut of a sheet coming
+/// back, already capped when taken), not brought down to `MAX_PX`.
+pub fn store_pasted(size: [usize; 2], rgba: &[u8], full: bool) -> anyhow::Result<(String, String, Vec2)> {
     let img = RgbaImage::from_raw(size[0] as u32, size[1] as u32, rgba.to_vec()).ok_or_else(|| anyhow::anyhow!("the clipboard's picture is malformed"))?;
     let mut png = std::io::Cursor::new(Vec::new());
     img.write_to(&mut png, image::ImageFormat::Png)?;
-    let p = prepare(png.get_ref(), false)?;
+    let p = prepare_capped(png.get_ref(), false, if full { u32::MAX } else { MAX_PX })?;
     let image = store(&p)?;
     Ok((image, "Pasted picture".into(), vec2(p.w as f32, p.h as f32)))
 }
@@ -166,6 +168,10 @@ struct Prepared {
 /// its paper knocked out so title-block lines show through, like a wet stamp.
 /// Untouched files are kept byte for byte; changed ones are re-encoded as PNG.
 fn prepare(bytes: &[u8], knock_out: bool) -> anyhow::Result<Prepared> {
+    prepare_capped(bytes, knock_out, MAX_PX)
+}
+
+fn prepare_capped(bytes: &[u8], knock_out: bool, max_px: u32) -> anyhow::Result<Prepared> {
     let format = image::guess_format(bytes)?;
     let ext = match format {
         image::ImageFormat::Png => "png",
@@ -179,8 +185,8 @@ fn prepare(bytes: &[u8], knock_out: bool) -> anyhow::Result<Prepared> {
     let mut changed = orientation != image::metadata::Orientation::NoTransforms;
     dynamic.apply_orientation(orientation);
     let mut img = dynamic.to_rgba8();
-    if img.width().max(img.height()) > MAX_PX {
-        let k = MAX_PX as f32 / img.width().max(img.height()) as f32;
+    if img.width().max(img.height()) > max_px {
+        let k = max_px as f32 / img.width().max(img.height()) as f32;
         let (w, h) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));
         img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Lanczos3);
         changed = true;

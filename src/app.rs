@@ -792,8 +792,8 @@ pub struct App {
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
     grab: Option<([usize; 2], Vec2, u64)>,
-    /// A cut on its way: its generation, page and outline, erased once its picture is on the clipboard.
-    cutting: Option<(u64, usize, Vec<Pos2>)>,
+    /// A cut whose picture is on the clipboard, erased once the drag or edit under way is over.
+    cut_ready: Option<(u64, usize, Vec<Pos2>)>,
     /// The clipboard snapshots go on (made when first needed).
     clipboard: Option<arboard::Clipboard>,
     /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
@@ -1018,7 +1018,7 @@ impl App {
             clip_steps: 0,
             tab_to_pane: None,
             grab: None,
-            cutting: None,
+            cut_ready: None,
             clipboard: None,
             v_key: (false, false),
             library: stamps::Library::default(),
@@ -2451,7 +2451,7 @@ impl App {
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
-                Resp::Snapshot(r) => self.snapshot_taken(r),
+                Resp::Snapshot(r, cut) => self.snapshot_taken(r, cut),
                 Resp::Created(Err(e)) => {
                     self.creating = None;
                     self.toast(format!("Could not create the document: {e}"));
@@ -4581,11 +4581,12 @@ impl App {
             let mut exact = false;
             let stored = got.and_then(|img| {
                 let size = [img.width, img.height];
-                let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
-                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly.
+                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly,
+                // and at the resolution it was taken at (moved line work stays legible).
                 // Known by its pixels, not only its size: another picture the same size isn't it.
                 let ours = grab.filter(|g| g.0 == size && g.2 == pixel_print(&img.bytes));
                 exact = ours.is_some();
+                let (image, name, px) = stamps::store_pasted(size, &img.bytes, exact).map_err(|e| e.to_string())?;
                 let px = ours.map_or(px, |g| g.1 / 72.0 * 150.0);
                 Ok((image, name, px))
             });
@@ -6265,18 +6266,16 @@ impl App {
     /// there, erases that part (Cut content).
     fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>, cut: bool) {
         let Some(w) = &self.worker else { return };
-        self.cutting = cut.then(|| (self.generation, page, pts.clone()));
         // The sheet as accepted: proposed erasures aren't part of it yet.
         let (flat, flat_key) = (self.flat_on(page, false), self.flat_key(page, false));
-        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key });
+        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key, cut });
         self.toast(if cut { "Cutting…" } else { "Taking the snapshot…" }.into());
     }
 
     /// A snapshot came back: onto the clipboard, and kept to know it when pasted.
-    fn snapshot_taken(&mut self, r: Result<(egui::ColorImage, Vec2), String>) {
-        // A cut erases its area only once the picture is safely on the
+    fn snapshot_taken(&mut self, r: Result<(egui::ColorImage, Vec2), String>, cut: Option<(u64, usize, Vec<Pos2>)>) {
+        // A cut erases its area only once its own picture is safely on the
         // clipboard, and only on the sheets it was taken from.
-        let cut = self.cutting.take().filter(|(generation, page, _)| *generation == self.generation && *page < self.pages.len());
         match r {
             Ok((image, size)) => {
                 let copied = self.copy_picture(&image).map(|()| (image.size, size, pixel_print(image.as_raw())));
@@ -6293,14 +6292,45 @@ impl App {
             Ok(grab) => {
                 self.grab = Some(grab);
                 match cut {
-                    Some((_, page, pts)) => {
-                        self.add_erase(page, pts);
-                        self.toast("Cut to the clipboard · Ctrl+V pastes it where it should go · Ctrl+Z puts it back".into());
+                    Some((generation, page, pts)) if generation == self.generation && page < self.pages.len() => {
+                        if self.mid_edit() {
+                            // Not in the middle of something: erased once it's done.
+                            self.cut_ready = Some((generation, page, pts));
+                        } else {
+                            self.finish_cut(page, pts);
+                        }
                     }
+                    Some(_) => self.toast("Copied, but not erased: the sheet changed meanwhile · Ctrl+V pastes it".into()),
                     None => self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into()),
                 }
             }
             Err(e) => self.toast(format!("Couldn't put the {} on the clipboard: {e}", if cut.is_some() { "cut (nothing erased)" } else { "snapshot" })),
+        }
+    }
+
+    /// Whether a drag, an outline being clicked out or a note being typed is under way.
+    fn mid_edit(&self) -> bool {
+        !matches!(self.drag, Drag::None | Drag::Pan) || self.building.is_some() || self.editing.is_some()
+    }
+
+    /// Erases a cut's area (its picture is on the clipboard): one undo step.
+    fn finish_cut(&mut self, page: usize, pts: Vec<Pos2>) {
+        self.add_erase(page, pts);
+        self.toast("Cut to the clipboard (markups stay) · Ctrl+V pastes it where it should go · Ctrl+Z puts it back".into());
+    }
+
+    /// A cut that came back mid-drag or mid-edit, erased once that's over
+    /// (if the sheets are still the ones it was taken from).
+    fn settle_cut(&mut self) {
+        if self.mid_edit() {
+            return;
+        }
+        if let Some((generation, page, pts)) = self.cut_ready.take() {
+            if generation == self.generation && page < self.pages.len() {
+                self.finish_cut(page, pts);
+            } else {
+                self.toast("Copied, but not erased: the sheet changed meanwhile · Ctrl+V pastes it".into());
+            }
         }
     }
 
@@ -10444,6 +10474,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.poll_worker(&ctx);
+        self.settle_cut();
         self.poll_dialog();
         self.poll_patterns();
         self.poll_cli();
@@ -13839,10 +13870,21 @@ mod tests {
         // The clipboard refused: nothing erased.
         app.snapshot_copied(Err("busy".into()), Some((app.generation, 1, pts.clone())));
         assert_eq!(erasures(&app), 0);
-        // The picture couldn't be taken: nothing erased, and the cut is over.
-        app.cutting = Some((app.generation, 1, pts.clone()));
-        app.snapshot_taken(Err("the document changed; take it again".into()));
-        assert!(app.cutting.is_none());
+        // The picture couldn't be taken: nothing erased.
+        app.snapshot_taken(Err("the document changed; take it again".into()), Some((app.generation, 1, pts.clone())));
+        assert_eq!(erasures(&app), 0);
+        // Taken from sheets since rearranged: copied, not erased.
+        app.snapshot_copied(Ok(grab), Some((app.generation + 1, 1, pts.clone())));
+        assert_eq!(erasures(&app), 0);
+        // Back mid-drag: erased once the drag is over, not under it.
+        app.drag = Drag::Create { page: 0, start: pos2(1.0, 1.0), cur: pos2(2.0, 2.0) };
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        app.settle_cut();
+        assert_eq!(erasures(&app), 0);
+        app.drag = Drag::None;
+        app.settle_cut();
+        assert_eq!(erasures(&app), 1);
+        app.undo();
         assert_eq!(erasures(&app), 0);
         // On the clipboard: that area of that page erased, as one undo step, and known when pasted.
         app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
