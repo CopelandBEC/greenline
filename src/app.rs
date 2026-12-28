@@ -3310,11 +3310,8 @@ impl App {
         }
         // Right-click: whether the two sides scroll together.
         let menu = ui.interact(bar, egui::Id::new("greenline-split-bar"), Sense::click());
-        if self.prefs.split_sync != SplitSync::Off {
-            let p = ui.painter_at(bar);
-            p.text(pos2(bar.max.x - 8.0, bar.center().y), Align2::RIGHT_CENTER, format!("⇶ {}", self.prefs.split_sync.name()), FontId::proportional(11.5), weak);
-        }
-        menu.on_hover_text("Right-click: scroll the two sides together").context_menu(|ui| self.sync_menu(ui));
+        let hint = format!("Right-click: scroll the two sides together (now: {})", self.prefs.split_sync.name());
+        menu.on_hover_text(hint).context_menu(|ui| self.sync_menu(ui));
         let b = Rect::from_center_size(pos2(mid, bar.center().y), vec2(36.0, 20.0));
         let r = ui.put(b, egui::Button::new("⇄").small()).on_hover_text("Swap the two sides (or drag a tab onto a side to show it there)");
         if r.clicked() {
@@ -3360,16 +3357,20 @@ impl App {
     /// page in the middle can be the next, with short landscape sheets), read a
     /// quarter of the way down so a nudge either way doesn't change it.
     fn top_page(&self) -> usize {
-        let y = self.offset.y + (self.canvas.height() / self.zoom / 4.0).max(GAP);
-        self.page_y.iter().rposition(|&t| t <= y).unwrap_or(0).min(self.pages.len().saturating_sub(1))
+        // No further down than halfway into a page, for pages short beside the view.
+        let quarter = self.canvas.height() / self.zoom / 4.0;
+        let n = self.pages.len().min(self.page_y.len());
+        (0..n).find(|&i| self.page_y[i] + self.pages[i].y > self.offset.y + quarter.min(self.pages[i].y / 2.0).max(GAP)).unwrap_or(n.saturating_sub(1))
     }
 
     /// Brings this view to `anchor` (from the other side): to the same page,
     /// or with `view` to the same place on it at the same zoom.
     fn follow_anchor(&mut self, (i, d, zoom): (usize, Vec2, f32), view: bool) {
-        if i >= self.pages.len() {
+        if self.pages.is_empty() {
             return;
         }
+        // Fewer pages here: as far as it goes.
+        let i = i.min(self.pages.len() - 1);
         if view {
             self.zoom = zoom;
             self.offset = self.page_doc_rect(i).min.to_vec2() + d;
@@ -3388,7 +3389,11 @@ impl App {
     /// leads). Same page follows only a side whose own top page changed.
     fn sync_split(&mut self, fitted: bool) {
         let mode = self.prefs.split_sync;
-        if mode == SplitSync::Off || self.other.is_none() || self.overview {
+        // The overview (over both sides) leaves where they were as they were.
+        if self.overview {
+            return;
+        }
+        if mode == SplitSync::Off || self.other.is_none() {
             self.sync_seen = None;
             return;
         }
@@ -12975,6 +12980,25 @@ mod tests {
         app.goto_page(1);
         app.sync_split(false);
         assert_eq!(app.with_other(|o| (o.zoom, o.offset)), theirs);
+    }
+
+    /// The top page stays the one brought to the top however far out the view is.
+    #[test]
+    fn the_top_page_is_the_one_brought_there_at_any_zoom() {
+        let mut app = app();
+        app.pages = vec![vec2(2592.0, 1728.0); 12];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        for (w, h) in [(400.0, 1300.0), (200.0, 900.0), (540.0, 1800.0), (1400.0, 600.0)] {
+            app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+            app.fit_width();
+            for i in [0, 3, 8] {
+                app.goto_page(i);
+                assert_eq!(app.top_page(), i, "{w}x{h}");
+            }
+        }
+        app.zoom = 0.02;
+        app.goto_page(5);
+        assert_eq!(app.top_page(), 5);
     }
 
     fn three_pages(app: &mut App) {
