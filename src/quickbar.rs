@@ -47,6 +47,7 @@ pub enum Action {
     Rotate180,
     RotatePages,
     Split,
+    SyncSplit,
     Overview,
     FitWidth,
     FitPage,
@@ -74,7 +75,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 63] = [
+    pub const ALL: [Action; 64] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -125,6 +126,7 @@ impl Action {
         Action::Rotate180,
         Action::RotatePages,
         Action::Split,
+        Action::SyncSplit,
         Action::Overview,
         Action::FitWidth,
         Action::FitPage,
@@ -183,6 +185,7 @@ impl Action {
             Action::Rotate180 => "Rotate this page 180°",
             Action::RotatePages => "Rotate pages…: a range, or only odd or even pages",
             Action::Split => "Split screen (\\)",
+            Action::SyncSplit => "Scroll split sides together: off, same page, same view",
             Action::Overview => "Overview (O)",
             Action::FitWidth => "Fit width (W)",
             Action::FitPage => "Fit page (F)",
@@ -252,6 +255,7 @@ impl Action {
             Action::Rotate180 => "⇅",
             Action::RotatePages => "🔃",
             Action::Split => "◫",
+            Action::SyncSplit => "⇶",
             Action::Overview => "▦",
             Action::FitWidth => "↔",
             Action::FitPage => "⛶",
@@ -318,6 +322,7 @@ impl Action {
             Action::Text => "Text box",
             Action::Cloud => "Cloud",
             Action::Split => "Split screen",
+            Action::SyncSplit => "Sync split",
             Action::Snap => "Snap",
             // Up to the shortcut in brackets, a comma or a colon.
             _ => {
@@ -432,6 +437,7 @@ impl Action {
             RotatePages => "page sheet range odd even all scan landscape portrait turn",
             InsertPage | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 => "page sheet",
             Split => "side by side compare two",
+            SyncSplit => "split screen sync synchronize link lock scroll together compare revisions issues same page view zoom",
             Snap => "snap content endpoint corner osnap catch magnet measure accurate",
             Overview => "all pages grid",
             Pages => "thumbnails sidebar",

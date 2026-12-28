@@ -129,6 +129,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["S", "O", "M"], "Page thumbnails / overview of all pages / markup list"),
             row(&["Ctrl+F"], "Find text: Enter or F3 for the next, Shift+Enter or Shift+F3 the previous"),
             row(&["\\"], "Split screen: two places side by side. Click a side to work in it; pick or drag a tab onto it to show another document there"),
+            row(&["Right-click the bar"], "Over a split screen: scroll the sides together, to the same page or the same place and zoom (to compare two issues of a set)"),
             row(&["Ctrl+Tab", "Ctrl+W"], "Next tab (with Shift, the previous) / close the tab"),
             row(&["Zoom %"], "In the status bar: fit width, fit page, actual size and preset zooms"),
             row(&["In the overview"], "Arrows move, Enter opens, Ctrl+wheel resizes, O or Esc closes. Ctrl+ or Shift+click picks pages to drag or delete together"),

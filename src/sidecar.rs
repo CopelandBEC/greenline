@@ -121,6 +121,32 @@ pub struct Prefs {
     pub snap: bool,
     /// Colors picked with the color menu's custom picker, latest first.
     pub recent_colors: Vec<[u8; 3]>,
+    /// Whether split screen's two sides scroll together.
+    pub split_sync: SplitSync,
+}
+
+/// How split screen's two sides follow each other.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitSync {
+    /// Each side moves on its own.
+    #[default]
+    Off,
+    /// Going to another page on one side goes to that page number on the other.
+    Page,
+    /// The same page, place and zoom on both sides (comparing two issues of a set).
+    View,
+}
+
+impl SplitSync {
+    pub const ALL: [SplitSync; 3] = [SplitSync::Off, SplitSync::Page, SplitSync::View];
+    pub fn name(self) -> &'static str {
+        match self {
+            SplitSync::Off => "Off",
+            SplitSync::Page => "Same page",
+            SplitSync::View => "Same view",
+        }
+    }
 }
 
 impl Default for Prefs {
@@ -143,6 +169,7 @@ impl Default for Prefs {
             spellcheck: true,
             snap: true,
             template_dir: None,
+            split_sync: SplitSync::Off,
         }
     }
 }
