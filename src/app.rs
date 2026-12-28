@@ -5673,6 +5673,9 @@ impl App {
         // Enter turns them, Escape closes it and nothing else.
         // (A form field being typed in keeps its own Escape.)
         if self.rotate_win.is_some() {
+            if self.info_keys {
+                return;
+            }
             if self.field_edit.is_none() && take(Key::Escape, egui::Modifiers::NONE) {
                 self.rotate_win = None;
             } else if !ctx.egui_wants_keyboard_input() && take(Key::Enter, egui::Modifiers::NONE) {
@@ -12388,6 +12391,7 @@ mod tests {
         // The Export menu's comment list holds them all.
         app.export_csv(false);
         assert_eq!(std::fs::read_to_string(dir.join("doc_comments.csv")).unwrap().lines().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Markups get their author and dates as they're saved: made by whoever made them,

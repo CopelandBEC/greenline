@@ -107,7 +107,7 @@ fn split(text: &str) -> Vec<String> {
     for (i, &c) in chars.iter().enumerate() {
         match c {
             '"' if quoted => quoted = false,
-            '"' if (cur.is_empty() || cur.ends_with(':')) && chars[i + 1..].contains(&'"') => quoted = true,
+            '"' if (cur.is_empty() || cur == "-" || cur.ends_with(':')) && chars[i + 1..].contains(&'"') => quoted = true,
             c if c.is_whitespace() && !quoted => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -215,6 +215,7 @@ mod tests {
         // Inch marks are inch marks.
         assert!(f("4\" lap").matches(&sean, "4\" lap at the sill") && !f("4\"").matches(&sean, "4 lap"));
         assert!(f("author:\"sean smith\"").matches(&sean, ""));
+        assert!(!f("-\"lap 4\"").matches(&sean, "Lap 4 min") && f("-\"lap 4\"").matches(&sean, "Lap 5"));
         // A sort from a later version reads as by page.
         #[derive(Deserialize)]
         struct P {
