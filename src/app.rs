@@ -5239,13 +5239,8 @@ impl App {
             let mut b = Annot { id, group, info, ..a };
             b.style.locked = false;
             if moved {
-                // As it was, under its new id (with the reply being written to it).
+                // As it was, under its new id.
                 annot::Info::stamp(&mut b, "", 0, true);
-                let draft = self.reply_drafts.iter().find(|(k, _)| *k == &(self.generation, a.id)).map(|(k, v)| (*k, v.clone()));
-                if let Some((k, text)) = draft {
-                    self.reply_drafts.remove(&k);
-                    self.reply_drafts.insert((self.generation, id), text);
-                }
             }
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
