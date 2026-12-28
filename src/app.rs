@@ -843,7 +843,7 @@ pub struct App {
     clip_steps: u32,
     /// The markups on the clipboard were cut: their first paste moves them (they
     /// keep who made them, when, and their replies).
-    clip_cut: bool,
+    clip_cut: HashSet<u64>,
     /// A tab dragged down onto a split-screen pane (its index, where dropped).
     tab_to_pane: Option<(usize, Pos2)>,
     /// The last snapshot copied (its pixel size) and its size in points: a
@@ -1094,7 +1094,7 @@ impl App {
             notice: None,
             clip: None,
             clip_steps: 0,
-            clip_cut: false,
+            clip_cut: HashSet::new(),
             tab_to_pane: None,
             grab: None,
             cut_ready: None,
@@ -2558,7 +2558,7 @@ impl App {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(w);
                     // A long thread scrolls within the window.
-                    egui::ScrollArea::vertical().id_salt("greenline-properties-scroll").max_height((screen.max.y - y - 16.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| self.info_ui(ui));
+                    egui::ScrollArea::vertical().id_salt("greenline-properties-scroll").max_height((screen.max.y - y - 16.0).max(160.0)).min_scrolled_height((screen.max.y - y - 16.0).max(160.0)).auto_shrink([true, true]).show(ui, |ui| self.info_ui(ui));
                 });
             });
     }
@@ -5198,8 +5198,24 @@ impl App {
         self.add_copies_as(src, page, d, false);
     }
 
-    /// `moved`: a cut's first paste, the same markups somewhere else (keeping their properties and replies).
-    fn add_copies_as(&mut self, src: Vec<Annot>, page: Option<usize>, d: Vec2, moved: bool) {
+    /// Whether pasting `a` (from the clipboard) moves it: it was cut (not a locked
+    /// one left behind), and its thread isn't here already (pasted before, or the cut
+    /// undone); one without replies moves on its first paste.
+    fn cut_moves(&mut self, a: &Annot) -> bool {
+        if !self.clip_cut.contains(&a.id) {
+            return false;
+        }
+        if a.info.replies.is_empty() {
+            self.clip_cut.remove(&a.id);
+            return true;
+        }
+        !self.annots.iter().any(|x| x.info.replies == a.info.replies)
+    }
+
+    /// `cut`: the clipboard's markups, those that were cut moved by this paste
+    /// (keeping their properties and replies), the rest copies.
+    fn add_copies_as(&mut self, src: Vec<Annot>, page: Option<usize>, d: Vec2, cut: bool) {
+        let moved: Vec<bool> = src.iter().map(|a| cut && self.cut_moves(a)).collect();
         if src.is_empty() {
             return;
         }
@@ -5208,7 +5224,7 @@ impl App {
         let mut groups = HashMap::new();
         let mut next_group = self.next_group();
         let last = self.pages.len().saturating_sub(1);
-        for a in src {
+        for (a, moved) in src.into_iter().zip(moved) {
             let id = self.next_id;
             self.next_id += 1;
             let group = a.group.map(|g| {
@@ -5249,13 +5265,15 @@ impl App {
         let n = copies.len();
         self.clip = Some((text, copies));
         self.clip_steps = 0;
-        self.clip_cut = cut;
+        self.clip_cut.clear();
         if cut {
+            let before: HashSet<u64> = self.annots.iter().map(|a| a.id).collect();
             self.delete_selected();
-            // Locked ones were copied but stay (and delete_selected has said so):
-            // pasted, they're copies.
+            // Those it took away (not locked ones, which stay) are moved by their paste.
+            let after: HashSet<u64> = self.annots.iter().map(|a| a.id).collect();
+            self.clip_cut = before.difference(&after).copied().collect();
+            // Locked ones were copied but stay (and delete_selected has said so).
             if !self.selected.is_empty() {
-                self.clip_cut = false;
                 self.status.push_str(note);
                 return;
             }
@@ -5312,8 +5330,7 @@ impl App {
         let Some((_, copies)) = self.clip.clone() else { return };
         let one_page = copies.iter().all(|a| a.page == copies[0].page);
         let page = at.filter(|p| self.canvas.contains(*p)).and_then(|p| self.page_at(p)).unwrap_or_else(|| self.current_page());
-        let moved = std::mem::take(&mut self.clip_cut);
-        self.add_copies_as(copies, one_page.then_some(page), Vec2::ZERO, moved);
+        self.add_copies_as(copies, one_page.then_some(page), Vec2::ZERO, true);
         let n = self.selected.len();
         self.toast(format!("Pasted {n} markup{} in place", if n == 1 { "" } else { "s" }));
     }
@@ -5330,17 +5347,16 @@ impl App {
         // What's on the clipboard is still what was copied here: the markups.
         if let Some((_, copies)) = self.clip.as_ref().filter(|c| c.0 == text) {
             let copies = copies.clone();
-            let moved = std::mem::take(&mut self.clip_cut);
             let one_page = copies.iter().all(|a| a.page == copies[0].page);
             let bb = copies.iter().map(|a| a.bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
             match target {
-                Some((page, p)) if one_page => self.add_copies_as(copies, Some(page), p - bb.min, moved),
+                Some((page, p)) if one_page => self.add_copies_as(copies, Some(page), p - bb.min, true),
                 _ => {
                     // Each paste a step further on, so they don't stack (the copies
                     // themselves stay where they were, for pasting in place).
                     self.clip_steps += 1;
                     let d = vec2(12.0, 12.0) / self.zoom.max(0.1) * self.clip_steps as f32;
-                    self.add_copies_as(copies, None, d, moved);
+                    self.add_copies_as(copies, None, d, true);
                 }
             }
             return;
@@ -9887,6 +9903,12 @@ impl App {
 
         self.last_generation += 1;
         let from = std::mem::replace(&mut self.generation, self.last_generation);
+        // Replies being written follow the document into its new generation.
+        let drafts: Vec<((u64, u64), String)> = self.reply_drafts.iter().filter(|(k, _)| k.0 == from).map(|(k, v)| (*k, v.clone())).collect();
+        for ((_, id), text) in drafts {
+            self.reply_drafts.remove(&(from, id));
+            self.reply_drafts.insert((self.generation, id), text);
+        }
         self.layout = (!new.is_identity()).then_some(new);
         if let (Some(w), Some(path)) = (&self.worker, &self.path) {
             w.send(Req::Relayout { from, generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone() });
@@ -12469,17 +12491,44 @@ mod tests {
         let src = vec![m.clone()];
         app.add_copies(src, None, vec2(20.0, 20.0));
         assert!(app.annots.last().unwrap().info.replies.is_empty());
+        app.clip_cut.insert(a);
+        // (As a cut leaves it: taken away.)
+        app.snapshot();
+        app.annots.retain(|x| x.id != a);
         app.add_copies_as(vec![m.clone()], None, vec2(20.0, 20.0), true);
         let moved = app.annots.last().unwrap().clone();
         assert_eq!((moved.info.replies.len(), moved.info.author.as_str()), (2, "Matt"));
         app.changed();
         app.save_sidecar();
         assert_eq!(app.annots.last().unwrap().info.author, "Matt", "as it was, though Derrick pasted it");
+        // Pasted again with its thread here already: a copy.
+        app.add_copies_as(vec![m.clone()], None, vec2(40.0, 40.0), true);
+        assert!(app.annots.last().unwrap().info.replies.is_empty());
         // Undone.
-        for _ in 0..4 {
+        for _ in 0..6 {
             app.undo();
         }
         assert_eq!(app.find(a).unwrap().info.replies.len(), 0);
+        // Cut with a locked one: the one taken away moves with its thread, the locked one stays.
+        app.add_reply(a, "Keep this");
+        let locked = rect(&mut app, 300.0, 10.0);
+        app.selected = vec![locked];
+        app.toggle_lock();
+        let i = app.annots.iter().position(|x| x.id == a).unwrap();
+        app.annots[i].style.locked = false;
+        app.selected = vec![a, locked];
+        app.copy_selection(&ctx, true);
+        assert!(app.find(a).is_none() && app.find(locked).is_some());
+        let (text, copies) = app.clip.clone().unwrap();
+        assert_eq!(copies.len(), 2);
+        app.paste(text, None);
+        let pasted: Vec<&Annot> = app.annots.iter().rev().take(2).collect();
+        assert_eq!(pasted.iter().map(|x| x.info.replies.len()).sum::<usize>(), 1, "the thread moved once");
+        // A draft follows the document through a page turn (a new generation).
+        let id = pasted[0].id;
+        app.reply_drafts.insert((app.generation, id), "Half".into());
+        app.rotate_pages(&[0], 90);
+        assert_eq!(app.reply_drafts.get(&(app.generation, id)).map(String::as_str), Some("Half"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
