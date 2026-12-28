@@ -31,8 +31,6 @@ const FOUND: Color32 = Color32::from_rgb(255, 190, 0);
 /// Thumbnails kept at most.
 const MAX_THUMBS: usize = 400;
 const SCROLL_SPEED: f32 = 1.8;
-/// How much a point of wheel turns the zoom (egui's own `scroll_zoom_speed`, its default).
-const WHEEL_ZOOM: f32 = 1.0 / 200.0;
 /// The least share of split screen either pane is given.
 const SPLIT_MIN: f32 = 0.15;
 /// How far either side of the line between split screen's panes it can be taken to drag.
