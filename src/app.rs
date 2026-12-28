@@ -6295,13 +6295,19 @@ impl App {
                     Some((generation, page, pts)) if generation == self.generation && page < self.pages.len() => {
                         if self.mid_edit() {
                             // Not in the middle of something: erased once it's done.
+                            self.drop_parked_cut();
                             self.cut_ready = Some((generation, page, pts));
+                            self.toast("Cut copied · erased once you finish what you're doing".into());
                         } else {
+                            self.drop_parked_cut();
                             self.finish_cut(page, pts);
                         }
                     }
-                    Some(_) => self.toast("Copied, but not erased: the sheet changed meanwhile · Ctrl+V pastes it".into()),
-                    None => self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into()),
+                    Some(_) => self.toast("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it".into()),
+                    None => {
+                        self.drop_parked_cut();
+                        self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+                    }
                 }
             }
             Err(e) => self.toast(format!("Couldn't put the {} on the clipboard: {e}", if cut.is_some() { "cut (nothing erased)" } else { "snapshot" })),
@@ -6310,7 +6316,16 @@ impl App {
 
     /// Whether a drag, an outline being clicked out or a note being typed is under way.
     fn mid_edit(&self) -> bool {
-        !matches!(self.drag, Drag::None | Drag::Pan) || self.building.is_some() || self.editing.is_some()
+        // (Drag::Ignore is what Esc leaves: nothing under way.)
+        !matches!(self.drag, Drag::None | Drag::Pan | Drag::Ignore) || self.building.is_some() || self.editing.is_some() || self.dim_edit.is_some() || self.field_edit.is_some()
+    }
+
+    /// A newer picture is on the clipboard: a parked cut's area stays (its
+    /// own picture is gone).
+    fn drop_parked_cut(&mut self) {
+        if self.cut_ready.take().is_some() {
+            self.toast("An earlier cut was left in place: another picture took its place on the clipboard".into());
+        }
     }
 
     /// Erases a cut's area (its picture is on the clipboard): one undo step.
@@ -6329,7 +6344,7 @@ impl App {
             if generation == self.generation && page < self.pages.len() {
                 self.finish_cut(page, pts);
             } else {
-                self.toast("Copied, but not erased: the sheet changed meanwhile · Ctrl+V pastes it".into());
+                self.toast("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it".into());
             }
         }
     }
@@ -13884,6 +13899,19 @@ mod tests {
         app.drag = Drag::None;
         app.settle_cut();
         assert_eq!(erasures(&app), 1);
+        app.undo();
+        // Esc leaves nothing under way: a cut after it is erased straight away.
+        app.escape();
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        assert_eq!(erasures(&app), 1);
+        app.undo();
+        // A newer picture on the clipboard while one is parked: that one stays.
+        app.drag = Drag::Create { page: 0, start: pos2(1.0, 1.0), cur: pos2(2.0, 2.0) };
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        app.snapshot_copied(Ok(grab), None);
+        app.drag = Drag::None;
+        app.settle_cut();
+        assert_eq!(erasures(&app), 0);
         app.undo();
         assert_eq!(erasures(&app), 0);
         // On the clipboard: that area of that page erased, as one undo step, and known when pasted.
