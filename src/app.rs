@@ -4546,6 +4546,8 @@ impl App {
         copies.sort_by_key(page_order);
         let text = copies.iter().map(|a| a.label().trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
         ctx.copy_text(text.clone());
+        // A cut waiting to be erased: its picture is no longer on the clipboard.
+        let note = Self::dropped_note(self.drop_parked_cut());
         let n = copies.len();
         self.clip = Some((text, copies));
         self.clip_steps = 0;
@@ -4553,10 +4555,11 @@ impl App {
             self.delete_selected();
             // Locked ones were copied but stay (and delete_selected has said so).
             if !self.selected.is_empty() {
+                self.status.push_str(note);
                 return;
             }
         }
-        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place){note}", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
     }
 
     /// Ctrl+V with a picture on the clipboard (a snapshot, or from another
@@ -5040,6 +5043,13 @@ impl App {
                 self.switch_tab((self.cur_tab + 1) % n);
             }
         }
+        // Text copied while a cut waits puts something else on the clipboard:
+        // that cut stays where it was. (Markups copied say so themselves.)
+        let markups_copy = !ctx.egui_wants_keyboard_input() && !self.overview && !self.pages.is_empty() && !self.selected.is_empty();
+        if self.cut_ready.is_some() && !markups_copy && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut))) {
+            self.drop_parked_cut();
+            self.toast("The cut stays where it was: something else was copied before it was done".into());
+        }
         // While the Rotate pages window is up, bare keys are its own (so a
         // Backspace meant for its range can't delete the pages it names):
         // Enter turns them, Escape closes it and nothing else.
@@ -5051,12 +5061,6 @@ impl App {
                 self.apply_rotate_win();
             }
             return;
-        }
-        // Text or markups copied while a cut waits put something else on
-        // the clipboard: that cut stays where it was.
-        if self.cut_ready.is_some() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut))) {
-            self.drop_parked_cut();
-            self.toast("The cut stays where it was: something else was copied before it was done".into());
         }
         if ctx.egui_wants_keyboard_input() {
             return;
