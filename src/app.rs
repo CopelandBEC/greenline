@@ -179,7 +179,6 @@ struct FieldEdit {
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
 /// (pixels at that scale) and the scale's bits.
 type TileKey = (usize, [i32; 2], u32);
-/// Which side is active, the shown document's generation and the other side's (`Pane::doc`).
 /// Split screen scrolling together: what the last frame's sync left. A change of `key`
 /// (which side is active, the documents or page tab shown, the active side's size) is a
 /// new start, not a move to follow; `views` and `pages` (each side's top page) tell
@@ -850,7 +849,7 @@ pub struct App {
     wheel_on: Option<bool>,
     /// Split screen scrolling together (`Prefs::split_sync`): the views as left by the last
     /// frame's sync (keyed by which side is active and the documents shown), to tell which
-    /// side moved; and the page last matched up (same page).
+    /// side moved.
     sync_seen: Option<SyncSeen>,
     /// Painting the other pane (with its state swapped in): no gestures or previews.
     inactive: bool,
@@ -3343,7 +3342,7 @@ impl App {
         };
     }
 
-    /// Where this view looks, from its page: the page in the middle, the view's
+    /// Where this view looks, from its page: the page at the top (`top_page`), the view's
     /// corner from that page's corner (document points), and the zoom.
     fn view_anchor(&self) -> Option<(usize, Vec2, f32)> {
         if self.pages.is_empty() {
