@@ -855,6 +855,11 @@ pub struct App {
     /// before egui reads them (`adjust_wheel`).
     pane_rects: Vec<Rect>,
     pointer_at: Option<Pos2>,
+    /// The wheel zooming (`Prefs::wheel_zooms`): whether the turn under way zooms, and when
+    /// its last event came. A turn's events (a touchpad's sideways and upright parts too)
+    /// all do as its first did, as egui eases each turn out under its latest event's keys;
+    /// other keys held start another turn.
+    wheel_turn: Option<(bool, std::time::Instant, egui::Modifiers)>,
     /// Split screen scrolling together (`Prefs::split_sync`): the views as left by the last
     /// frame's sync (keyed by which side is active and the documents shown), to tell which
     /// side moved.
@@ -1064,6 +1069,7 @@ impl App {
             wheel_turning: false,
             pane_rects: Vec::new(),
             pointer_at: None,
+            wheel_turn: None,
             sync_seen: None,
             inactive: false,
             save_seq: 0,
@@ -2672,24 +2678,40 @@ impl App {
             match e {
                 egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
                 egui::Event::PointerGone => self.pointer_at = None,
-                egui::Event::MouseWheel { delta, modifiers, .. } => {
+                egui::Event::MouseWheel { delta, modifiers, phase, .. } => {
                     let Some(p) = self.pointer_at else { continue };
                     let on_drawing = self.pane_rects.iter().any(|r| r.contains(p)) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background);
                     if !on_drawing {
+                        self.wheel_turn = None;
                         continue;
                     }
                     *delta *= speed;
                     if !zooms {
                         continue;
                     }
-                    if modifiers.command || modifiers.ctrl {
-                        modifiers.command = false;
-                        modifiers.ctrl = false;
-                        modifiers.mac_cmd = false;
-                    } else if !modifiers.shift && !modifiers.alt && delta.y.abs() >= delta.x.abs() {
+                    // A new turn (a pause, or a touchpad gesture starting) decides: Ctrl (or Shift
+                    // or Alt) or a mostly sideways first move scrolls, anything else zooms.
+                    if *phase != egui::TouchPhase::Move {
+                        // A touchpad gesture starting or ending (egui takes no movement from these).
+                        self.wheel_turn = None;
+                        continue;
+                    }
+                    let now = std::time::Instant::now();
+                    let held = *modifiers;
+                    let ongoing = self.wheel_turn.filter(|(_, t, m)| *m == held && now.duration_since(*t).as_secs_f32() < 0.3);
+                    let zoom = ongoing.map_or_else(|| !(held.command || held.ctrl || held.shift || held.alt) && delta.y.abs() >= delta.x.abs(), |(z, ..)| z);
+                    self.wheel_turn = Some((zoom, now, held));
+                    if zoom {
+                        // egui zooms by both parts together: the sideways one would zoom too.
+                        delta.x = 0.0;
+                        modifiers.shift = false;
                         modifiers.command = true;
                         modifiers.ctrl = !cfg!(target_os = "macos");
                         modifiers.mac_cmd = cfg!(target_os = "macos");
+                    } else {
+                        modifiers.command = false;
+                        modifiers.ctrl = false;
+                        modifiers.mac_cmd = false;
                     }
                 }
                 _ => {}
@@ -10752,6 +10774,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
+        // Only the panes drawn this frame take the wheel (`adjust_wheel`), not the overview over them.
+        self.pane_rects.clear();
         self.poll_worker(&ctx);
         self.settle_cut();
         self.poll_dialog();
@@ -13234,6 +13258,34 @@ mod tests {
         app.goto_page(2);
         let (z, dy) = turn(&mut app, &mut frame, pos2(60.0, 400.0), none, none);
         assert!(z == 1.0 && dy == 0.0, "{z} {dy}");
+        // A touchpad's swipe: sideways first, then a little upright, is a scroll (no zoom);
+        // upright first, then sideways, a zoom that the sideways part doesn't add to.
+        let swipe = |app: &mut App, frame: &mut Frame, parts: [Vec2; 2]| {
+            let z = app.zoom;
+            let ev = |d: Vec2, phase| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers: egui::Modifiers::NONE, phase };
+            frame(app, vec![egui::Event::PointerMoved(on), ev(Vec2::ZERO, egui::TouchPhase::Start), ev(parts[0], egui::TouchPhase::Move), ev(parts[1], egui::TouchPhase::Move)], none);
+            for _ in 0..5 {
+                frame(app, vec![], none);
+            }
+            frame(app, vec![ev(Vec2::ZERO, egui::TouchPhase::End)], none);
+            app.zoom / z
+        };
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert_eq!(swipe(&mut app, &mut frame, [vec2(-60.0, 0.0), vec2(0.0, -5.0)]), 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let z = swipe(&mut app, &mut frame, [vec2(0.0, -20.0), vec2(-200.0, 0.0)]);
+        assert!((z - (-20.0f32 / 200.0).exp()).abs() < 0.01, "{z}");
+        // The overview (over the panes) scrolls with the wheel and keeps Ctrl+wheel to size its pages.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        app.toggle_overview();
+        let mut input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(on), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: none, phase: egui::TouchPhase::Move }],
+            ..Default::default()
+        };
+        app.pane_rects.clear();
+        app.adjust_wheel(&ctx, &mut input);
+        assert!(matches!(input.events[1], egui::Event::MouseWheel { modifiers, .. } if modifiers == none), "left as it is");
+        app.toggle_overview();
         // Faster: further for the same turn.
         let mut fast = fresh(&mut frame, &|a| a.prefs.wheel_speed = 2.0);
         let (_, b) = turn(&mut fast, &mut frame, on, none, none);
