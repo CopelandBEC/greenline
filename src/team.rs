@@ -4,7 +4,9 @@
 //! - `Patterns/`: Bluebeam line type (.blx) and hatch (.bhx) files (subfolders too),
 //! - `Templates/`: PDFs a new document can start from (subfolders as groups),
 //! - `Stamps/`: PNG or JPEG seals, listed in the Stamps pane under Team,
-//! - `words.txt`: words the spell check takes, one a line.
+//! - `words.txt`: words the spell check takes, one a line,
+//! - `staff.txt`: who can be tagged in a reply (`@`), one a line: `Name <email>`,
+//!   `Name, email` or just a name.
 //!
 //! Names are matched without regard to case. Nothing in it is ever written by
 //! Greenline: it's read as it is, and a stamp placed from it is copied into
@@ -17,6 +19,36 @@ pub const PATTERNS: &str = "Patterns";
 pub const TEMPLATES: &str = "Templates";
 pub const STAMPS: &str = "Stamps";
 pub const WORDS: &str = "words.txt";
+pub const STAFF: &str = "staff.txt";
+
+/// Someone on the staff list, to tag in a reply and write to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Person {
+    pub name: String,
+    pub email: String,
+}
+
+/// The team's staff list (`staff.txt`), in its order; `#` starts a comment line.
+pub fn staff(team: Option<&Path>) -> Vec<Person> {
+    let Some(b) = team.and_then(|t| child(t, STAFF)).and_then(|f| std::fs::read(f).ok()) else { return Vec::new() };
+    let mut out: Vec<Person> = Vec::new();
+    for l in text(&b).lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (name, email) = match l.split_once('<') {
+            Some((n, e)) => (n.trim().trim_end_matches(',').trim(), e.trim_end_matches('>').trim()),
+            None => match l.rsplit_once([',', '\t']).filter(|(_, e)| e.contains('@')) {
+                Some((n, e)) => (n.trim(), e.trim()),
+                None if l.contains('@') && !l.contains(' ') => ("", l),
+                None => (l, ""),
+            },
+        };
+        // An address alone: named for the part before the @.
+        let name = if name.is_empty() { email.split('@').next().unwrap_or("") } else { name };
+        if !name.is_empty() && !out.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+            out.push(Person { name: name.to_string(), email: email.to_string() });
+        }
+    }
+    out
+}
 
 /// `dir`'s entry named `name`, whatever its case (`Stamps`, `stamps`), if it has one.
 /// Spelt as it is on disk (so the same folder is named the same way on Windows too).
@@ -122,14 +154,16 @@ pub fn summary(team: &Path) -> String {
     }
     let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
     let words = words(Some(team)).len();
+    let staff = staff(Some(team)).len();
     // (Counted as they're listed.)
     let templates = template_dirs(Some(team), None);
     format!(
-        "{}, {}, {}, {}",
+        "{}, {}, {}, {}, {} on the staff list",
         n(count(PATTERNS, &["blx", "bhx"]), "pattern file", "pattern files"),
         n(crate::templates::list(&templates).len(), "template", "templates"),
         n(stamp_files(Some(team)).len(), "stamp", "stamps"),
         n(words, "word", "words"),
+        staff,
     )
 }
 
@@ -158,7 +192,10 @@ mod tests {
         assert_eq!(words(Some(&dir)), ["CopelandBEC", "WRB"]);
         let stamps: Vec<String> = stamp_files(Some(&dir)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(stamps, ["Oregon seal.png", "Seal.JPG"]);
-        assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 2 words");
+        assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 2 words, 0 on the staff list");
+        std::fs::write(dir.join("Staff.txt"), "# CopelandBEC\nDerrick Jones <derrick@example.com>\nSean Smith, sean@example.com\nEdward\nmatt@example.com\nderrick jones\n").unwrap();
+        let people: Vec<(&str, &str)> = vec![("Derrick Jones", "derrick@example.com"), ("Sean Smith", "sean@example.com"), ("Edward", ""), ("matt", "matt@example.com")];
+        assert_eq!(staff(Some(&dir)).iter().map(|p| (p.name.as_str(), p.email.as_str())).collect::<Vec<_>>(), people);
         assert!(stamp_files(None).is_empty());
         // Saved as Windows-1252, curly apostrophe and all; or as UTF-16.
         assert_eq!(text(b"Owner\x92s rep"), "Owner's rep");

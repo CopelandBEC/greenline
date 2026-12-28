@@ -98,6 +98,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["{", "}"], "Smaller / bigger text (4–72 pt; type any size in the toolbar)"),
             row(&["Esc", "Ctrl+Enter"], "Finish typing"),
             row(&["Alt+Z"], "Fit box to text: the selected notes' boxes drawn tight around their text"),
+            row(&["@", "Ctrl+K"], "In a reply, tag someone on the team's staff list (Enter takes the first) / Notify: what's new in the replies, for those tagged, to email or paste"),
         ],
     },
     Section {
