@@ -154,6 +154,55 @@ const TOOLS: [(Tool, &str, Key); 16] = [
     (Tool::Breakline, "Break line", Key::L),
 ];
 
+/// The tool that makes markups like `a` (none for stamps and pictures).
+fn tool_for(a: &Annot) -> Option<Tool> {
+    Some(match &a.kind {
+        Kind::Callout { .. } => Tool::Callout,
+        Kind::Text { .. } => Tool::Text,
+        Kind::Cloud { .. } => Tool::Cloud,
+        Kind::Rect { .. } => Tool::Rect,
+        Kind::Ellipse { .. } => Tool::Ellipse,
+        Kind::Highlight { .. } => Tool::Highlight,
+        Kind::Arrow { .. } => Tool::Arrow,
+        Kind::Line { .. } => Tool::Line,
+        Kind::Pen { .. } => Tool::Pen,
+        Kind::Poly { closed: true, .. } => Tool::Polygon,
+        Kind::Poly { closed: false, .. } => Tool::Polyline,
+        Kind::Measure { typed: Some(_), .. } => Tool::Dimension,
+        Kind::Measure { area: true, .. } => Tool::Area,
+        Kind::Measure { .. } => Tool::Length,
+        Kind::Image { .. } => return None,
+    })
+}
+
+/// A tool's name as saved (`ToolDefault::tool`).
+fn tool_key(t: Tool) -> String {
+    format!("{t:?}")
+}
+
+/// The tool saved under `name`, if this version has it.
+fn tool_named(name: &str) -> Option<Tool> {
+    TOOLS.iter().map(|(t, ..)| *t).find(|t| tool_key(*t) == name)
+}
+
+/// What a tool's markups are called, in the plural ("rectangles").
+fn tool_label(t: Tool) -> String {
+    match t {
+        Tool::Rect => "rectangles".into(),
+        Tool::Text => "text boxes".into(),
+        Tool::Pen => "pen marks".into(),
+        Tool::Length => "lengths".into(),
+        Tool::Area => "areas".into(),
+        Tool::Dimension => "dimensions".into(),
+        t => format!("{}s", TOOLS.iter().find(|(x, ..)| *x == t).map_or("markup", |(_, l, _)| *l).to_lowercase()),
+    }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// The tools on a key another tool has too, taken with Shift.
 fn shifted(t: Tool) -> bool {
     matches!(t, Tool::Polygon | Tool::Dimension | Tool::Breakline)
@@ -1007,7 +1056,7 @@ impl App {
     }
 
     fn with(worker: Option<Worker>, status: String, prefs: sidecar::Prefs) -> Self {
-        Self {
+        let mut app = Self {
             worker,
             status,
             status_until: f64::INFINITY,
@@ -1181,7 +1230,13 @@ impl App {
             failed: HashSet::new(),
             ask: None,
             dialog: None,
+        };
+        for d in app.prefs.tool_defaults.clone() {
+            if let Some(t) = tool_named(&d.tool) {
+                app.take_default(t, &d.look);
+            }
         }
+        app
     }
 
     // -----------------------------------------------------------------------
@@ -5320,6 +5375,91 @@ impl App {
         if t != Tool::Select {
             self.selected.clear();
         }
+        // Its saved look's width, text and fill opacity (the rest is kept per tool already).
+        if let Some(d) = self.prefs.tool_defaults.iter().find(|d| tool_named(&d.tool) == Some(t)).map(|d| d.look.clone()) {
+            self.width = d.width;
+            if let Some(size) = d.text_size() {
+                self.text_size = size;
+            }
+            if matches!(d.kind, Kind::Callout { .. } | Kind::Text { .. }) {
+                self.text_format = [d.style.bold, d.style.italic, d.style.underline];
+                self.text_align = (d.style.align, d.style.valign);
+            }
+            if let Some(f) = d.style.fill {
+                self.fill_alpha = f.alpha;
+            }
+        }
+    }
+
+    /// Takes in `look` as tool `t`'s color, fill, line type, ends and hatch.
+    fn take_default(&mut self, t: Tool, look: &Annot) {
+        self.tool_color.insert(t, look.color);
+        if look.fillable() {
+            match look.style.fill {
+                Some(f) => self.tool_fill.insert(t, Some(f.color)),
+                None => self.tool_fill.remove(&t),
+            };
+        }
+        if look.takes_line_type() {
+            match &look.style.line {
+                Some(l) => self.tool_line.insert(t, l.clone()),
+                None => self.tool_line.remove(&t),
+            };
+        }
+        if look.hatchable() {
+            match &look.style.hatch {
+                Some(h) => self.tool_hatch.insert(t, h.clone()),
+                None => self.tool_hatch.remove(&t),
+            };
+        }
+        if look.takes_end() {
+            self.tool_end.insert(t, look.style.end);
+        }
+    }
+
+    /// Set as default: new markups of the lead selected one's kind look like it,
+    /// from now on (kept in prefs).
+    fn set_default(&mut self) {
+        let Some(a) = self.lead().cloned() else {
+            self.toast("Select a markup to take its look from".into());
+            return;
+        };
+        let Some(t) = tool_for(&a) else {
+            self.toast(format!("{} has no tool of its own to set", a.kind_name()));
+            return;
+        };
+        // Its look alone: not its words, thread, group, lock or place in a flattened sheet.
+        let mut look = a.clone();
+        look.id = 0;
+        look.page = 0;
+        look.group = None;
+        look.info = Default::default();
+        look.style.locked = false;
+        look.style.flat = false;
+        look.style.runs.clear();
+        if let Kind::Callout { text, .. } | Kind::Text { text, .. } = &mut look.kind {
+            text.clear();
+        }
+        let name = tool_key(t);
+        self.prefs.tool_defaults.retain(|d| d.tool != name);
+        self.prefs.tool_defaults.push(sidecar::ToolDefault { tool: name, look: look.clone() });
+        self.prefs_dirty = true;
+        self.take_default(t, &look);
+        self.toast(format!("New {} will look like this one", tool_label(t)));
+    }
+
+    /// Forgets the saved look of the lead selected markup's tool.
+    fn forget_default(&mut self) {
+        let Some(t) = self.lead().and_then(tool_for) else { return };
+        let name = tool_key(t);
+        self.prefs.tool_defaults.retain(|d| d.tool != name);
+        self.prefs_dirty = true;
+        self.toast(format!("{} no longer have a saved look (they keep the one in use until Greenline restarts)", capitalized(&tool_label(t))));
+    }
+
+    /// Whether the lead selected markup's tool has a saved look.
+    fn has_default(&self) -> bool {
+        self.lead().and_then(tool_for).is_some_and(|t| self.prefs.tool_defaults.iter().any(|d| d.tool == tool_key(t)))
     }
 
     fn set_color(&mut self, idx: usize) {
@@ -5778,6 +5918,16 @@ impl App {
             if ui.add(egui::Button::new("Properties").shortcut_text("Alt+Enter")).on_hover_text("Subject, comment, author and dates").clicked() {
                 self.open_info();
                 ui.close();
+            }
+            if let Some(t) = self.lead().and_then(tool_for) {
+                if ui.button("Set as default").on_hover_text(format!("New {} look like this one: color, width, fill, line, ends, hatch and text (kept after a restart)", tool_label(t))).clicked() {
+                    self.set_default();
+                    ui.close();
+                }
+                if self.has_default() && ui.button("Forget default").on_hover_text(format!("New {} go back to the look in use, and aren't kept after a restart", tool_label(t))).clicked() {
+                    self.forget_default();
+                    ui.close();
+                }
             }
             let lock = if self.free_selected().is_empty() { "Unlock" } else { "Lock" };
             if ui.add(egui::Button::new(lock).shortcut_text("Ctrl+L")).on_hover_text("A locked markup can be selected but not moved, changed or deleted").clicked() {
@@ -8222,6 +8372,7 @@ impl App {
             Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
             Action::Properties => self.info_pop.is_some() || self.prefs.props_pinned,
             Action::Notify => self.notify.is_some(),
+            Action::SetDefault => false,
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -8281,6 +8432,7 @@ impl App {
             Action::Lock => self.toggle_lock(),
             Action::Properties => self.toggle_info(),
             Action::Notify => self.open_notify(),
+            Action::SetDefault => self.set_default(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -12738,6 +12890,48 @@ mod tests {
 
     /// Replies go under a markup (a locked one too) by you, now, as an undo step; they
     /// don't make the markup changed, aren't copied with it, and show in the list and CSV.
+    /// Set as default: a markup's look is its tool's from then on, after a restart too.
+    #[test]
+    fn set_as_default_keeps_a_tools_look() {
+        let mut app = app();
+        app.set_tool(Tool::Rect);
+        let a = app.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 50.0)) });
+        {
+            let m = app.annots.iter_mut().find(|m| m.id == a).unwrap();
+            m.color = [10, 20, 30];
+            m.width = 4.5;
+            m.set_fill(Some(annot::Fill { color: [200, 200, 0], alpha: 90 }));
+            m.info.comment = "not this".into();
+        }
+        app.set_tool(Tool::Select);
+        app.selected = vec![a];
+        app.set_default();
+        assert_eq!(app.prefs.tool_defaults.len(), 1);
+        assert!(app.prefs.tool_defaults[0].look.info.comment.is_empty(), "its look alone");
+        // After a restart: a new rectangle looks like it; an ellipse doesn't.
+        let prefs: sidecar::Prefs = serde_json::from_slice(&serde_json::to_vec(&app.prefs).unwrap()).unwrap();
+        let mut again = App::with(None, String::new(), prefs);
+        again.pages = vec![vec2(600.0, 800.0)];
+        again.page_y = vec![0.0];
+        again.set_tool(Tool::Ellipse);
+        let e = again.add(0, Kind::Ellipse { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 50.0)) });
+        again.set_tool(Tool::Rect);
+        let r = again.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 50.0)) });
+        let (e, r) = (again.find(e).unwrap().clone(), again.find(r).unwrap().clone());
+        assert_eq!((r.color, r.width, r.style.fill.map(|f| (f.color, f.alpha))), ([10, 20, 30], 4.5, Some(([200, 200, 0], 90))));
+        assert_ne!(e.color, [10, 20, 30]);
+        // Forgotten: not kept from then on.
+        again.selected = vec![r.id];
+        assert!(again.has_default());
+        again.forget_default();
+        assert!(again.prefs.tool_defaults.is_empty() && !again.has_default());
+        // Prefs from a newer version with a tool this one lacks still load.
+        let newer: sidecar::Prefs = serde_json::from_str(r#"{"tool_defaults": [{"tool": "Hologram", "look": 5}], "author": "M"}"#).unwrap();
+        assert_eq!((newer.tool_defaults.len(), newer.author.as_str()), (0, "M"));
+        // A stamp has no tool to set.
+        assert!(tool_for(&Annot { kind: Kind::Image { rect: Rect::NOTHING, image: String::new(), name: String::new() }, ..r.clone() }).is_none());
+    }
+
     #[test]
     fn tags_and_notify() {
         let (mut app, _dir) = reviewing("tags");
