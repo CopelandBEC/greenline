@@ -19,12 +19,11 @@ pub const STAMPS: &str = "Stamps";
 pub const WORDS: &str = "words.txt";
 
 /// `dir`'s entry named `name`, whatever its case (`Stamps`, `stamps`), if it has one.
+/// Spelt as it is on disk (so the same folder is named the same way on Windows too).
 pub fn child(dir: &Path, name: &str) -> Option<PathBuf> {
-    let exact = dir.join(name);
-    if exact.exists() {
-        return Some(exact);
-    }
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
+    let found: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))).collect();
+    // Two that differ only in case (on Linux): the one spelt as asked, else the first.
+    found.iter().find(|p| p.file_name().is_some_and(|n| n == name)).or(found.first()).cloned()
 }
 
 /// Where line types and hatches are read from besides one's own: the team
