@@ -1771,6 +1771,7 @@ impl App {
             Ok(Some(s)) => {
                 self.next_id = first_free_id(&s.annots, &s.accepted);
                 self.annots = s.annots;
+                adopt(&mut self.annots);
                 self.scales = s.scales;
                 self.accepted = s.accepted;
                 self.layout = s.pages;
@@ -1886,13 +1887,14 @@ impl App {
         if !self.may_write(&out) {
             return;
         }
+        self.stamp_markups();
         let (Some(w), Some(src)) = (&self.worker, &self.path) else { return };
         let (layout, annots, scales) = extracted(&self.layout_now(), &self.annots, &self.scales, pages);
         if layout.pages.is_empty() {
             return;
         }
         let annots: Vec<Annot> = annots.into_iter().filter(|a| a.text_size().is_none() || !text_of(a).trim().is_empty()).collect();
-        let author = if self.prefs.author.trim().is_empty() { default_author() } else { self.prefs.author.trim().to_string() };
+        let author = self.author();
         let lines = crate::annot::burned_with_erasure(&annots).len();
         self.export_note = (lines > 0).then(|| format!("{} fixed in the page (moving one in another program would leave the drawing hidden where it was)", if lines == 1 { "The break line is".to_string() } else { format!("{lines} break lines are") }));
         w.send(Req::Export { src: src.clone(), layout: Some(layout), fields: self.fields.clone(), out, annots, mode: ExportMode::Editable, author, scales });
@@ -2032,7 +2034,7 @@ impl App {
         let lines = crate::annot::burned_with_erasure(&self.annots).len();
         self.export_note = (mode == ExportMode::Editable && lines > 0)
             .then(|| format!("{} fixed in the page (moving one in another program would leave the drawing hidden where it was)", if lines == 1 { "The break line is".to_string() } else { format!("{lines} break lines are") }));
-        let author = if self.prefs.author.trim().is_empty() { default_author() } else { self.prefs.author.trim().to_string() };
+        let author = self.author();
         // In a process of its own, so the sheets keep rendering meanwhile; it reads the
         // markups from their file, so they're saved first.
         if self.markups_saved() {
@@ -2355,6 +2357,51 @@ impl App {
         }
     }
 
+    /// Markups made or changed since they were last saved: their author and dates
+    /// (`annot::Info`), as they're saved.
+    fn stamp_markups(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let author = self.author();
+        let now = chrono::Utc::now().timestamp();
+        let mut any = false;
+        for a in &mut self.annots {
+            any |= crate::annot::Info::stamp(a, &author, now, false);
+        }
+        self.dirty |= any;
+    }
+
+    /// A date (and time) on this computer's clock, in the stamp panel's date format.
+    fn local_date(&self, t: i64) -> String {
+        use chrono::TimeZone;
+        chrono::Local.timestamp_opt(t, 0).single().map(|d| format!("{} {}", d.format(&self.prefs.date_format), d.format("%H:%M"))).unwrap_or_default()
+    }
+
+    /// "By … · date" for a markup, as far as it's known.
+    fn made_by(&self, a: &Annot) -> Option<String> {
+        let by = a.info.author.trim();
+        let when = a.info.when().map(|t| self.local_date(t));
+        let subject = a.info.subject.trim();
+        let mut parts = Vec::new();
+        if !subject.is_empty() {
+            parts.push(subject.to_string());
+        }
+        match (by.is_empty(), when) {
+            (false, Some(w)) => parts.push(format!("{by}, {}{w}", if a.info.modified.is_some() { "changed " } else { "" })),
+            (false, None) => parts.push(by.to_string()),
+            (true, Some(w)) => parts.push(w),
+            (true, None) => {}
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The name put on markups: the one in Settings, else the account's.
+    fn author(&self) -> String {
+        let a = self.prefs.author.trim();
+        if a.is_empty() { default_author() } else { a.to_string() }
+    }
+
     /// The shown document's markups as they are now, to write to `markups_file`.
     fn sidecar_now(&self) -> Option<(PathBuf, sidecar::Sidecar)> {
         let (Some(p), Some(f)) = (&self.path, &self.markups_file) else { return None };
@@ -2367,6 +2414,7 @@ impl App {
         if !self.dirty || self.read_only {
             return;
         }
+        self.stamp_markups();
         let Some((f, s)) = self.sidecar_now() else {
             self.dirty = false;
             return;
@@ -2414,6 +2462,7 @@ impl App {
         if !self.dirty || self.read_only {
             return;
         }
+        self.stamp_markups();
         let Some((f, s)) = self.sidecar_now() else {
             self.dirty = false;
             return;
@@ -4199,7 +4248,7 @@ impl App {
 
     /// A markup drawn with the current tool, for previews.
     fn sketch(&self, page: usize, color: Rgb, kind: Kind) -> Annot {
-        let mut a = Annot { id: 0, page, color, width: self.width, kind, wrap_w: None, group: None, style: Style::default() };
+        let mut a = Annot { id: 0, page, color, width: self.width, kind, wrap_w: None, group: None, info: Default::default(), style: Style::default() };
         self.apply_style(&mut a);
         a
     }
@@ -4207,7 +4256,7 @@ impl App {
     fn add(&mut self, page: usize, kind: Kind) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let mut a = Annot { id, page, color: self.color(), width: self.width, kind, wrap_w: None, group: None, style: Style::default() };
+        let mut a = Annot { id, page, color: self.color(), width: self.width, kind, wrap_w: None, group: None, info: Default::default(), style: Style::default() };
         self.apply_style(&mut a);
         self.annots.push(a);
         self.changed();
@@ -4812,8 +4861,8 @@ impl App {
                     next_group - 1
                 })
             });
-            let mut b = Annot { id, group, ..a };
-            // A copy is to be placed: it starts unlocked.
+            // A copy is to be placed: it starts unlocked, and is new (made now, by whoever pastes it).
+            let mut b = Annot { id, group, info: a.info.copied(), ..a };
             b.style.locked = false;
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
@@ -7151,6 +7200,7 @@ impl App {
         let (mut annots_now, mut scales_now, mut accepted_now) = (self.annots.clone(), self.scales.clone(), self.accepted.clone());
         let fields_now = self.fields.clone();
         let mut next_id = self.next_id;
+        let (author, now) = (self.author(), chrono::Utc::now().timestamp());
         let mut next_group = self.next_group();
         // Set once the markups file has the accepted work, whatever happens to the proposals write.
         let mut saved = false;
@@ -7205,7 +7255,10 @@ impl App {
                             next_group - 1
                         })
                     });
-                    annots_now.push(Annot { id: next_id, group, ..a });
+                    // Made now, by the reviewer who accepts it (as it's saved right here).
+                    let mut a = Annot { id: next_id, group, info: a.info.copied(), ..a };
+                    crate::annot::Info::stamp(&mut a, &author, now, false);
+                    annots_now.push(a);
                     next_id += 1;
                 }
                 for s in scales {
@@ -7477,7 +7530,7 @@ impl App {
         for &p in &pages {
             let d = stamps::corner_offset(bounds, self.pages[src_page], self.pages[p]);
             for a in &src {
-                let mut b = Annot { id: self.next_id, page: p, group: grouped.then_some(g), ..a.clone() };
+                let mut b = Annot { id: self.next_id, page: p, group: grouped.then_some(g), info: a.info.copied(), ..a.clone() };
                 b.style.locked = false;
                 self.next_id += 1;
                 b.translate(d);
@@ -8267,7 +8320,7 @@ impl App {
                     }
                 }
                 Drag::Pen { page, pts } if *page == i => {
-                    let a = Annot { id: 0, page: i, color: self.color(), width: self.width, kind: Kind::Pen { pts: pts.clone() }, wrap_w: None, group: None, style: Default::default() };
+                    let a = Annot { id: 0, page: i, color: self.color(), width: self.width, kind: Kind::Pen { pts: pts.clone() }, wrap_w: None, group: None, info: Default::default(), style: Default::default() };
                     paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 1.0, &self.textures);
                 }
                 Drag::Marquee { page, start, cur } if *page == i => {
@@ -8396,7 +8449,7 @@ impl App {
                 };
                 if let Some((start, cur)) = at {
                     let color = if matches!(place, Place::Date) { DATE_COLOR } else { self.color() };
-                    let a = Annot { id: 0, page: i, color, width: self.width, kind: self.placed_kind(place, start, cur), wrap_w: None, group: None, style: Default::default() };
+                    let a = Annot { id: 0, page: i, color, width: self.width, kind: self.placed_kind(place, start, cur), wrap_w: None, group: None, info: Default::default(), style: Default::default() };
                     paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.6, &self.textures);
                     let b = a.bounds();
                     pp.rect_stroke(Rect::from_min_max(self.page_to_screen(i, b.min), self.page_to_screen(i, b.max)), 0.0, Stroke::new(1.0, SEL), egui::StrokeKind::Outside);
@@ -9639,7 +9692,12 @@ impl App {
         let done = if pages.len() == 1 { format!("Turned page {} {what}", pages[0] + 1) } else { format!("Turned {} pages {what}", pages.len()) };
         self.arrange_with(new, sizes, done, |app| {
             for a in app.annots.iter_mut().filter(|a| pages.contains(&a.page)) {
+                // Turned with its page: no change to the markup (if it had none since saved).
+                let current = crate::annot::Info::current(a);
                 a.turn(degrees, old_sizes[a.page]);
+                if current {
+                    crate::annot::Info::stamp(a, "", 0, true);
+                }
             }
             for x in app.scales.iter_mut().filter(|x| pages.contains(&x.page)) {
                 if let Some(r) = &mut x.region {
@@ -9735,7 +9793,7 @@ impl App {
                         next_group - 1
                     })
                 });
-                app.annots.push(Annot { id, page, group, ..a });
+                app.annots.push(Annot { id, page, group, info: a.info.copied(), ..a });
             }
             app.scales.extend(scales);
         });
@@ -10567,7 +10625,14 @@ impl App {
                 let sw = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(9.0, 9.0));
                 ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(color[0], color[1], color[2]));
                 ui.painter().galley(rect.min + vec2(22.0, 3.0), galley, color);
-                let resp = if note.is_empty() { resp } else { resp.on_hover_text(note) };
+                // Who made it and when, worked out only while hovered.
+                let made = if resp.hovered() { self.find(*id).and_then(|a| self.made_by(a)) } else { None };
+                let resp = match (note.is_empty(), made) {
+                    (true, None) => resp,
+                    (false, None) => resp.on_hover_text(note),
+                    (true, Some(m)) => resp.on_hover_text(m),
+                    (false, Some(m)) => resp.on_hover_text(format!("{note}\n\n{m}")),
+                };
                 if resp.clicked() {
                     clicked = Some(*id);
                 }
@@ -10597,10 +10662,11 @@ impl App {
         let mut order: Vec<&Annot> = self.annots.iter().collect();
         order.sort_by_key(|a| page_order(a));
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
-        let mut csv = String::from("No,Page,Type,Color,Comment\n");
+        let mut csv = String::from("No,Page,Type,Color,Comment,Subject,Author,Date\n");
         for (n, a) in order.iter().enumerate() {
             let color = annot::color_name(a.color).unwrap_or("Custom");
-            csv += &format!("{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()));
+            let date = a.info.when().map(|t| self.local_date(t)).unwrap_or_default();
+            csv += &format!("{},{},{},{},{},{},{},{}\n", n + 1, a.page + 1, a.kind_name(), color, q(note_of(a).trim()), q(annot::Info::subject_of(a)), q(&a.info.author), q(&date));
         }
         match std::fs::write(&out, csv) {
             Ok(()) => self.notify("Comment list exported", file_and_folder(&out), Some(out), true),
@@ -10719,7 +10785,7 @@ impl App {
 
         group(ui, "You");
         ui.horizontal(|ui| {
-            ui.label("Your name on editable-export comments:");
+            ui.label("Your name on your markups:");
             let hint = default_author();
             if ui.add(egui::TextEdit::singleline(&mut self.prefs.author).hint_text(hint).desired_width(180.0)).changed() {
                 self.prefs_dirty = true;
@@ -11499,6 +11565,7 @@ fn paint_end_sample(p: &Painter, r: Rect, end: annot::End, ink: Color32) {
         kind: Kind::Arrow { a: pos2(0.0, 9.0), b: pos2(r.width() / k - 3.0, 9.0) },
         wrap_w: None,
         group: None,
+        info: Default::default(),
         style: Default::default(),
     };
     a.style.end = end;
@@ -11621,6 +11688,7 @@ fn default_author() -> String {
 /// The note text, or a stamp's name: what the markup list and CSV show.
 fn note_of(a: &Annot) -> &str {
     match &a.kind {
+        _ if crate::annot::Info::takes_comment(a) && !a.info.comment.trim().is_empty() => &a.info.comment,
         Kind::Image { name, .. } => name,
         Kind::Measure { .. } => a.label(),
         _ => a.text(),
@@ -11636,9 +11704,17 @@ fn take_carried(c: carry::Carried, annots: &mut Vec<Annot>, scales: &mut Vec<Sca
         return 0;
     }
     *annots = c.annots;
+    adopt(annots);
     *scales = c.scales;
     *next_id = first_free_id(annots, accepted);
     annots.len().max(1)
+}
+
+/// Markups as opened, taken as they are: only what's made or changed since is stamped.
+fn adopt(annots: &mut [Annot]) {
+    for a in annots {
+        crate::annot::Info::stamp(a, "", 0, true);
+    }
 }
 
 fn first_free_id(annots: &[Annot], accepted: &[String]) -> u64 {
@@ -11751,6 +11827,81 @@ mod tests {
 
     fn rect(app: &mut App, x: f32, y: f32) -> u64 {
         app.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(x, y), vec2(100.0, 100.0)) })
+    }
+
+    /// Markups get their author and dates as they're saved: made by whoever made them,
+    /// changed when changed; a copy is new; those opened as they were aren't touched.
+    #[test]
+    fn markups_are_stamped_with_author_and_dates_as_saved() {
+        let (mut app, dir) = reviewing("stamped");
+        app.prefs.author = "Matt".into();
+        let a = rect(&mut app, 10.0, 10.0);
+        app.changed();
+        app.save_sidecar();
+        let at = |app: &App, id: u64| app.annots.iter().position(|x| x.id == id).unwrap();
+        let info = app.annots[at(&app, a)].info.clone();
+        assert_eq!(info.author, "Matt");
+        assert!(info.created.is_some() && info.modified.is_none());
+        // Saved again unchanged: as it was.
+        app.changed();
+        app.save_sidecar();
+        assert_eq!(app.annots[at(&app, a)].info, info);
+        // Changed by someone else: still Matt's, modified now.
+        app.prefs.author = "Sean".into();
+        let i = at(&app, a);
+        app.annots[i].color = [200, 0, 0];
+        app.changed();
+        app.save_sidecar();
+        let i = at(&app, a);
+        assert_eq!(app.annots[i].info.author, "Matt");
+        assert!(app.annots[i].info.modified.is_some());
+        // A copy is Sean's, new.
+        let mut copy = app.annots[i].clone();
+        copy.id = app.next_id;
+        app.next_id += 1;
+        let c = copy.id;
+        app.annots.push(copy);
+        app.changed();
+        app.save_sidecar();
+        let j = at(&app, c);
+        assert_eq!((app.annots[j].info.author.as_str(), app.annots[j].info.modified), ("Sean", None));
+        // Kept in the file; markups from before 2.4 opened as they are.
+        let saved = sidecar::load_file(&dir.join("doc.json")).unwrap();
+        assert_eq!(saved.annots[0].info.author, "Matt");
+        let mut old = saved.annots.clone();
+        for a in &mut old {
+            a.info = Default::default();
+        }
+        adopt(&mut old);
+        assert!(old.iter().all(|a| a.info.author.is_empty() && a.info.created.is_none() && a.info.seen.is_some()));
+        // A page moved, a markup grouped or locked: not changes to it.
+        let mut moved = app.annots[at(&app, a)].clone();
+        let before = moved.info.clone();
+        moved.page = 3;
+        moved.group = Some(9);
+        moved.style.locked = true;
+        assert!(!crate::annot::Info::stamp(&mut moved, "Sean", 5, false));
+        assert_eq!(moved.info, before);
+        // Opened again changed (back from an export edited elsewhere): taken as it is.
+        moved.color = [0, 0, 200];
+        crate::annot::Info::stamp(&mut moved, "", 0, true);
+        assert_eq!((moved.info.author.as_str(), moved.info.modified), ("Matt", before.modified));
+        // Pasted: new, by whoever pastes it, keeping its subject and comment.
+        let i = at(&app, a);
+        app.annots[i].info.subject = "Flashing".into();
+        app.changed();
+        app.save_sidecar();
+        let src = vec![app.annots[at(&app, a)].clone()];
+        app.add_copies(src, None, vec2(20.0, 20.0));
+        app.changed();
+        app.save_sidecar();
+        let pasted = app.annots.last().unwrap();
+        assert_eq!((pasted.info.author.as_str(), pasted.info.modified, pasted.info.subject.as_str()), ("Sean", None, "Flashing"));
+        // The comment list has them.
+        app.export_csv();
+        let csv = std::fs::read_to_string(dir.join("doc_comments.csv")).unwrap();
+        assert!(csv.starts_with("No,Page,Type,Color,Comment,Subject,Author,Date") && csv.contains("\"Flashing\",\"Matt\""), "{csv}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn callout(app: &mut App, anchor: Pos2, pos: Pos2) -> u64 {
@@ -14547,6 +14698,23 @@ mod tests {
     }
 
     #[test]
+    fn turning_a_page_is_no_change_to_its_markups() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0); 2]);
+        app.path = Some(PathBuf::from("/nowhere/set.pdf"));
+        let a = rect(&mut app, 10.0, 10.0);
+        let b = rect(&mut app, 200.0, 10.0);
+        app.stamp_markups();
+        // b changed, not yet saved: it stays changed.
+        let i = app.annots.iter().position(|x| x.id == b).unwrap();
+        app.annots[i].color = [1, 2, 3];
+        app.rotate_pages(&[0], 90);
+        app.stamp_markups();
+        let info = |app: &App, id: u64| app.annots.iter().find(|x| x.id == id).unwrap().info.clone();
+        assert!(info(&app, a).modified.is_none(), "turned with its page");
+        assert!(info(&app, b).modified.is_some(), "changed before");
+    }
+
+    #[test]
     fn rotate_pages_turns_a_range_or_its_odd_or_even_pages() {
         let sizes = [vec2(600.0, 800.0); 6];
         let mut app = with_pages(app(), &sizes);
@@ -14839,8 +15007,12 @@ mod tests {
 
         // One markup from batch 2, then the rest of it rejected.
         let callout = app.props.batches[1].annots[1].id;
+        app.prefs.author = "Reviewer".into();
         app.settle("2", Some(callout), None, true);
         assert_eq!(app.annots.len(), 2);
+        // Made now by the reviewer, as saved on accepting.
+        let saved = sidecar::load_file(&dir.join("doc.json")).unwrap();
+        assert!(saved.annots.iter().any(|a| a.info.author == "Reviewer" && a.info.created.is_some()), "stamped as accepted");
         assert_eq!(app.props.batches[1].annots.len(), 1, "the file keeps the rest");
         app.settle("2", None, None, false);
         assert_eq!(app.annots.len(), 2, "rejecting adds nothing");
@@ -14869,7 +15041,7 @@ mod tests {
     #[test]
     fn accepted_groups_stay_together_and_read_only_cant_accept() {
         let (mut app, dir) = reviewing("groups");
-        app.annots.push(Annot { id: 50, page: 0, color: [0; 3], width: 1.0, wrap_w: None, group: Some(2), style: Default::default(), kind: Kind::Rect { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)) } });
+        app.annots.push(Annot { id: 50, page: 0, color: [0; 3], width: 1.0, wrap_w: None, group: Some(2), info: Default::default(), style: Default::default(), kind: Kind::Rect { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)) } });
         app.next_id = 51;
         app.poll_proposals(10.0);
         app.read_only = true;
@@ -15067,7 +15239,7 @@ mod tests {
 
     #[test]
     fn receipt_ids_arent_handed_out_again() {
-        let a = Annot { id: 3, page: 0, color: [0; 3], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Rect { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(5.0, 5.0)) } };
+        let a = Annot { id: 3, page: 0, color: [0; 3], width: 1.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Rect { rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(5.0, 5.0)) } };
         assert_eq!(first_free_id(&[a.clone()], &["1/5:12".into(), "1/scale:{\"page\":0}".into()]), 13);
         assert_eq!(first_free_id(&[a], &[]), 4);
         assert_eq!(first_free_id(&[], &[]), 1);

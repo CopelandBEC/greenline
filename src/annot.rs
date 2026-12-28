@@ -32,6 +32,134 @@ pub struct Annot {
     /// Fill and other looks beyond color and width; files from before 1.6 have none.
     #[serde(default, skip_serializing_if = "Style::is_plain")]
     pub style: Style,
+    /// Who made it and when, its subject and comment (`/T`, `/CreationDate`, `/M`,
+    /// `/Subj`, `/Contents` in an editable export); files from before 2.4 have none.
+    #[serde(default, skip_serializing_if = "Info::is_empty")]
+    pub info: Info,
+}
+
+/// A markup's properties beyond its look: who made it and when, and what it's
+/// about. Kept up to date as markups are saved (`Info::stamp`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Info {
+    /// Who made it (empty: before 2.4, or not yet saved).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    /// When it was made and last changed (seconds since 1970, UTC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+    /// Its subject (empty: its kind's, as Revu names it).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    /// A comment on a shape (a note's text is its own).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// The markup as last stamped (its id and a hash of the rest): another id is
+    /// a new markup (a copy, say), another hash a change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<(u64, u64)>,
+}
+
+impl Info {
+    pub fn is_empty(&self) -> bool {
+        *self == Info::default()
+    }
+
+    /// Keeps `a`'s properties up to date, at `now` by `author`: a markup never
+    /// seen (made since, or a copy) is made now by `author`; one that changed,
+    /// modified now. `adopt`: taken as it is (as opened: from before 2.4, renumbered
+    /// coming back from an export, or changed elsewhere).
+    /// Returns whether anything changed.
+    pub fn stamp(a: &mut Annot, author: &str, now: i64, adopt: bool) -> bool {
+        let look = Self::look(a);
+        match a.info.seen {
+            Some((id, h)) if id == a.id && h == look => false,
+            _ if adopt => {
+                a.info.seen = Some((a.id, look));
+                true
+            }
+            Some((id, _)) if id == a.id => {
+                a.info.modified = Some(now);
+                a.info.seen = Some((a.id, look));
+                true
+            }
+            _ => {
+                a.info.author = author.to_string();
+                a.info.created = Some(now);
+                a.info.modified = None;
+                a.info.seen = Some((a.id, look));
+                true
+            }
+        }
+    }
+
+    /// A hash of what `a` is: not its id, page, group, lock or properties (a page
+    /// moved, markups grouped or locked change nothing about them), nor a
+    /// measurement's value (worked out from its points, in the units shown).
+    /// Hashed as it's written out, without a copy.
+    fn look(a: &mut Annot) -> u64 {
+        struct Fnv(u64);
+        impl std::io::Write for Fnv {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                for &x in b {
+                    self.0 = (self.0 ^ x as u64).wrapping_mul(0x100000001b3);
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let info = std::mem::take(&mut a.info);
+        let kept = (a.id, a.page, a.group.take(), std::mem::replace(&mut a.style.locked, false));
+        (a.id, a.page) = (0, 0);
+        let value = match &mut a.kind {
+            Kind::Measure { value, .. } => Some(std::mem::take(value)),
+            _ => None,
+        };
+        let mut h = Fnv(0xcbf29ce484222325);
+        let _ = serde_json::to_writer(&mut h, &*a);
+        (a.id, a.page, a.group, a.style.locked) = kept;
+        if let (Kind::Measure { value: v, .. }, Some(value)) = (&mut a.kind, value) {
+            *v = value;
+        }
+        a.info = info;
+        h.0
+    }
+
+    /// Whether `a` is as last stamped (unchanged since saved).
+    pub fn current(a: &mut Annot) -> bool {
+        let look = Self::look(a);
+        a.info.seen == Some((a.id, look))
+    }
+
+    /// A copy's properties: its subject and comment; who made it and when are the copy's own.
+    pub fn copied(&self) -> Info {
+        Info { subject: self.subject.clone(), comment: self.comment.clone(), ..Info::default() }
+    }
+
+    /// Whether it has a comment of its own: not a note (its text is) nor a
+    /// measurement (its `/Contents` is its value).
+    pub fn takes_comment(a: &Annot) -> bool {
+        a.text_size().is_none() && !matches!(a.kind, Kind::Measure { .. })
+    }
+
+    /// Its subject: the one given, else its kind's.
+    pub fn subject_of(a: &Annot) -> &str {
+        if a.info.subject.trim().is_empty() {
+            a.revu_subject()
+        } else {
+            &a.info.subject
+        }
+    }
+
+    /// When it was last changed (else made).
+    pub fn when(&self) -> Option<i64> {
+        self.modified.or(self.created)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -649,6 +777,18 @@ impl Annot {
         match &self.kind {
             Kind::Callout { text, .. } | Kind::Text { text, .. } => text,
             _ => "",
+        }
+    }
+
+    /// Its kind's subject, as an editable export writes it (`/Subj`) and Revu names it.
+    pub fn revu_subject(&self) -> &'static str {
+        match &self.kind {
+            Kind::Callout { .. } => "Callout",
+            Kind::Text { .. } => "Text Box",
+            Kind::Measure { typed: Some(_), .. } => "Dimension",
+            Kind::Measure { area: true, .. } => "Area Measurement",
+            Kind::Measure { area: false, .. } => "Length Measurement",
+            _ => self.kind_name(),
         }
     }
 
@@ -1783,7 +1923,7 @@ mod tests {
     fn arrow_ends_stay_near_the_tip() {
         let tip = pos2(200.0, 100.0);
         for end in End::ALL {
-            let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, style: Style::default() };
+            let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, info: Default::default(), style: Style::default() };
             a.style.end = end;
             let prims = a.prims();
             // The line reaches the tip (or a dot's edge) and the end shape is within arrow_len of it.
@@ -1814,7 +1954,7 @@ mod tests {
     fn arrowheads_are_drawn_as_revu_draws_them() {
         for w in [0.5, 1.5, 4.0] {
             let tip = pos2(400.0, 100.0);
-            let a = Annot { id: 1, page: 0, color: [0, 0, 0], width: w, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, style: Style::default() };
+            let a = Annot { id: 1, page: 0, color: [0, 0, 0], width: w, kind: Kind::Arrow { a: pos2(100.0, 100.0), b: tip }, wrap_w: None, group: None, info: Default::default(), style: Style::default() };
             let head = a.prims().into_iter().find_map(|p| if let Prim::Fill { pts, .. } = p { Some(pts) } else { None }).unwrap();
             let far = head.iter().map(|p| p.x).fold(f32::MIN, f32::max);
             assert!((far - (tip.x + w)).abs() < 0.01, "{w}: point at {far}");
@@ -1884,7 +2024,7 @@ mod tests {
 
     #[test]
     fn fit_box_shrinks_and_keeps_callout_edge() {
-        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Callout { anchor: pos2(500.0, 0.0), pos: pos2(100.0, 0.0), box_w: 300.0, text: "Short".into(), size: 12.0, leaders: vec![] } };
+        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Callout { anchor: pos2(500.0, 0.0), pos: pos2(100.0, 0.0), box_w: 300.0, text: "Short".into(), size: 12.0, leaders: vec![] } };
         let right = a.text_box().unwrap().max.x;
         a.fit_box_w();
         let r = a.text_box().unwrap();
@@ -1898,7 +2038,7 @@ mod tests {
     #[test]
     fn extra_leaders_meet_the_first_bend() {
         let a = Annot {
-            id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, style: Default::default(),
+            id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(),
             kind: Kind::Callout {
                 anchor: pos2(500.0, 0.0), pos: pos2(100.0, 0.0), box_w: 300.0,
                 text: "Note".into(), size: 12.0, leaders: vec![pos2(200.0, 400.0), pos2(600.0, 300.0)],
@@ -1925,7 +2065,7 @@ mod tests {
 
     #[test]
     fn marquee_touches_lines_not_empty_space() {
-        let ann = |kind| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, style: Default::default(), kind };
+        let ann = |kind| Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind };
         let box_at = |x: f32, y: f32| Rect::from_min_size(pos2(x, y), vec2(10.0, 10.0));
         let diag = ann(Kind::Line { a: pos2(0.0, 0.0), b: pos2(100.0, 100.0) });
         assert!(diag.touches(box_at(45.0, 45.0)));
@@ -1952,7 +2092,7 @@ mod tests {
 
     #[test]
     fn image_hits_inside_and_labels_by_name() {
-        let a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Image { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 50.0)), image: "x.png".into(), name: "NC seal".into() } };
+        let a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 2.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Image { rect: Rect::from_min_size(pos2(10.0, 10.0), vec2(50.0, 50.0)), image: "x.png".into(), name: "NC seal".into() } };
         assert_eq!(a.distance(pos2(30.0, 30.0)), 0.0);
         assert!((a.distance(pos2(100.0, 30.0)) - 39.0).abs() < 1e-3, "outline distance less half the line width");
         assert!(a.touches(Rect::from_min_size(pos2(20.0, 20.0), vec2(5.0, 5.0))));
@@ -1962,7 +2102,7 @@ mod tests {
 
     #[test]
     fn a_line_types_symbols_count_in_the_bounds() {
-        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Line { a: pos2(0.0, 100.0), b: pos2(200.0, 100.0) } };
+        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Line { a: pos2(0.0, 100.0), b: pos2(200.0, 100.0) } };
         let plain = a.bounds();
         let symbol = crate::patterns::Comp::Symbol { left: 5.0, right: 5.0, stretch: 1.0, fill: false, paths: vec![vec![pos2(0.0, -20.0), pos2(0.0, 20.0)]] };
         a.style.line = Some(Arc::new(crate::patterns::LineType { name: "tall".into(), scale_with_width: false, lines: vec![crate::patterns::LinePattern { offset: 0.0, comps: vec![symbol] }] }));
@@ -1979,7 +2119,7 @@ mod tests {
     fn bold_text_is_wider_and_underline_runs_under_each_line() {
         assert!(text_width_b("Window head", 12.0, true) > text_width("Window head", 12.0));
         assert_eq!(text_width_b("ll", 10.0, true), 2.0 * 2.78);
-        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 120.0, text: "Seal the head flashing to the jamb".into(), size: 12.0 } };
+        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 120.0, text: "Seal the head flashing to the jamb".into(), size: 12.0 } };
         let plain = a.text_box().unwrap();
         a.style.bold = true;
         a.style.underline = true;
@@ -1997,7 +2137,7 @@ mod tests {
     /// style, and a pattern swapped for another of the same name.
     #[test]
     fn cached_geometry_follows_changes() {
-        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 120.0, text: "Short".into(), size: 12.0 } };
+        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 120.0, text: "Short".into(), size: 12.0 } };
         let texts = |a: &Annot| a.geom().prims.iter().filter_map(|p| if let Prim::Text { text, .. } = p { Some(text.clone()) } else { None }).collect::<Vec<_>>();
         assert_eq!(texts(&a), ["Short"]);
         let h1 = a.bounds().height();
@@ -2025,7 +2165,7 @@ mod tests {
         let b = Fmt { bold: true, ..Default::default() };
         let u = Fmt { underline: true, ..Default::default() };
         let p = Fmt::default();
-        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 400.0, text: "Seal the sill".into(), size: 10.0 } };
+        let mut a = Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, wrap_w: None, group: None, info: Default::default(), style: Default::default(), kind: Kind::Text { pos: pos2(0.0, 0.0), box_w: 400.0, text: "Seal the sill".into(), size: 10.0 } };
         let mut f = vec![p; 13];
         f[5..8].iter_mut().for_each(|x| *x = b);
         f[9..13].iter_mut().for_each(|x| *x = u);
