@@ -2692,7 +2692,9 @@ impl App {
     /// turn's choice of zoom or scroll while it eases out, whatever keys go down meanwhile.
     fn adjust_wheel(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let (zooms, speed) = (self.prefs.wheel_zooms, self.prefs.wheel_speed.clamp(*sidecar::WHEEL_SPEEDS.start(), *sidecar::WHEEL_SPEEDS.end()));
-        for e in raw.events.iter_mut() {
+        // Where a wheel notch came after a gesture whose End was lost: egui is told it ended.
+        let mut ends = Vec::new();
+        for (k, e) in raw.events.iter_mut().enumerate() {
             match e {
                 egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
                 egui::Event::PointerGone => {
@@ -2719,6 +2721,7 @@ impl App {
                         // A wheel's notches are never part of a touchpad gesture (its End missed).
                         if *unit != egui::MouseWheelUnit::Point && self.wheel_turn.is_some_and(|t| t.gesture) {
                             self.wheel_turn = None;
+                            ends.push(k);
                         }
                     }
                     let Some(p) = self.pointer_at else { continue };
@@ -2728,7 +2731,8 @@ impl App {
                         if self.wheel_turn.is_some_and(|t| !t.gesture) {
                             self.wheel_turn = None;
                         }
-                        if zooms && self.wheel_turn.is_some_and(|t| t.gesture) {
+                        // (Not over the overview, whose Ctrl+wheel sizes its pages.)
+                        if zooms && !self.overview && self.wheel_turn.is_some_and(|t| t.gesture) {
                             strip_ctrl(modifiers);
                         }
                         continue;
@@ -2759,6 +2763,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        for k in ends.into_iter().rev() {
+            raw.events.insert(k, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::ZERO, modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::End });
         }
     }
 
@@ -13351,6 +13358,14 @@ mod tests {
         app.new_frame();
         app.adjust_wheel(&ctx, &mut input);
         assert!(matches!(input.events[1], egui::Event::MouseWheel { modifiers, .. } if modifiers == none), "left as it is");
+        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
+        let mut input = egui::RawInput { events: vec![ev(Vec2::ZERO, egui::TouchPhase::Start, ctrl), ev(vec2(0.0, -40.0), egui::TouchPhase::Move, ctrl)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut input);
+        assert!(matches!(input.events[1], egui::Event::MouseWheel { modifiers, .. } if modifiers.command), "Ctrl+swipe still sizes the overview's pages");
+        // A wheel's notch after that gesture (its End lost): egui is told it ended first.
+        let mut input = egui::RawInput { events: vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: ctrl, phase: egui::TouchPhase::Move }], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut input);
+        assert!(matches!(input.events[0], egui::Event::MouseWheel { phase: egui::TouchPhase::End, .. }) && input.events.len() == 2);
         app.toggle_overview();
         // Faster: further for the same turn.
         let mut fast = fresh(&mut frame, &|a| a.prefs.wheel_speed = 2.0);
