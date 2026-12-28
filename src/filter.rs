@@ -24,15 +24,22 @@ enum Term {
     Locked,
     Comment,
     Replies,
+    /// Someone tagged (`@Name`) in its comment or a reply.
+    Tag(String),
 }
 
 /// The keys a term can start with, for the box's hint and the help.
-pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, is:locked, has:comment, has:reply; - in front leaves out";
+pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, is:locked, has:comment, has:reply, tag:name or tag:me; - in front leaves out";
 
 impl Filter {
     /// Reads the box: words and terms split at spaces ("quoted words" stay together),
     /// lower case. Terms it doesn't know are taken as words.
     pub fn parse(text: &str) -> Filter {
+        Self::parse_as(text, "")
+    }
+
+    /// `parse`, with `tag:me` meaning a tag of `me` (one's name).
+    pub fn parse_as(text: &str, me: &str) -> Filter {
         let mut terms = Vec::new();
         for raw in split(text) {
             let (not, t) = match raw.strip_prefix('-') {
@@ -52,6 +59,8 @@ impl Filter {
                 }
                 Some(("has", "comment" | "comments" | "text")) => Term::Comment,
                 Some(("has", "reply" | "replies" | "thread")) => Term::Replies,
+                Some(("tag" | "tagged" | "for", "me")) if !me.trim().is_empty() => Term::Tag(me.trim().to_lowercase()),
+                Some(("tag" | "tagged" | "for", v)) if !v.is_empty() => Term::Tag(v.trim_start_matches('@').into()),
                 Some(("page" | "p", v)) => match page_range(v) {
                     Some((a, b)) => Term::Page(a, b),
                     None => Term::Word(t.clone()),
@@ -81,6 +90,10 @@ impl Filter {
                 Term::Locked => a.style.locked,
                 Term::Comment => !note.trim().is_empty(),
                 Term::Replies => !a.info.replies.is_empty(),
+                Term::Tag(w) => {
+                    let tag = format!("@{w}");
+                    has(note, &tag) || a.info.replies.iter().any(|r| has(&r.text, &tag))
+                }
             };
             yes != *not
         })
@@ -216,6 +229,12 @@ mod tests {
         let mut thread = markup(0, "Matt", "", false);
         thread.info.replies.push(crate::annot::Reply::new("Derrick", 1, "Agreed, lap it", &[]));
         assert!(f("has:reply").matches(&thread, "") && !f("has:reply").matches(&sean, ""));
+        let mut tagged = thread.clone();
+        tagged.info.replies[0].text = "Over to @Derrick Jones".into();
+        assert!(f("tag:derrick").matches(&tagged, "") && !f("tag:derrick").matches(&thread, ""));
+        assert!(f("tag:\"derrick jones\"").matches(&tagged, ""));
+        assert!(Filter::parse_as("tag:me", "Derrick").matches(&tagged, "") && !Filter::parse_as("tag:me", "Sean").matches(&tagged, ""));
+        assert!(f("tag:sean").matches(&sean, "see @sean"), "in its comment too");
         assert!(f("derrick").matches(&thread, "") && f("lap").matches(&thread, ""), "words in the thread");
         // Not a term it knows: a word.
         assert!(f("page:x").matches(&sean, "see page:x") && !f("page:x").matches(&sean, ""));

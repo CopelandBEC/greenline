@@ -12,6 +12,7 @@ pub mod help;
 pub mod instance;
 pub mod mcp;
 pub mod measure;
+pub mod notify;
 pub mod native;
 pub mod ops;
 pub mod pages;

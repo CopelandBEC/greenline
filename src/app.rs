@@ -43,6 +43,23 @@ const SCROLL_ACCEL_MAX: f64 = 8.0;
 /// A pause longer than this (or reversing direction) resets acceleration.
 const SCROLL_STREAK_GAP: f64 = 0.25;
 
+/// The Notify window: from when what's new is taken.
+struct NotifyPop {
+    /// The markups file of the document it was opened for: closed when another's shown.
+    file: PathBuf,
+    since: Since,
+    /// When Notify last went out for this document.
+    last: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Since {
+    LastSent,
+    Today,
+    Week,
+    Ever,
+}
+
 /// The team folder as read in the background (`App::reload_team`).
 struct TeamLoad {
     stamps: Vec<stamps::Entry>,
@@ -50,6 +67,7 @@ struct TeamLoad {
     words: Vec<String>,
     summary: String,
     templates: Option<PathBuf>,
+    staff: Vec<crate::team::Person>,
 }
 
 /// A file dialog to show. Dialogs run on their own thread so the window keeps
@@ -798,6 +816,12 @@ pub struct App {
     team_summary: String,
     /// Its Templates folder, as found then.
     team_templates: Option<PathBuf>,
+    /// Its staff list, who can be tagged in a reply.
+    staff: Vec<crate::team::Person>,
+    /// The Notify window, when open.
+    notify: Option<NotifyPop>,
+    /// The reply box drawn last (`thread_ui`), by id.
+    reply_box: Option<egui::Id>,
     /// The image decoder thread's queue (started when first needed).
     decoder: Option<mpsc::Sender<String>>,
     /// Images decoded for textures, by stored name.
@@ -1080,6 +1104,9 @@ impl App {
             team_rx: None,
             team_summary: String::new(),
             team_templates: None,
+            staff: Vec::new(),
+            notify: None,
+            reply_box: None,
             decoder: None,
             decoding: mpsc::channel(),
             repaint: None,
@@ -2407,7 +2434,8 @@ impl App {
             let (stamps, problems) = stamps::team_entries(&crate::team::stamp_files(dir.as_deref()));
             let summary = dir.as_deref().map(crate::team::summary).unwrap_or_default();
             let templates = dir.as_deref().and_then(|d| crate::team::child(d, crate::team::TEMPLATES));
-            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates });
+            let staff = crate::team::staff(dir.as_deref());
+            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates, staff });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -2429,6 +2457,7 @@ impl App {
         crate::spell::set_team_words(t.words);
         self.team_summary = t.summary;
         self.team_templates = t.templates;
+        self.staff = t.staff;
         if let Some(p) = t.problems.first() {
             let more = t.problems.len() - 1;
             self.toast(format!("Couldn't read the team stamp {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
@@ -2741,7 +2770,39 @@ impl App {
         });
         let key = (self.generation, a.id);
         let mut draft = self.reply_drafts.remove(&key).unwrap_or_default();
-        let r = ui.add(egui::TextEdit::multiline(&mut draft).id_salt(("greenline-reply", key)).hint_text("Reply… (Ctrl+Enter)").desired_rows(2).desired_width(f32::INFINITY));
+        // An @ being typed: names from the team's staff list to pick (click, or Enter for the first).
+        let edit_id = ui.make_persistent_id(("greenline-reply", key));
+        self.reply_box = Some(edit_id);
+        let cursor = egui::TextEdit::load_state(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range()).map(|c| c.primary.index.0);
+        let typing_tag = cursor.filter(|_| ui.memory(|m| m.has_focus(edit_id))).and_then(|c| crate::notify::typing_tag(&draft, c).map(|t| (c, t)));
+        let offered: Vec<crate::team::Person> = typing_tag.as_ref().map(|(_, (_, so_far))| crate::notify::completions(so_far, &self.staff).into_iter().cloned().collect()).unwrap_or_default();
+        let mut pick = None;
+        // Enter alone takes the first, unless a whole name's typed already (then it's a new line).
+        let whole = typing_tag.as_ref().is_some_and(|(_, (_, so_far))| self.staff.iter().any(|p| p.name.eq_ignore_ascii_case(so_far)));
+        if !offered.is_empty() && !whole && ui.input_mut(|i| take_plain_enter(&mut i.events)) {
+            pick = Some(offered[0].clone());
+        }
+        let before = draft.clone();
+        let r = ui.add(egui::TextEdit::multiline(&mut draft).id(edit_id).hint_text(if self.staff.is_empty() { "Reply… (Ctrl+Enter)" } else { "Reply… (@ tags someone; Ctrl+Enter)" }).desired_rows(2).desired_width(f32::INFINITY));
+        if !offered.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (k, p) in offered.iter().enumerate() {
+                    let b = ui.add(egui::Button::new(format!("@{}", p.name)).small().selected(k == 0));
+                    if b.on_hover_text(if p.email.is_empty() { "On the team's staff list".to_string() } else { p.email.clone() }).clicked() {
+                        pick = Some(p.clone());
+                    }
+                }
+            });
+        }
+        // (Not if the text changed under it this frame: where the @ was is known only as it was.)
+        if let (Some(p), Some((cursor, (at, _))), true) = (pick, typing_tag, draft == before) {
+            let after = crate::notify::complete(&mut draft, at, cursor, &p.name);
+            if let Some(mut s) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                s.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(after))));
+                s.store(ui.ctx(), edit_id);
+            }
+            r.request_focus();
+        }
         let typing = r.has_focus();
         self.info_keys |= typing || r.lost_focus();
         let send = typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
@@ -3359,6 +3420,116 @@ impl App {
         self.find.pending = n;
         let pages = (0..n).map(|k| (self.find_from + k) % n).collect();
         w.send(Req::Search { generation: self.generation, id: self.find.id, pages, query: q });
+    }
+
+    /// Opens the Notify window for the shown document.
+    fn open_notify(&mut self) {
+        let Some(f) = &self.markups_file else {
+            self.toast("Open a PDF first".into());
+            return;
+        };
+        let last = crate::notify::last_sent(f);
+        self.notify = Some(NotifyPop { file: f.clone(), since: if last.is_some() { Since::LastSent } else { Since::Week }, last });
+    }
+
+    /// Notify: what's new in the document's threads since then, for those tagged
+    /// in it, as an email (the mail app opens with it) or copied for Slack.
+    fn notify_window(&mut self, ctx: &egui::Context) {
+        let (Some(pop), Some(path), Some(f)) = (&mut self.notify, self.path.clone(), self.markups_file.clone()) else {
+            self.notify = None;
+            return;
+        };
+        if pop.file != f {
+            self.notify = None;
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        let today = {
+            use chrono::{Local, TimeZone};
+            let d = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap();
+            Local.from_local_datetime(&d).earliest().map_or(now - 86_400, |t| t.timestamp())
+        };
+        let since = match pop.since {
+            Since::LastSent => pop.last.unwrap_or(0),
+            Since::Today => today,
+            Since::Week => now - 7 * 86_400,
+            Since::Ever => 0,
+        };
+        let fmt = self.prefs.date_format.clone();
+        let date = move |t: i64| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_opt(t, 0).single().map(|d| format!("{} {}", d.format(&fmt), d.format("%H:%M"))).unwrap_or_default()
+        };
+        let s = crate::notify::summary(&path, &self.annots, since, &self.staff, &date);
+        let (mut open, mut close, mut send, mut copy) = (true, false, false, false);
+        let last = pop.last;
+        let mut choice = pop.since;
+        egui::Window::new("Notify").open(&mut open).collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("What's new since");
+                egui::ComboBox::from_id_salt("greenline-notify-since")
+                    .selected_text(match choice {
+                        Since::LastSent => format!("last sent ({})", last.map(&date).unwrap_or_default()),
+                        Since::Today => "today".into(),
+                        Since::Week => "a week ago".into(),
+                        Since::Ever => "the start".into(),
+                    })
+                    .show_ui(ui, |ui| {
+                        if let Some(t) = last {
+                            ui.selectable_value(&mut choice, Since::LastSent, format!("last sent ({})", date(t)));
+                        }
+                        ui.selectable_value(&mut choice, Since::Today, "today");
+                        ui.selectable_value(&mut choice, Since::Week, "a week ago");
+                        ui.selectable_value(&mut choice, Since::Ever, "the start");
+                    });
+            });
+            if s.count == 0 {
+                ui.weak("No new replies or comments since then.");
+            } else {
+                let to: Vec<String> = s.to.iter().map(|p| if p.email.is_empty() { p.name.clone() } else { format!("{} <{}>", p.name, p.email) }).collect();
+                ui.label(if to.is_empty() { "No one's tagged (@Name) in them: the email goes to no one yet.".to_string() } else { format!("To: {}", to.join(", ")) });
+                let mut body = s.body.clone();
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut body).interactive(false).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                });
+            }
+            ui.horizontal(|ui| {
+                send = ui.add_enabled(s.count > 0, egui::Button::new("Email…")).on_hover_text("Opens your mail app with it, to those tagged").clicked();
+                copy = ui.add_enabled(s.count > 0, egui::Button::new("Copy")).on_hover_text("For Slack or anywhere else").clicked();
+                close = ui.button("Close").clicked();
+            });
+            ui.weak("Greenline sends nothing itself. Either way counts as sent, so next time starts from now. Comments count when their markup is new; replies when they are.");
+        });
+        pop.since = choice;
+        if send || copy {
+            // On the clipboard either way: a mail link holds only so much.
+            ctx.copy_text(format!("{}\n\n{}", s.subject, s.body));
+            let mut failed = None;
+            if send {
+                // (Sent as far as Greenline can tell: a system with no mail app may say nothing.)
+                let (link, cut) = crate::notify::mailto(&s);
+                if let Err(e) = open_url(&link) {
+                    failed = Some(format!("Couldn't open your mail app ({e}); it's on the clipboard instead"));
+                } else if cut {
+                    self.toast("Opened in your mail app, shortened: the whole of it is on the clipboard".into());
+                }
+            } else {
+                self.toast(format!("Copied {} {}", s.count, if s.count == 1 { "reply" } else { "replies and comments" }));
+            }
+            match failed {
+                // Not counted as sent.
+                Some(m) => self.toast(m),
+                None => {
+                    if let Err(e) = crate::notify::sent(&f, now) {
+                        self.toast(format!("Couldn't note that it was sent: {e}"));
+                    }
+                }
+            }
+            close = true;
+        }
+        if close || !open {
+            self.notify = None;
+        }
     }
 
     /// The New document window: page size, orientation and count, then where to save it.
@@ -8050,6 +8221,7 @@ impl App {
             Action::Split => self.other.is_some(),
             Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
             Action::Properties => self.info_pop.is_some() || self.prefs.props_pinned,
+            Action::Notify => self.notify.is_some(),
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -8108,6 +8280,7 @@ impl App {
             Action::Ungroup => self.ungroup_selected(),
             Action::Lock => self.toggle_lock(),
             Action::Properties => self.toggle_info(),
+            Action::Notify => self.open_notify(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -11043,7 +11216,7 @@ impl App {
     }
 
     fn markup_list(&mut self, ui: &mut Ui) {
-        let filter = crate::filter::Filter::parse(&self.list_filter);
+        let filter = crate::filter::Filter::parse_as(&self.list_filter, &self.author());
         let shown = if filter.is_empty() { self.annots.len() } else { self.annots.iter().filter(|a| filter.matches(a, note_of(a))).count() };
         ui.horizontal(|ui| {
             let n = self.annots.len();
@@ -11067,7 +11240,7 @@ impl App {
             r.on_hover_text(format!("Words in the text, type, subject or author; or {}", crate::filter::KEYS));
         });
         ui.separator();
-        let filter = crate::filter::Filter::parse(&self.list_filter);
+        let filter = crate::filter::Filter::parse_as(&self.list_filter, &self.author());
         let order = listed(&self.annots, &filter, self.prefs.list_sort);
         let cols = self.prefs.list_cols;
         let by_page = self.prefs.list_sort == crate::filter::Sort::Page;
@@ -11220,7 +11393,7 @@ impl App {
         let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());
         let out = src.with_file_name(format!("{stem}_comments.csv"));
         // From the list's own button, what it shows (filtered, in its order); else all, by page.
-        let order = if as_listed { listed(&self.annots, &crate::filter::Filter::parse(&self.list_filter), self.prefs.list_sort) } else { listed(&self.annots, &Default::default(), crate::filter::Sort::Page) };
+        let order = if as_listed { listed(&self.annots, &crate::filter::Filter::parse_as(&self.list_filter, &self.author()), self.prefs.list_sort) } else { listed(&self.annots, &Default::default(), crate::filter::Sort::Page) };
         let what = if order.len() < self.annots.len() { format!("{} of {} markups: ", order.len(), self.annots.len()) } else { String::new() };
         let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let mut csv = String::from("No,Page,Type,Color,Comment,Subject,Author,Date,Replies\n");
@@ -11560,6 +11733,7 @@ impl eframe::App for App {
         self.goto_overlay(&ctx);
         self.find_bar(&ctx);
         self.new_doc_window(&ctx);
+        self.notify_window(&ctx);
         self.insert_window(&ctx);
         self.rotate_window(&ctx);
         self.page_op();
@@ -11626,6 +11800,41 @@ fn file_and_folder(p: &std::path::Path) -> String {
 }
 
 /// Opens `path` with the system's own program for it, or (`reveal`) shows it in its folder.
+/// Takes a press of Enter with no modifier keys (not Shift+Enter or Ctrl+Enter) out of `events`, if there's one.
+fn take_plain_enter(events: &mut Vec<egui::Event>) -> bool {
+    let i = events.iter().position(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()));
+    if let Some(i) = i {
+        events.remove(i);
+    }
+    i.is_some()
+}
+
+/// Opens a link (`mailto:`) with the system's handler for it.
+fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut cmd = {
+        // Not through cmd, which would take the link's & for its own.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    let mut child = cmd.stdin(std::process::Stdio::null()).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 fn open_in_system(path: &std::path::Path, reveal: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     let mut cmd = {
@@ -12529,6 +12738,53 @@ mod tests {
 
     /// Replies go under a markup (a locked one too) by you, now, as an undo step; they
     /// don't make the markup changed, aren't copied with it, and show in the list and CSV.
+    #[test]
+    fn tags_and_notify() {
+        let (mut app, _dir) = reviewing("tags");
+        app.prefs.author = "Matt".into();
+        app.staff = vec![crate::team::Person { name: "Derrick Jones".into(), email: "derrick@example.com".into() }];
+        let a = rect(&mut app, 10.0, 10.0);
+        app.add_reply(a, "Over to @Derrick Jones");
+        app.prefs.author = "Derrick Jones".into();
+        assert_eq!(listed(&app.annots, &crate::filter::Filter::parse_as("tag:me", &app.author()), crate::filter::Sort::Page).len(), 1);
+        // The window shows what's new, to Derrick.
+        app.open_notify();
+        assert!(app.notify.is_some());
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.notify_window(ui.ctx())).textures_delta.clear();
+        assert!(app.notify.is_some(), "stays open");
+        // The reply box offers names as an @ is typed (drawn without trouble).
+        app.selected = vec![a];
+        app.open_info();
+        app.reply_drafts.insert((app.generation, a), "cc @der".into());
+        ctx.run_ui(egui::RawInput::default(), |ui| app.info_ui(ui)).textures_delta.clear();
+        assert_eq!(app.reply_drafts.get(&(app.generation, a)).map(String::as_str), Some("cc @der"), "not changed without a pick");
+        // Typed into: names offered, Enter takes the first, and the cursor's after it.
+        let id = app.reply_box.unwrap();
+        ctx.memory_mut(|m| m.request_focus(id));
+        app.reply_drafts.remove(&(app.generation, a));
+        let key = |k: Key, modifiers: egui::Modifiers| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.info_ui(ui)).textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("cc @der".into())]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::Enter, egui::Modifiers::NONE)]);
+        frame(&mut app, vec![egui::Event::Text("see".into())]);
+        assert_eq!(app.reply_drafts.get(&(app.generation, a)).map(String::as_str), Some("cc @Derrick Jones see"));
+        // Shift+Enter is a new line, even with names offered.
+        frame(&mut app, vec![egui::Event::Text(" @de".into())]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::Enter, egui::Modifiers::SHIFT)]);
+        assert_eq!(app.reply_drafts.get(&(app.generation, a)).map(String::as_str), Some("cc @Derrick Jones see @de\n"));
+        // Closed with no document.
+        app.path = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| app.notify_window(ui.ctx())).textures_delta.clear();
+        assert!(app.notify.is_none());
+    }
+
     #[test]
     fn replies_thread_under_a_markup() {
         let (mut app, dir) = reviewing("replies");
