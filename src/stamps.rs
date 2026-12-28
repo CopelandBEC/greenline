@@ -44,6 +44,9 @@ pub struct Entry {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Library {
     pub entries: Vec<Entry>,
+    /// The width (pt) each of the team folder's stamps was last placed at, by stored image.
+    #[serde(default)]
+    pub team_widths: std::collections::HashMap<String, f32>,
 }
 
 fn images_dir() -> PathBuf {
@@ -104,6 +107,10 @@ pub fn team_entries(files: &[PathBuf]) -> (Vec<Entry>, Vec<String>) {
 }
 
 fn team_entries_with(files: &[PathBuf], cache: &Path) -> (Vec<Entry>, Vec<String>) {
+    // None there (no team folder, or its drive not connected): what was kept stays for next time.
+    if files.is_empty() {
+        return Default::default();
+    }
     #[derive(Serialize, Deserialize, Default)]
     struct Seen(std::collections::HashMap<String, (u64, i64, Entry)>);
     let was: Seen = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();

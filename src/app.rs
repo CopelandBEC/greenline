@@ -49,6 +49,7 @@ struct TeamLoad {
     problems: Vec<String>,
     words: Vec<String>,
     summary: String,
+    templates: Option<PathBuf>,
 }
 
 /// A file dialog to show. Dialogs run on their own thread so the window keeps
@@ -795,6 +796,8 @@ pub struct App {
     team_rx: Option<mpsc::Receiver<TeamLoad>>,
     /// What the team folder had when last read, for Settings.
     team_summary: String,
+    /// Its Templates folder, as found then.
+    team_templates: Option<PathBuf>,
     /// The image decoder thread's queue (started when first needed).
     decoder: Option<mpsc::Sender<String>>,
     /// Images decoded for textures, by stored name.
@@ -1076,6 +1079,7 @@ impl App {
             team_stamps: Vec::new(),
             team_rx: None,
             team_summary: String::new(),
+            team_templates: None,
             decoder: None,
             decoding: mpsc::channel(),
             repaint: None,
@@ -2401,7 +2405,8 @@ impl App {
             let words = crate::team::words(dir.as_deref());
             let (stamps, problems) = stamps::team_entries(&crate::team::stamp_files(dir.as_deref()));
             let summary = dir.as_deref().map(crate::team::summary).unwrap_or_default();
-            let _ = tx.send(TeamLoad { stamps, problems, words, summary });
+            let templates = dir.as_deref().and_then(|d| crate::team::child(d, crate::team::TEMPLATES));
+            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -2413,16 +2418,16 @@ impl App {
     fn poll_team(&mut self) {
         let Some(t) = self.team_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
         self.team_rx = None;
-        // Widths placed at this session stay.
-        let widths: HashMap<String, f32> = self.team_stamps.iter().map(|e| (e.image.clone(), e.width)).collect();
         self.team_stamps = t.stamps;
+        // Placed at the width last drawn or resized to, as one's own are.
         for e in &mut self.team_stamps {
-            if let Some(&w) = widths.get(&e.image) {
+            if let Some(&w) = self.library.team_widths.get(&e.image) {
                 e.width = w;
             }
         }
         crate::spell::set_team_words(t.words);
         self.team_summary = t.summary;
+        self.team_templates = t.templates;
         if let Some(p) = t.problems.first() {
             let more = t.problems.len() - 1;
             self.toast(format!("Couldn't read the team stamp {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
@@ -3357,9 +3362,11 @@ impl App {
 
     /// The New document window: page size, orientation and count, then where to save it.
     fn new_doc_window(&mut self, ctx: &egui::Context) {
-        let mut dirs = crate::team::template_dirs(self.prefs.team_dir.as_deref(), self.prefs.template_dir.as_deref());
-        dirs.push(crate::templates::own_dir());
         let Some(nd) = &mut self.new_doc else { return };
+        // (The team's Templates folder as found when the team folder was read: no drive read while drawing.)
+        let mut dirs: Vec<PathBuf> = self.team_templates.iter().cloned().collect();
+        dirs.extend(self.prefs.template_dir.clone().filter(|d| !dirs.contains(d)));
+        dirs.push(crate::templates::own_dir());
         if nd.from_template && nd.scanned.as_ref() != Some(&dirs) {
             nd.templates = crate::templates::list(&dirs);
             nd.scanned = Some(dirs);
@@ -3378,7 +3385,7 @@ impl App {
             ui.separator();
             if nd.from_template {
                 if nd.templates.is_empty() {
-                    ui.weak("No templates yet. Choose your firm's templates folder (a shared drive folder of PDFs works), or add PDFs of your own.");
+                    ui.weak("No templates yet. Choose the team folder (its Templates folder holds the firm's PDFs), or add PDFs of your own.");
                 } else {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         let mut group = None;
@@ -7932,6 +7939,7 @@ impl App {
         }
         for e in self.team_stamps.iter_mut().filter(|e| e.image == image) {
             e.width = width;
+            self.library.team_widths.insert(image.to_string(), width);
         }
         if let Err(e) = self.library.save() {
             self.toast(format!("Could not save the stamp library: {e}"));
@@ -9576,7 +9584,7 @@ impl App {
                 }
             }
         });
-        if ui.button("Import hatches (.bhx)…").on_hover_text("Add Bluebeam hatch files to your own library. A shared folder can be set in Help (F1) ▸ Settings.").clicked() {
+        if ui.button("Import hatches (.bhx)…").on_hover_text("Add Bluebeam hatch files to your own library. The team folder's Patterns are listed too (Help (F1) ▸ Settings).").clicked() {
             self.ask = Some(Pick::Patterns);
         }
         if let Some(p) = pick {
@@ -9621,7 +9629,7 @@ impl App {
                     }
                 }
             });
-            if ui.button("Import line types (.blx)…").on_hover_text("Add Bluebeam line type files to your own library. A shared folder can be set in Help (F1) ▸ Settings.").clicked() {
+            if ui.button("Import line types (.blx)…").on_hover_text("Add Bluebeam line type files to your own library. The team folder's Patterns are listed too (Help (F1) ▸ Settings).").clicked() {
                 self.ask = Some(Pick::Patterns);
                 ui.close();
             }

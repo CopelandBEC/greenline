@@ -25,7 +25,9 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Template> {
         walk(d, d, 0, &mut out);
     }
     out.sort_by_key(|t| (t.group.to_lowercase(), t.name.to_lowercase()));
-    out.dedup_by(|a, b| a.path == b.path);
+    // A file reached two ways (folders that overlap, or a name's case) once.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|t| seen.insert(dunce::canonicalize(&t.path).unwrap_or_else(|_| t.path.clone())));
     out
 }
 

@@ -45,9 +45,32 @@ pub fn template_dirs(team: Option<&Path>, older: Option<&Path>) -> Vec<PathBuf> 
 /// The team's words for the spell check.
 pub fn words(team: Option<&Path>) -> Vec<String> {
     team.and_then(|t| child(t, WORDS))
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
+        .and_then(|f| std::fs::read(f).ok())
+        .map(|b| text(&b).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect())
         .unwrap_or_default()
+}
+
+/// A hand-edited text file as text: UTF-8 (a byte order mark dropped), UTF-16
+/// with its mark (as Notepad can save it), else Windows-1252's letters as they read in Latin-1,
+/// except its curly quotes and dashes.
+fn text(b: &[u8]) -> String {
+    match b {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        _ => match std::str::from_utf8(b) {
+            Ok(s) => s.to_string(),
+            Err(_) => b
+                .iter()
+                .map(|&c| match c {
+                    0x91 | 0x92 => '\'',
+                    0x93 | 0x94 => '"',
+                    0x96 | 0x97 => '-',
+                    c => c as char,
+                })
+                .collect(),
+        },
+    }
 }
 
 /// The team's stamp images (PNG, JPEG), by name; two levels down at most.
@@ -66,6 +89,8 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             if depth < 1 {
                 walk(&p, depth + 1, out);
             }
+        } else if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            // (A Mac's ._ files beside each picture on a shared drive, and the like.)
         } else if p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "png" | "jpg" | "jpeg")) {
             out.push(p);
         }
@@ -96,11 +121,13 @@ pub fn summary(team: &Path) -> String {
     }
     let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
     let words = words(Some(team)).len();
+    // (Counted as they're listed.)
+    let templates = template_dirs(Some(team), None);
     format!(
         "{}, {}, {}, {}",
         n(count(PATTERNS, &["blx", "bhx"]), "pattern file", "pattern files"),
-        n(count(TEMPLATES, &["pdf"]), "template", "templates"),
-        n(count(STAMPS, &["png", "jpg", "jpeg"]), "stamp", "stamps"),
+        n(crate::templates::list(&templates).len(), "template", "templates"),
+        n(stamp_files(Some(team)).len(), "stamp", "stamps"),
         n(words, "word", "words"),
     )
 }
@@ -121,7 +148,8 @@ mod tests {
         std::fs::write(dir.join("Stamps/Oregon seal.png"), "").unwrap();
         std::fs::write(dir.join("Stamps/Washington/Seal.JPG"), "").unwrap();
         std::fs::write(dir.join("Stamps/notes.txt"), "").unwrap();
-        std::fs::write(dir.join("Words.txt"), "# trade words\nCopelandBEC\n\nWRB\n").unwrap();
+        std::fs::write(dir.join("Words.txt"), b"\xEF\xBB\xBF# trade words\r\nCopelandBEC\r\n\r\nWRB\r\n").unwrap();
+        std::fs::write(dir.join("Stamps/._Oregon seal.png"), "").unwrap();
         let older = PathBuf::from("/elsewhere");
         assert_eq!(pattern_dirs(Some(&dir), Some(&older)), [dir.join("patterns"), older.clone()]);
         assert_eq!(template_dirs(Some(&dir), None), [dir.join("TEMPLATES")]);
@@ -131,6 +159,9 @@ mod tests {
         assert_eq!(stamps, ["Oregon seal.png", "Seal.JPG"]);
         assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 2 words");
         assert!(stamp_files(None).is_empty());
+        // Saved as Windows-1252, curly apostrophe and all; or as UTF-16.
+        assert_eq!(text(b"Owner\x92s rep"), "Owner's rep");
+        assert_eq!(text(b"\xFF\xFEW\0R\0B\0"), "WRB");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

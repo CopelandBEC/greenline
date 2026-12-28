@@ -36,6 +36,27 @@ static STATE: OnceLock<RwLock<Option<Arc<Dict>>>> = OnceLock::new();
 /// The team folder's words (`team::words`), taken in with one's own.
 static TEAM: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
+/// Counts the dictionaries asked for, so one made from words since replaced isn't kept.
+static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Makes the dictionary from one's own words and the team's, on a thread, unless another's asked for meanwhile.
+fn make() {
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    std::thread::Builder::new()
+        .name("spell".into())
+        .spawn(move || {
+            let d = Dict::new(&all_words());
+            if let Some(s) = STATE.get() {
+                if let Ok(mut w) = s.write() {
+                    if MADE.load(std::sync::atomic::Ordering::SeqCst) == n {
+                        *w = Some(Arc::new(d));
+                    }
+                }
+            }
+        })
+        .ok();
+}
+
 /// Takes the team folder's words in place of those taken before (a moment's work, on a thread).
 pub fn set_team_words(words: Vec<String>) {
     if TEAM.read().is_ok_and(|w| *w == words) {
@@ -46,17 +67,7 @@ pub fn set_team_words(words: Vec<String>) {
     }
     // Made again if it's been made (else `warm` takes them in).
     if STATE.get().is_some() {
-        std::thread::Builder::new()
-            .name("spell".into())
-            .spawn(|| {
-                let d = Dict::new(&all_words());
-                if let Some(s) = STATE.get() {
-                    if let Ok(mut w) = s.write() {
-                        *w = Some(Arc::new(d));
-                    }
-                }
-            })
-            .ok();
+        make();
     }
 }
 
@@ -75,17 +86,7 @@ pub fn warm() {
         RwLock::new(None)
     });
     if first {
-        std::thread::Builder::new()
-            .name("spell".into())
-            .spawn(|| {
-                let d = Dict::new(&all_words());
-                if let Some(s) = STATE.get() {
-                    if let Ok(mut w) = s.write() {
-                        *w = Some(Arc::new(d));
-                    }
-                }
-            })
-            .ok();
+        make();
     }
 }
 
