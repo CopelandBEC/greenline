@@ -5052,6 +5052,12 @@ impl App {
             }
             return;
         }
+        // Text or markups copied while a cut waits put something else on
+        // the clipboard: that cut stays where it was.
+        if self.cut_ready.is_some() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut))) {
+            self.drop_parked_cut();
+            self.toast("The cut stays where it was: something else was copied before it was done".into());
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -6295,18 +6301,22 @@ impl App {
                     Some((generation, page, pts)) if generation == self.generation && page < self.pages.len() => {
                         if self.mid_edit() {
                             // Not in the middle of something: erased once it's done.
-                            self.drop_parked_cut();
+                            let note = Self::dropped_note(self.drop_parked_cut());
                             self.cut_ready = Some((generation, page, pts));
-                            self.toast("Cut copied · erased once you finish what you're doing".into());
+                            self.toast(format!("Cut copied · erased once you finish what you're doing{note}"));
                         } else {
-                            self.drop_parked_cut();
+                            let note = Self::dropped_note(self.drop_parked_cut());
                             self.finish_cut(page, pts);
+                            self.status.push_str(note);
                         }
                     }
-                    Some(_) => self.toast("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it".into()),
+                    Some(_) => {
+                        let note = Self::dropped_note(self.drop_parked_cut());
+                        self.toast(format!("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it{note}"));
+                    }
                     None => {
-                        self.drop_parked_cut();
-                        self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+                        let note = Self::dropped_note(self.drop_parked_cut());
+                        self.toast(format!("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program{note}"));
                     }
                 }
             }
@@ -6322,9 +6332,16 @@ impl App {
 
     /// A newer picture is on the clipboard: a parked cut's area stays (its
     /// own picture is gone).
-    fn drop_parked_cut(&mut self) {
-        if self.cut_ready.take().is_some() {
-            self.toast("An earlier cut was left in place: another picture took its place on the clipboard".into());
+    fn drop_parked_cut(&mut self) -> bool {
+        self.cut_ready.take().is_some()
+    }
+
+    /// What to add to the next message when a parked cut was dropped.
+    fn dropped_note(dropped: bool) -> &'static str {
+        if dropped {
+            " · the cut before it stays where it was (its picture is no longer on the clipboard)"
+        } else {
+            ""
         }
     }
 
@@ -13909,6 +13926,7 @@ mod tests {
         app.drag = Drag::Create { page: 0, start: pos2(1.0, 1.0), cur: pos2(2.0, 2.0) };
         app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
         app.snapshot_copied(Ok(grab), None);
+        assert!(app.status.contains("the cut before it stays"), "{}", app.status);
         app.drag = Drag::None;
         app.settle_cut();
         assert_eq!(erasures(&app), 0);
