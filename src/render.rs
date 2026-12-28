@@ -64,7 +64,8 @@ pub enum Req {
     /// A picture of the region inside `outline` (view points) of page `page`, at
     /// `scale` px/pt: the sheet with `flat` (its flattened markups and erased
     /// areas) burned in, without the PDF's own comments; outside the outline clear.
-    Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot>, flat_key: u64 },
+    /// `cut`: the area is to be erased once the picture is on the clipboard (Cut content).
+    Snapshot { generation: u64, page: usize, outline: Vec<Pos2>, scale: f32, flat: Vec<Annot>, flat_key: u64, cut: bool },
     /// Write a smaller copy of `src` (its pages arranged as `layout`) to `out` (`shrink`).
     Shrink { src: PathBuf, layout: Option<Layout>, fields: crate::forms::Values, out: PathBuf, dpi: f32 },
     /// Find `query` on `pages` in turn, for search `id`. The worker searches one
@@ -97,7 +98,8 @@ pub enum Resp {
     /// A blank PDF written (its path), or why not.
     Created(Result<PathBuf, String>),
     /// A snapshot (`Req::Snapshot`): the picture and its size in points, or why not.
-    Snapshot(Result<(egui::ColorImage, Vec2), String>),
+    /// With it, a cut's generation, page and outline (`Req::Snapshot::cut`), so each reply erases its own area.
+    Snapshot(Result<(egui::ColorImage, Vec2), String>, Option<(u64, usize, Vec<Pos2>)>),
     /// A smaller copy written (its path and what was done), or why not.
     Shrunk(Result<(PathBuf, Shrunk), String>),
     /// Matches on one page for search `id`: per match, a box per line it spans;
@@ -416,10 +418,11 @@ fn run(
                 sources.remove(&generation);
                 continue;
             }
-            Req::Snapshot { generation, page, outline, scale, flat, flat_key } => {
+            Req::Snapshot { generation, page, outline, scale, flat, flat_key, cut } => {
+                let cut = cut.then(|| (generation, page, outline.clone()));
                 // (Answered even then, so "Taking the snapshot…" isn't left standing.)
                 let Some(d) = docs.get(&generation) else {
-                    let _ = tx.send(Resp::Snapshot(Err("the document changed; take it again".into())));
+                    let _ = tx.send(Resp::Snapshot(Err("the document changed; take it again".into()), cut));
                     ctx.request_repaint();
                     continue;
                 };
@@ -433,7 +436,7 @@ fn run(
                     };
                     flat_pages.get(open, (generation, page, flat_key), &flat)
                 };
-                Resp::Snapshot(p.and_then(|p| snapshot(p, &outline, scale)).map_err(|e| e.to_string()))
+                Resp::Snapshot(p.and_then(|p| snapshot(p, &outline, scale)).map_err(|e| e.to_string()), cut)
             }
             Req::Create { path, size, pages } => Resp::Created(create_blank(pdfium, &path, size, pages).map(|_| path).map_err(|e| e.to_string())),
             Req::Shrink { src, layout, fields, out, dpi } => Resp::Shrunk(shrink_with(pdfium, &src, layout.as_ref(), &fields, &out, dpi).map(|r| (out, r)).map_err(|e| e.to_string())),

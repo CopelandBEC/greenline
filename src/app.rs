@@ -102,6 +102,8 @@ pub enum Tool {
     Erase,
     /// Copy part of the sheet to the clipboard as a picture: drag a box, or click out an outline.
     Snapshot,
+    /// Cut content: a snapshot of the area, then the area erased.
+    Cut,
     /// Cut a drawing short: draw the break line (drag, or click its two ends), then click on
     /// the side to hide, as far out as it goes. The sheet there is erased, the line grouped with it.
     Breakline,
@@ -790,6 +792,8 @@ pub struct App {
     /// The last snapshot copied (its pixel size) and its size in points: a
     /// picture that size pasted back comes in at that size.
     grab: Option<([usize; 2], Vec2, u64)>,
+    /// A cut whose picture is on the clipboard, erased once the drag or edit under way is over.
+    cut_ready: Option<(u64, usize, Vec<Pos2>)>,
     /// The clipboard snapshots go on (made when first needed).
     clipboard: Option<arboard::Clipboard>,
     /// Since V last came up: a plain V press seen, and text pasted. Ctrl+V's
@@ -1014,6 +1018,7 @@ impl App {
             clip_steps: 0,
             tab_to_pane: None,
             grab: None,
+            cut_ready: None,
             clipboard: None,
             v_key: (false, false),
             library: stamps::Library::default(),
@@ -2446,7 +2451,7 @@ impl App {
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
-                Resp::Snapshot(r) => self.snapshot_taken(r),
+                Resp::Snapshot(r, cut) => self.snapshot_taken(r, cut),
                 Resp::Created(Err(e)) => {
                     self.creating = None;
                     self.toast(format!("Could not create the document: {e}"));
@@ -4541,6 +4546,8 @@ impl App {
         copies.sort_by_key(page_order);
         let text = copies.iter().map(|a| a.label().trim().to_string()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
         ctx.copy_text(text.clone());
+        // A cut waiting to be erased: its picture is no longer on the clipboard.
+        let note = Self::dropped_note(self.drop_parked_cut());
         let n = copies.len();
         self.clip = Some((text, copies));
         self.clip_steps = 0;
@@ -4548,10 +4555,11 @@ impl App {
             self.delete_selected();
             // Locked ones were copied but stay (and delete_selected has said so).
             if !self.selected.is_empty() {
+                self.status.push_str(note);
                 return;
             }
         }
-        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
+        self.toast(format!("{} {n} markup{} (Ctrl+V to paste where the pointer is, Ctrl+Shift+V in place){note}", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }));
     }
 
     /// Ctrl+V with a picture on the clipboard (a snapshot, or from another
@@ -4576,11 +4584,12 @@ impl App {
             let mut exact = false;
             let stored = got.and_then(|img| {
                 let size = [img.width, img.height];
-                let (image, name, px) = stamps::store_pasted(size, &img.bytes).map_err(|e| e.to_string())?;
-                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly.
+                // A snapshot pasted back: the size it was taken at (as pixels at 150 dpi), kept exactly,
+                // and at the resolution it was taken at (moved line work stays legible).
                 // Known by its pixels, not only its size: another picture the same size isn't it.
                 let ours = grab.filter(|g| g.0 == size && g.2 == pixel_print(&img.bytes));
                 exact = ours.is_some();
+                let (image, name, px) = stamps::store_pasted(size, &img.bytes, exact).map_err(|e| e.to_string())?;
                 let px = ours.map_or(px, |g| g.1 / 72.0 * 150.0);
                 Ok((image, name, px))
             });
@@ -5034,6 +5043,13 @@ impl App {
                 self.switch_tab((self.cur_tab + 1) % n);
             }
         }
+        // Text copied while a cut waits puts something else on the clipboard:
+        // that cut stays where it was. (Markups copied say so themselves.)
+        let markups_copy = !ctx.egui_wants_keyboard_input() && !self.overview && !self.pages.is_empty() && !self.selected.is_empty();
+        if self.cut_ready.is_some() && !markups_copy && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut))) {
+            self.drop_parked_cut();
+            self.toast("The cut stays where it was: something else was copied before it was done".into());
+        }
         // While the Rotate pages window is up, bare keys are its own (so a
         // Backspace meant for its range can't delete the pages it names):
         // Enter turns them, Escape closes it and nothing else.
@@ -5246,6 +5262,10 @@ impl App {
         // Shift+E: erase part of the sheet (E alone measures an area).
         if pressed(Key::E) && shift {
             self.set_tool(Tool::Erase);
+        }
+        // Shift+X: cut part of the sheet, to paste elsewhere.
+        if pressed(Key::X) && shift && !self.pages.is_empty() {
+            self.set_tool(Tool::Cut);
         }
         if pressed(Key::Escape) {
             self.escape();
@@ -5764,7 +5784,7 @@ impl App {
             }
             return;
         }
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) && !was_editing {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut | Tool::Breakline) && !was_editing {
             // (Shift keeps it straight instead.)
             let p = if mods.shift { p } else { self.snap(page, p).0 };
             self.measure_point(page, p, double, mods.shift);
@@ -5938,7 +5958,7 @@ impl App {
         } else {
             bounds.clamp(end)
         };
-        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline) {
+        if matches!(self.tool, Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut | Tool::Breakline) {
             self.create_measure(page, start, end);
             return;
         }
@@ -5983,7 +6003,7 @@ impl App {
             Tool::Highlight => Kind::Highlight { rect },
             Tool::Arrow => Kind::Arrow { a: start, b: end },
             Tool::Line => Kind::Line { a: start, b: end },
-            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Breakline => return,
+            Tool::Select | Tool::Pen | Tool::Length | Tool::Area | Tool::Dimension | Tool::Calibrate | Tool::ScaleRegion | Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut | Tool::Breakline => return,
         };
         self.snapshot();
         let is_text = matches!(kind, Kind::Callout { .. } | Kind::Text { .. });
@@ -6075,7 +6095,7 @@ impl App {
     fn measure_point(&mut self, page: usize, p: Pos2, double: bool, shift: bool) {
         let p = Rect::from_min_size(Pos2::ZERO, self.pages[page]).clamp(p);
         let tol = HIT_PX / self.zoom;
-        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot), matches!(self.tool, Tool::Calibrate | Tool::Dimension));
+        let (area, calibrating) = (matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut), matches!(self.tool, Tool::Calibrate | Tool::Dimension));
         let Some((pg, pts)) = &mut self.building else {
             self.building = Some((page, vec![p]));
             if self.tool == Tool::Dimension {
@@ -6159,13 +6179,14 @@ impl App {
             }
             Tool::Polygon if pts.len() >= 3 => self.add_poly(page, pts, true),
             Tool::Polygon => self.toast("A polygon needs at least three points".into()),
-            Tool::Erase | Tool::Snapshot if pts.len() >= 3 && measure::not_simple(&pts) => {
+            Tool::Erase | Tool::Snapshot | Tool::Cut if pts.len() >= 3 && measure::not_simple(&pts) => {
                 self.building = Some((page, pts));
                 self.toast("The outline crosses itself: Backspace to take back a point, or Esc to drop it".into());
             }
             Tool::Erase if pts.len() >= 3 => self.add_erase(page, pts),
-            Tool::Snapshot if pts.len() >= 3 => self.take_snapshot(page, pts),
-            Tool::Erase | Tool::Snapshot => self.toast("An outline needs at least three points".into()),
+            Tool::Snapshot if pts.len() >= 3 => self.take_snapshot(page, pts, false),
+            Tool::Cut if pts.len() >= 3 => self.take_snapshot(page, pts, true),
+            Tool::Erase | Tool::Snapshot | Tool::Cut => self.toast("An outline needs at least three points".into()),
             _ => {}
         }
     }
@@ -6200,13 +6221,12 @@ impl App {
                     self.add_poly(page, annot::rect_pts(r), true);
                 }
             }
-            Tool::Erase | Tool::Snapshot => {
+            Tool::Erase | Tool::Snapshot | Tool::Cut => {
                 let r = Rect::from_two_pos(start, end);
                 if r.width().min(r.height()) * self.zoom >= 3.0 {
-                    if self.tool == Tool::Erase {
-                        self.add_erase(page, annot::rect_pts(r));
-                    } else {
-                        self.take_snapshot(page, annot::rect_pts(r));
+                    match self.tool {
+                        Tool::Erase => self.add_erase(page, annot::rect_pts(r)),
+                        t => self.take_snapshot(page, annot::rect_pts(r), t == Tool::Cut),
                     }
                 }
             }
@@ -6231,12 +6251,12 @@ impl App {
     /// Whether a click at `p` would close the outline being clicked out `pts`:
     /// back on its first point, for an area, polygon or polyline of three points or more.
     fn closes_on(&self, pts: &[Pos2], p: Pos2) -> bool {
-        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline | Tool::Erase | Tool::Snapshot) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
+        matches!(self.tool, Tool::Area | Tool::Polygon | Tool::Polyline | Tool::Erase | Tool::Snapshot | Tool::Cut) && pts.len() >= 3 && (pts[0] - p).length() <= HIT_PX / self.zoom
     }
 
     /// Whether the tool clicks out a polyline or polygon (rather than a measurement).
     fn outlining(&self) -> bool {
-        matches!(self.tool, Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot)
+        matches!(self.tool, Tool::Polyline | Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut)
     }
 
     /// Erases the part of page `page` inside `pts`: paper white over the sheet
@@ -6252,28 +6272,101 @@ impl App {
     }
 
     /// Asks for a picture of the part of page `page` inside `pts` (the sheet
-    /// and its flattened markups), for the clipboard.
-    fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>) {
+    /// and its flattened markups), for the clipboard; `cut`: and once it's
+    /// there, erases that part (Cut content).
+    fn take_snapshot(&mut self, page: usize, pts: Vec<Pos2>, cut: bool) {
         let Some(w) = &self.worker else { return };
         // The sheet as accepted: proposed erasures aren't part of it yet.
         let (flat, flat_key) = (self.flat_on(page, false), self.flat_key(page, false));
-        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key });
-        self.toast("Taking the snapshot…".into());
+        w.send(Req::Snapshot { generation: self.generation, page, outline: pts, scale: SNAPSHOT_DPI / 72.0, flat, flat_key, cut });
+        self.toast(if cut { "Cutting…" } else { "Taking the snapshot…" }.into());
     }
 
     /// A snapshot came back: onto the clipboard, and kept to know it when pasted.
-    fn snapshot_taken(&mut self, r: Result<(egui::ColorImage, Vec2), String>) {
+    fn snapshot_taken(&mut self, r: Result<(egui::ColorImage, Vec2), String>, cut: Option<(u64, usize, Vec<Pos2>)>) {
+        // A cut erases its area only once its own picture is safely on the
+        // clipboard, and only on the sheets it was taken from.
         match r {
             Ok((image, size)) => {
-                match self.copy_picture(&image) {
-                    Ok(()) => {
-                        self.grab = Some((image.size, size, pixel_print(image.as_raw())));
-                        self.toast("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program".into());
+                let copied = self.copy_picture(&image).map(|()| (image.size, size, pixel_print(image.as_raw())));
+                self.snapshot_copied(copied, cut);
+            }
+            Err(e) => self.toast(format!("Couldn't {}: {e}", if cut.is_some() { "cut (nothing erased)" } else { "take the snapshot" })),
+        }
+    }
+
+    /// The snapshot is on the clipboard (its size in pixels and points, and
+    /// its print), or why not; a cut's area is erased only if it is.
+    fn snapshot_copied(&mut self, copied: Result<([usize; 2], Vec2, u64), String>, cut: Option<(u64, usize, Vec<Pos2>)>) {
+        match copied {
+            Ok(grab) => {
+                self.grab = Some(grab);
+                match cut {
+                    Some((generation, page, pts)) if generation == self.generation && page < self.pages.len() => {
+                        if self.mid_edit() {
+                            // Not in the middle of something: erased once it's done.
+                            let note = Self::dropped_note(self.drop_parked_cut());
+                            self.cut_ready = Some((generation, page, pts));
+                            self.toast(format!("Cut copied · erased once you finish what you're doing{note}"));
+                        } else {
+                            let note = Self::dropped_note(self.drop_parked_cut());
+                            self.finish_cut(page, pts);
+                            self.status.push_str(note);
+                        }
                     }
-                    Err(e) => self.toast(format!("Couldn't put the snapshot on the clipboard: {e}")),
+                    Some(_) => {
+                        let note = Self::dropped_note(self.drop_parked_cut());
+                        self.toast(format!("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it{note}"));
+                    }
+                    None => {
+                        let note = Self::dropped_note(self.drop_parked_cut());
+                        self.toast(format!("Snapshot copied · Ctrl+V pastes it on a sheet, or in another program{note}"));
+                    }
                 }
             }
-            Err(e) => self.toast(format!("Couldn't take the snapshot: {e}")),
+            Err(e) => self.toast(format!("Couldn't put the {} on the clipboard: {e}", if cut.is_some() { "cut (nothing erased)" } else { "snapshot" })),
+        }
+    }
+
+    /// Whether a drag, an outline being clicked out or a note being typed is under way.
+    fn mid_edit(&self) -> bool {
+        // (Drag::Ignore is what Esc leaves: nothing under way.)
+        !matches!(self.drag, Drag::None | Drag::Pan | Drag::Ignore) || self.building.is_some() || self.editing.is_some() || self.dim_edit.is_some() || self.field_edit.is_some()
+    }
+
+    /// A newer picture is on the clipboard: a parked cut's area stays (its
+    /// own picture is gone).
+    fn drop_parked_cut(&mut self) -> bool {
+        self.cut_ready.take().is_some()
+    }
+
+    /// What to add to the next message when a parked cut was dropped.
+    fn dropped_note(dropped: bool) -> &'static str {
+        if dropped {
+            " · the cut before it stays where it was (its picture is no longer on the clipboard)"
+        } else {
+            ""
+        }
+    }
+
+    /// Erases a cut's area (its picture is on the clipboard): one undo step.
+    fn finish_cut(&mut self, page: usize, pts: Vec<Pos2>) {
+        self.add_erase(page, pts);
+        self.toast("Cut to the clipboard (markups stay) · Ctrl+V pastes it where it should go · Ctrl+Z puts it back".into());
+    }
+
+    /// A cut that came back mid-drag or mid-edit, erased once that's over
+    /// (if the sheets are still the ones it was taken from).
+    fn settle_cut(&mut self) {
+        if self.mid_edit() {
+            return;
+        }
+        if let Some((generation, page, pts)) = self.cut_ready.take() {
+            if generation == self.generation && page < self.pages.len() {
+                self.finish_cut(page, pts);
+            } else {
+                self.toast("Copied, but not erased: the document changed meanwhile · Ctrl+V pastes it".into());
+            }
         }
     }
 
@@ -7142,6 +7235,7 @@ impl App {
             Action::Area => Tool::Area,
             Action::Erase => Tool::Erase,
             Action::Snapshot => Tool::Snapshot,
+            Action::Cut => Tool::Cut,
             Action::Dimension => Tool::Dimension,
             Action::Breakline => Tool::Breakline,
             _ => return None,
@@ -7869,7 +7963,7 @@ impl App {
                         paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
                     }
                     if let Some(kind) = preview {
-                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
+                        let color = if matches!(self.tool, Tool::Calibrate | Tool::ScaleRegion | Tool::Erase | Tool::Snapshot | Tool::Cut) { [0, 150, 255] } else { self.color() };
                         let mut a = self.sketch(i, color, kind);
                         measure::relabel(std::slice::from_mut(&mut a), &self.scales, self.prefs.units);
                         paint_prims(&pp, self.page_to_screen(i, Pos2::ZERO), self.zoom, &a.prims(), k, 0.7, &self.textures);
@@ -7938,7 +8032,7 @@ impl App {
                     }
                 }
                 let calibrating = self.tool == Tool::Calibrate;
-                let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot) { [0, 150, 255] } else { self.color() };
+                let color = if calibrating || matches!(self.tool, Tool::Erase | Tool::Snapshot | Tool::Cut) { [0, 150, 255] } else { self.color() };
                 // A break line: drawn to the pointer, then the part it would hide, washed over.
                 let broken = (self.tool == Tool::Breakline && pts.len() == 3).then(|| annot::breakline(pts[0], pts[1], pts[2], self.pages[i])).flatten();
                 if self.tool == Tool::Breakline {
@@ -8105,7 +8199,7 @@ impl App {
             Tool::Area => Kind::Measure { pts: annot::rect_pts(rect), area: true, name: String::new(), value: String::new(), typed: None, size },
             Tool::Calibrate | Tool::Breakline => Kind::Line { a: start, b: cur },
             Tool::Polyline => Kind::Poly { pts: vec![start, cur], closed: false },
-            Tool::Polygon | Tool::Erase | Tool::Snapshot => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
+            Tool::Polygon | Tool::Erase | Tool::Snapshot | Tool::Cut => Kind::Poly { pts: annot::rect_pts(rect), closed: true },
             Tool::ScaleRegion => Kind::Rect { rect },
             Tool::Select | Tool::Pen => return None,
         })
@@ -8359,6 +8453,7 @@ impl App {
                 Tool::ScaleRegion => "Scale region",
                 Tool::Erase => "Erase",
                 Tool::Snapshot => "Snapshot",
+                Tool::Cut => "Cut content",
                 t => TOOLS.iter().find(|(x, ..)| *x == t).map_or("Select", |(_, label, _)| *label),
             };
             ui.menu_button(format!("{label} ⏷"), |ui| {
@@ -8379,6 +8474,10 @@ impl App {
                 }
                 if ui.selectable_label(self.tool == Tool::Snapshot, "Snapshot   (Shift+S)").on_hover_text("Copy part of the sheet (with its flattened markups) to the clipboard as a picture: drag a box, or click out an outline. Ctrl+V pastes it").clicked() {
                     self.set_tool(Tool::Snapshot);
+                    ui.close();
+                }
+                if ui.selectable_label(self.tool == Tool::Cut, "Cut content   (Shift+X)").on_hover_text("Move part of the sheet: it goes to the clipboard as a picture and is erased here; Ctrl+V pastes it where it should go").clicked() {
+                    self.set_tool(Tool::Cut);
                     ui.close();
                 }
                 ui.separator();
@@ -8837,6 +8936,7 @@ impl App {
             Tool::Area => "Click the corners · close on the first or double-click · drag: a rectangle",
             Tool::Erase => "Erase: drag a box, or click out an outline · erases the sheet and its flattened markups",
             Tool::Snapshot => "Snapshot: drag a box, or click out an outline · copies it to the clipboard",
+            Tool::Cut => "Cut content: drag a box, or click out an outline · copies it to the clipboard and erases it here; Ctrl+V pastes it",
             Tool::Calibrate => "Calibrate: draw a line along a dimension you know",
             Tool::ScaleRegion => "Drag a box round the detail that has its own scale",
         })
@@ -10410,6 +10510,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.poll_worker(&ctx);
+        self.settle_cut();
         self.poll_dialog();
         self.poll_patterns();
         self.poll_cli();
@@ -13797,6 +13898,61 @@ mod tests {
     }
 
     #[test]
+    fn cut_content_erases_only_once_its_picture_is_on_the_clipboard() {
+        let mut app = with_pages(app(), &[vec2(600.0, 800.0), vec2(600.0, 800.0)]);
+        let pts = annot::rect_pts(Rect::from_min_max(pos2(100.0, 100.0), pos2(200.0, 150.0)));
+        let erasures = |app: &App| app.annots.iter().filter(|a| a.style.erase).count();
+        let grab = ([10, 5], vec2(100.0, 50.0), 7);
+        // The clipboard refused: nothing erased.
+        app.snapshot_copied(Err("busy".into()), Some((app.generation, 1, pts.clone())));
+        assert_eq!(erasures(&app), 0);
+        // The picture couldn't be taken: nothing erased.
+        app.snapshot_taken(Err("the document changed; take it again".into()), Some((app.generation, 1, pts.clone())));
+        assert_eq!(erasures(&app), 0);
+        // Taken from sheets since rearranged: copied, not erased.
+        app.snapshot_copied(Ok(grab), Some((app.generation + 1, 1, pts.clone())));
+        assert_eq!(erasures(&app), 0);
+        // Back mid-drag: erased once the drag is over, not under it.
+        app.drag = Drag::Create { page: 0, start: pos2(1.0, 1.0), cur: pos2(2.0, 2.0) };
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        app.settle_cut();
+        assert_eq!(erasures(&app), 0);
+        app.drag = Drag::None;
+        app.settle_cut();
+        assert_eq!(erasures(&app), 1);
+        app.undo();
+        // Esc leaves nothing under way: a cut after it is erased straight away.
+        app.escape();
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        assert_eq!(erasures(&app), 1);
+        app.undo();
+        // A newer picture on the clipboard while one is parked: that one stays.
+        app.drag = Drag::Create { page: 0, start: pos2(1.0, 1.0), cur: pos2(2.0, 2.0) };
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        app.snapshot_copied(Ok(grab), None);
+        assert!(app.status.contains("the cut before it stays"), "{}", app.status);
+        app.drag = Drag::None;
+        app.settle_cut();
+        assert_eq!(erasures(&app), 0);
+        app.undo();
+        assert_eq!(erasures(&app), 0);
+        // On the clipboard: that area of that page erased, as one undo step, and known when pasted.
+        app.snapshot_copied(Ok(grab), Some((app.generation, 1, pts.clone())));
+        let e = app.annots.iter().find(|a| a.style.erase).unwrap();
+        assert_eq!((e.page, e.style.flat), (1, true));
+        assert_eq!(e.kind, Kind::Poly { pts: pts.clone(), closed: true });
+        assert_eq!(app.grab, Some(grab));
+        app.undo();
+        assert_eq!(erasures(&app), 0);
+        // A plain snapshot erases nothing.
+        app.snapshot_copied(Ok(grab), None);
+        assert_eq!(erasures(&app), 0);
+        // Shift+X takes up the tool.
+        app.set_tool(Tool::Cut);
+        assert!(app.action_on(Action::Cut));
+    }
+
+    #[test]
     fn rotate_pages_turns_a_range_or_its_odd_or_even_pages() {
         let sizes = [vec2(600.0, 800.0); 6];
         let mut app = with_pages(app(), &sizes);
@@ -13864,7 +14020,7 @@ mod tests {
         assert!(app.rotate_win.is_none(), "its page numbers would name other sheets now");
         // Typing replaces what was filled in.
         app.ask_rotate(&[0, 1]);
-        let mut window = |app: &mut App, events: Vec<egui::Event>| {
+        let window = |app: &mut App, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
             ctx.run_ui(input, |ui| {
                 app.shortcuts(ui.ctx());

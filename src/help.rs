@@ -56,7 +56,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["A", "L", "P"], "Arrow / line / pen"),
             row(&["N", "Shift+N"], "Polyline / polygon: click the corners, then double-click or Enter. Click the first point again to close it"),
             row(&["Shift+L"], "Break line: drag across the drawing, then click on the side to hide. The sheet past it is erased, and goes with the line"),
-            row(&["Shift+E", "Shift+S"], "Erase part of the sheet / snapshot it to the clipboard: drag a box, or click out an outline"),
+            row(&["Shift+E", "Shift+S", "Shift+X"], "Erase part of the sheet / snapshot it to the clipboard / cut it to paste elsewhere: drag a box, or click out an outline"),
             row(&["Shift+I"], "Insert a photo or sketch (PNG or JPEG). One dropped on a sheet is placed there"),
             row(&["I"], "Stamps: seals and signatures you've imported"),
             row(&["Q"], "Match format: select a markup, press Q, then click or box other markups to give them its look"),
