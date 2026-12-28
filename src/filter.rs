@@ -96,14 +96,18 @@ fn page_range(v: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Splits at spaces, keeping "quoted words" (or key:"quoted words") together.
+/// Splits at spaces, keeping "quoted words" (or key:"quoted words") together. A
+/// quote opens only at a word's start or after its key, and only with one to close
+/// it; any other stays as it is (an inch mark: `4"`).
 fn split(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
-    for c in text.chars() {
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
         match c {
-            '"' => quoted = !quoted,
+            '"' if quoted => quoted = false,
+            '"' if (cur.is_empty() || cur.ends_with(':')) && chars[i + 1..].contains(&'"') => quoted = true,
             c if c.is_whitespace() && !quoted => {
                 if !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
@@ -121,7 +125,8 @@ fn split(text: &str) -> Vec<String> {
 /// How the markup list is sorted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sort {
-    /// By page, top to bottom (under a heading for each page).
+    /// By page, top to bottom (under a heading for each page). (Also what an
+    /// unknown sort, from a later version, is read as.)
     #[default]
     Page,
     Type,
@@ -129,6 +134,12 @@ pub enum Sort {
     Author,
     /// Latest change first.
     Date,
+}
+
+/// Reads a sort as saved in prefs (one from a later version: by page).
+pub fn lenient_sort<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Sort, D::Error> {
+    let name = String::deserialize(d)?;
+    Ok(Sort::ALL.into_iter().find(|s| format!("{s:?}") == name).unwrap_or_default())
 }
 
 impl Sort {
@@ -158,10 +169,6 @@ pub struct Columns {
 }
 
 impl Columns {
-    pub fn any(self) -> bool {
-        self != Columns::default()
-    }
-
     /// Each one's name and switch, for the menu.
     pub fn each(&mut self) -> [(&'static str, &mut bool); 6] {
         [("Page", &mut self.page), ("Type", &mut self.kind), ("Subject", &mut self.subject), ("Author", &mut self.author), ("Date", &mut self.date), ("Locked", &mut self.lock)]
@@ -205,5 +212,16 @@ mod tests {
         // Not a term it knows: a word.
         assert!(f("page:x").matches(&sean, "see page:x") && !f("page:x").matches(&sean, ""));
         assert!(f("-").matches(&sean, "a - b") && !f("-").matches(&sean, ""));
+        // Inch marks are inch marks.
+        assert!(f("4\" lap").matches(&sean, "4\" lap at the sill") && !f("4\"").matches(&sean, "4 lap"));
+        assert!(f("author:\"sean smith\"").matches(&sean, ""));
+        // A sort from a later version reads as by page.
+        #[derive(Deserialize)]
+        struct P {
+            #[serde(deserialize_with = "lenient_sort")]
+            s: Sort,
+        }
+        assert_eq!(serde_json::from_str::<P>(r#"{"s":"Sheet"}"#).unwrap().s, Sort::Page);
+        assert_eq!(serde_json::from_str::<P>(r#"{"s":"Date"}"#).unwrap().s, Sort::Date);
     }
 }

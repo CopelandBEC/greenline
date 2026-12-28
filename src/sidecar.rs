@@ -126,6 +126,7 @@ pub struct Prefs {
     /// The properties popover kept open as a pane at the side.
     pub props_pinned: bool,
     /// How the markup list is sorted, and the details its rows show.
+    #[serde(deserialize_with = "crate::filter::lenient_sort")]
     pub list_sort: crate::filter::Sort,
     pub list_cols: crate::filter::Columns,
     /// The wheel zooms, and scrolls with Ctrl (as in Revu); off: the other way round.
