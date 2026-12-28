@@ -115,7 +115,7 @@ pub fn builtin_hatches() -> Vec<Hatch> {
 fn attrs(e: &quick_xml::events::BytesStart) -> Vec<(String, String)> {
     e.attributes()
         .flatten()
-        .map(|a| (String::from_utf8_lossy(a.key.as_ref()).into_owned(), a.normalized_value(quick_xml::XmlVersion::default()).map(|v| v.into_owned()).unwrap_or_default()))
+        .map(|a| (a.key.as_ref().to_string(), a.normalized_value(quick_xml::XmlVersion::default()).map(|v| v.into_owned()).unwrap_or_default()))
         .collect()
 }
 
@@ -140,7 +140,7 @@ pub fn parse_blx(xml: &str) -> anyhow::Result<Vec<LineType>> {
         let (e, empty) = match &ev {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
-            Event::End(e) if e.name().as_ref() == b"Component" => {
+            Event::End(e) if e.name().as_ref() == "Component" => {
                 curve.clear();
                 continue;
             }
@@ -149,18 +149,18 @@ pub fn parse_blx(xml: &str) -> anyhow::Result<Vec<LineType>> {
         };
         let a = attrs(e);
         match e.name().as_ref() {
-            b"BluebeamRevuLineStyleSet" => seen_root = true,
-            b"LineStyle" => out.push(LineType {
+            "BluebeamRevuLineStyleSet" => seen_root = true,
+            "LineStyle" => out.push(LineType {
                 name: get(&a, "Name").unwrap_or("Line type").trim().to_string(),
                 scale_with_width: get(&a, "ScaleWithLineWidth").is_some_and(|v| v.eq_ignore_ascii_case("true")),
                 lines: Vec::new(),
             }),
-            b"Line" => {
+            "Line" => {
                 if let Some(lt) = out.last_mut() {
                     lt.lines.push(LinePattern { offset: num(&a, "Offset"), comps: Vec::new() });
                 }
             }
-            b"Component" => {
+            "Component" => {
                 let Some(line) = out.last_mut().and_then(|lt| lt.lines.last_mut()) else { continue };
                 let comp = match get(&a, "Type").unwrap_or("") {
                     "Dash" => Comp::Dash(num(&a, "Width").max(0.0)),
@@ -177,7 +177,7 @@ pub fn parse_blx(xml: &str) -> anyhow::Result<Vec<LineType>> {
                 curve.clear();
                 let _ = empty;
             }
-            b"Point" => {
+            "Point" => {
                 let Some(Comp::Symbol { paths, .. }) = out.last_mut().and_then(|lt| lt.lines.last_mut()).and_then(|l| l.comps.last_mut()) else { continue };
                 let p = pos2(num(&a, "X"), num(&a, "Y"));
                 match get(&a, "Type").unwrap_or("") {
@@ -241,8 +241,8 @@ pub fn parse_bhx(xml: &str) -> anyhow::Result<Vec<Hatch>> {
             Event::Start(e) | Event::Empty(e) => {
                 let a = attrs(&e);
                 match e.name().as_ref() {
-                    b"BluebeamRevuHatchSet" => seen_root = true,
-                    b"Hatch" => raw.push(Raw {
+                    "BluebeamRevuHatchSet" => seen_root = true,
+                    "Hatch" => raw.push(Raw {
                         name: get(&a, "Name").unwrap_or("Hatch").trim().to_string(),
                         sx: 1.0,
                         sy: 1.0,
@@ -251,7 +251,7 @@ pub fn parse_bhx(xml: &str) -> anyhow::Result<Vec<Hatch>> {
                         lines: Vec::new(),
                         dots: Vec::new(),
                     }),
-                    b"Element" => {
+                    "Element" => {
                         let Some(h) = raw.last_mut() else { continue };
                         // Bluebeam's tile has y up; ours has y down.
                         match get(&a, "Type").unwrap_or("") {
@@ -260,12 +260,12 @@ pub fn parse_bhx(xml: &str) -> anyhow::Result<Vec<Hatch>> {
                             _ => {}
                         }
                     }
-                    name => field = Some(String::from_utf8_lossy(name).into_owned()),
+                    name => field = Some(name.to_string()),
                 }
             }
             Event::Text(t) => {
                 let (Some(f), Some(h)) = (field.as_deref(), raw.last_mut()) else { continue };
-                let v = t.decode().map(|s| s.trim().to_string()).unwrap_or_default();
+                let v = t.xml_content(quick_xml::XmlVersion::default()).trim().to_string();
                 let n = v.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0);
                 match f {
                     "ScaleX" => h.sx = n.unwrap_or(1.0),
