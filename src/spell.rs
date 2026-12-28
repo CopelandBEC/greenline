@@ -33,6 +33,40 @@ pub fn dict() -> Option<Arc<Dict>> {
 
 static STATE: OnceLock<RwLock<Option<Arc<Dict>>>> = OnceLock::new();
 
+/// The team folder's words (`team::words`), taken in with one's own.
+static TEAM: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Takes the team folder's words in place of those taken before (a moment's work, on a thread).
+pub fn set_team_words(words: Vec<String>) {
+    if TEAM.read().is_ok_and(|w| *w == words) {
+        return;
+    }
+    if let Ok(mut w) = TEAM.write() {
+        *w = words;
+    }
+    // Made again if it's been made (else `warm` takes them in).
+    if STATE.get().is_some() {
+        std::thread::Builder::new()
+            .name("spell".into())
+            .spawn(|| {
+                let d = Dict::new(&all_words());
+                if let Some(s) = STATE.get() {
+                    if let Ok(mut w) = s.write() {
+                        *w = Some(Arc::new(d));
+                    }
+                }
+            })
+            .ok();
+    }
+}
+
+/// One's own words and the team's.
+fn all_words() -> Vec<String> {
+    let mut words = own_words();
+    words.extend(TEAM.read().map(|w| w.clone()).unwrap_or_default());
+    words
+}
+
 /// Starts reading the dictionary on its own thread (a moment's work), once.
 pub fn warm() {
     let mut first = false;
@@ -44,7 +78,7 @@ pub fn warm() {
         std::thread::Builder::new()
             .name("spell".into())
             .spawn(|| {
-                let d = Dict::new(&own_words());
+                let d = Dict::new(&all_words());
                 if let Some(s) = STATE.get() {
                     if let Ok(mut w) = s.write() {
                         *w = Some(Arc::new(d));

@@ -337,11 +337,11 @@ impl Library {
         lib
     }
 
-    /// Built-ins, the user's own library, then the shared folder (if set).
-    pub fn load(shared: Option<&Path>) -> Self {
+    /// Built-ins, the user's own library, then the shared folders (`team::pattern_dirs`).
+    pub fn load(shared: &[PathBuf]) -> Self {
         let mut lib = Self::builtins();
         let mut dirs = vec![(own_dir(), "")];
-        dirs.extend(shared.map(|p| (p.to_path_buf(), " (shared)")));
+        dirs.extend(shared.iter().map(|p| (p.clone(), " (shared)")));
         for (dir, tag) in dirs {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();

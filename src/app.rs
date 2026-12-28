@@ -43,6 +43,14 @@ const SCROLL_ACCEL_MAX: f64 = 8.0;
 /// A pause longer than this (or reversing direction) resets acceleration.
 const SCROLL_STREAK_GAP: f64 = 0.25;
 
+/// The team folder as read in the background (`App::reload_team`).
+struct TeamLoad {
+    stamps: Vec<stamps::Entry>,
+    problems: Vec<String>,
+    words: Vec<String>,
+    summary: String,
+}
+
 /// A file dialog to show. Dialogs run on their own thread so the window keeps
 /// answering the compositor (Wayland flags a blocked one as not responding).
 enum Pick {
@@ -56,14 +64,12 @@ enum Pick {
     NewDoc(Vec2, usize),
     /// Where to save a new document copied from this template.
     NewFrom(PathBuf),
-    /// The shared templates folder.
-    TemplateDir,
+    /// The team folder (`team`).
+    TeamDir,
     /// A PDF to keep as a template of one's own.
     AddTemplate,
     /// A photo or sketch to place as a markup.
     Picture,
-    /// The shared pattern library folder.
-    PatternDir,
     /// A PDF to insert pages from.
     InsertPages(Anchor),
     /// Save-as for these pages of this source PDF, on their own: their
@@ -783,6 +789,12 @@ pub struct App {
     patterns: patterns::Library,
     /// The library being read in the background.
     patterns_rx: Option<mpsc::Receiver<patterns::Library>>,
+    /// The team folder's stamps (`team`), listed under Team; not saved in one's own library.
+    team_stamps: Vec<stamps::Entry>,
+    /// The team folder being read in the background.
+    team_rx: Option<mpsc::Receiver<TeamLoad>>,
+    /// What the team folder had when last read, for Settings.
+    team_summary: String,
     /// The image decoder thread's queue (started when first needed).
     decoder: Option<mpsc::Sender<String>>,
     /// Images decoded for textures, by stored name.
@@ -960,7 +972,7 @@ impl App {
         app.saver = sidecar::Saver::spawn(move || ctx.request_repaint());
         app.repaint = Some(cc.egui_ctx.clone());
         app.library = stamps::Library::load();
-        app.reload_patterns();
+        app.reload_team();
         if let Some(p) = path {
             app.open(p);
         }
@@ -1061,6 +1073,9 @@ impl App {
             typing: None,
             patterns: patterns::Library::builtins(),
             patterns_rx: None,
+            team_stamps: Vec::new(),
+            team_rx: None,
+            team_summary: String::new(),
             decoder: None,
             decoding: mpsc::channel(),
             repaint: None,
@@ -2119,7 +2134,7 @@ impl App {
                     None => d,
                 }
             }
-            Pick::PatternDir | Pick::TemplateDir => d,
+            Pick::TeamDir => d,
             Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
             Pick::Extract(src, pages, _) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name(extract_name(src, pages).file_name().unwrap().to_string_lossy());
@@ -2138,7 +2153,7 @@ impl App {
                 Pick::Images(_) | Pick::Patterns => d.pick_files().unwrap_or_default(),
                 Pick::Picture => d.pick_file().into_iter().collect(),
                 Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
-                Pick::PatternDir | Pick::TemplateDir => d.pick_folder().into_iter().collect(),
+                Pick::TeamDir => d.pick_folder().into_iter().collect(),
                 Pick::InsertPages(_) => d.pick_file().into_iter().collect(),
                 Pick::AddTemplate => d.pick_files().unwrap_or_default(),
             };
@@ -2209,10 +2224,11 @@ impl App {
                     self.create_from(path, real, &template);
                 }
             }
-            Pick::TemplateDir => {
+            Pick::TeamDir => {
                 if let Some(dir) = paths.into_iter().next() {
-                    self.prefs.template_dir = Some(dir);
+                    self.prefs.team_dir = Some(dir);
                     self.prefs_dirty = true;
+                    self.reload_team();
                 }
             }
             Pick::AddTemplate => {
@@ -2244,13 +2260,6 @@ impl App {
             Pick::Picture => {
                 if let Some(p) = paths.into_iter().next() {
                     self.place_picture(&p, None);
-                }
-            }
-            Pick::PatternDir => {
-                if let Some(dir) = paths.into_iter().next() {
-                    self.prefs.pattern_dir = Some(dir);
-                    self.prefs_dirty = true;
-                    self.reload_patterns();
                 }
             }
             Pick::InsertPages(anchor) => {
@@ -2370,15 +2379,54 @@ impl App {
     /// be on a slow network drive); the pickers show it when it's in.
     fn reload_patterns(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let dir = self.prefs.pattern_dir.clone();
+        let dirs = crate::team::pattern_dirs(self.prefs.team_dir.as_deref(), self.prefs.pattern_dir.as_deref());
         let ctx = self.repaint.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(patterns::Library::load(dir.as_deref()));
+            let _ = tx.send(patterns::Library::load(&dirs));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         });
         self.patterns_rx = Some(rx);
+    }
+
+    /// Reads the team folder again (`team`): its patterns, stamps and words, on
+    /// threads of their own (it may be on a slow network drive).
+    fn reload_team(&mut self) {
+        self.reload_patterns();
+        let (tx, rx) = mpsc::channel();
+        let dir = self.prefs.team_dir.clone();
+        let ctx = self.repaint.clone();
+        std::thread::spawn(move || {
+            let words = crate::team::words(dir.as_deref());
+            let (stamps, problems) = stamps::team_entries(&crate::team::stamp_files(dir.as_deref()));
+            let summary = dir.as_deref().map(crate::team::summary).unwrap_or_default();
+            let _ = tx.send(TeamLoad { stamps, problems, words, summary });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.team_rx = Some(rx);
+    }
+
+    /// The team folder read by `reload_team`, once it's in.
+    fn poll_team(&mut self) {
+        let Some(t) = self.team_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.team_rx = None;
+        // Widths placed at this session stay.
+        let widths: HashMap<String, f32> = self.team_stamps.iter().map(|e| (e.image.clone(), e.width)).collect();
+        self.team_stamps = t.stamps;
+        for e in &mut self.team_stamps {
+            if let Some(&w) = widths.get(&e.image) {
+                e.width = w;
+            }
+        }
+        crate::spell::set_team_words(t.words);
+        self.team_summary = t.summary;
+        if let Some(p) = t.problems.first() {
+            let more = t.problems.len() - 1;
+            self.toast(format!("Couldn't read the team stamp {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
+        }
     }
 
     /// A pattern library read by `reload_patterns`, once it's in.
@@ -3309,7 +3357,8 @@ impl App {
 
     /// The New document window: page size, orientation and count, then where to save it.
     fn new_doc_window(&mut self, ctx: &egui::Context) {
-        let dirs: Vec<PathBuf> = self.prefs.template_dir.iter().cloned().chain([crate::templates::own_dir()]).collect();
+        let mut dirs = crate::team::template_dirs(self.prefs.team_dir.as_deref(), self.prefs.template_dir.as_deref());
+        dirs.push(crate::templates::own_dir());
         let Some(nd) = &mut self.new_doc else { return };
         if nd.from_template && nd.scanned.as_ref() != Some(&dirs) {
             nd.templates = crate::templates::list(&dirs);
@@ -3349,7 +3398,7 @@ impl App {
                     });
                 }
                 ui.horizontal(|ui| {
-                    choose_dir = ui.button("Templates folder…").on_hover_text("A folder of PDFs to start from, such as the firm's shared templates (also in Help (F1) ▸ Settings)").clicked();
+                    choose_dir = ui.button("Team folder…").on_hover_text("The firm's shared folder: its Templates folder's PDFs show here (also in Help (F1) ▸ Settings)").clicked();
                     add = ui.button("Add a PDF…").on_hover_text("Keep a PDF of your own as a template").clicked();
                 });
                 ui.add_space(4.0);
@@ -3401,7 +3450,7 @@ impl App {
         } else if !open || cancel {
             self.new_doc = None;
         } else if choose_dir {
-            self.ask = Some(Pick::TemplateDir);
+            self.ask = Some(Pick::TeamDir);
         } else if add {
             self.ask = Some(Pick::AddTemplate);
         }
@@ -7881,6 +7930,9 @@ impl App {
         for e in self.library.entries.iter_mut().filter(|e| e.image == image) {
             e.width = width;
         }
+        for e in self.team_stamps.iter_mut().filter(|e| e.image == image) {
+            e.width = width;
+        }
         if let Err(e) = self.library.save() {
             self.toast(format!("Could not save the stamp library: {e}"));
         }
@@ -8556,6 +8608,7 @@ impl App {
             .iter()
             .filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image) } else { None })
             .chain(self.library.entries.iter().map(|e| &e.image))
+            .chain(self.team_stamps.iter().map(|e| &e.image))
             // The image being placed, so its preview shows it.
             .chain(match &self.placing {
                 Some(Place::Image { image, .. }) => Some(image),
@@ -10822,13 +10875,21 @@ impl App {
                     });
                 });
                 let rows: Vec<usize> = (0..self.library.entries.len()).filter(|&i| self.library.entries[i].kind == kind).collect();
-                if rows.is_empty() {
+                if rows.is_empty() && (kind == stamps::Use::Signature || self.team_stamps.is_empty()) {
                     ui.weak(if kind == stamps::Use::Stamp { "Add a scan of each state's seal." } else { "Add a scan of your signature." });
                 }
                 for i in rows {
-                    if self.library_row(ui, i) {
+                    if self.library_row(ui, self.library.entries[i].clone(), Some(i)) {
                         remove = Some(i);
                     }
+                }
+                ui.add_space(10.0);
+            }
+            // The team folder's seals, as they are there (renamed or removed there).
+            if !self.team_stamps.is_empty() {
+                ui.strong("Team").on_hover_text(self.prefs.team_dir.as_ref().map(|d| d.join(crate::team::STAMPS).display().to_string()).unwrap_or_default());
+                for e in self.team_stamps.clone() {
+                    self.library_row(ui, e, None);
                 }
                 ui.add_space(10.0);
             }
@@ -10868,10 +10929,9 @@ impl App {
         });
     }
 
-    /// One library image: click to place, right-click to rename or remove.
-    /// Returns true when removal was asked for.
-    fn library_row(&mut self, ui: &mut Ui, i: usize) -> bool {
-        let e = self.library.entries[i].clone();
+    /// One library image: click to place, right-click to rename or remove
+    /// one's own (`own`: its place in the library). Returns true when removal was asked for.
+    fn library_row(&mut self, ui: &mut Ui, e: stamps::Entry, own: Option<usize>) -> bool {
         let width = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
         let active = matches!(&self.placing, Some(Place::Image { image, .. }) if *image == e.image);
@@ -10887,7 +10947,7 @@ impl App {
             ui.painter().image(t.id(), Rect::from_center_size(inner.center(), size), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
         }
         let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
-        if let Some((_, buf)) = self.renaming.as_mut().filter(|(r, _)| *r == i) {
+        if let Some((i, (_, buf))) = own.zip(self.renaming.as_mut()).filter(|(i, (r, _))| r == i) {
             let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf));
             if edit.lost_focus() {
                 let name = buf.trim().to_string();
@@ -10906,7 +10966,11 @@ impl App {
             let galley = ui.painter().layout(e.name.clone(), FontId::proportional(13.0), color, name_rect.width());
             ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
         }
-        let resp = resp.on_hover_text("Click, then click on the sheet to place it (or drag to size it). Right-click to rename or remove.");
+        let resp = resp.on_hover_text(if own.is_some() {
+            "Click, then click on the sheet to place it (or drag to size it). Right-click to rename or remove."
+        } else {
+            "Click, then click on the sheet to place it (or drag to size it). From the team folder."
+        });
         if resp.clicked() {
             if self.pages.is_empty() {
                 self.toast("Open a PDF first".into());
@@ -10915,6 +10979,7 @@ impl App {
             }
         }
         let mut remove = false;
+        let Some(i) = own else { return false };
         resp.context_menu(|ui| {
             if ui.button("Rename").clicked() {
                 self.renaming = Some((i, e.name.clone()));
@@ -11324,50 +11389,58 @@ impl App {
             crate::spell::warm();
         }
 
-        group(ui, "Line types and hatches");
+        group(ui, "Team folder");
+        ui.weak("One shared folder for the firm, on a synced drive: its Patterns (.blx, .bhx), Templates (PDFs), Stamps (PNG, JPEG) and words.txt (spelling) show for everyone pointed at it.");
         ui.horizontal(|ui| {
-            ui.label("Shared library folder:");
-            match &self.prefs.pattern_dir {
+            ui.label("Team folder:");
+            match &self.prefs.team_dir {
                 Some(d) => ui.monospace(d.display().to_string()),
                 None => ui.weak("none"),
             };
         });
         ui.horizontal(|ui| {
-            if ui.button("Choose…").on_hover_text("A folder of Bluebeam line type (.blx) and hatch (.bhx) files, such as your firm's shared standards").clicked() {
-                self.ask = Some(Pick::PatternDir);
+            if ui.button("Choose…").on_hover_text("The firm's shared folder, such as a synced Google Drive or SharePoint folder").clicked() {
+                self.ask = Some(Pick::TeamDir);
             }
-            if self.prefs.pattern_dir.is_some() && ui.button("Clear").clicked() {
-                self.prefs.pattern_dir = None;
+            if self.prefs.team_dir.is_some() && ui.button("Clear").clicked() {
+                self.prefs.team_dir = None;
                 self.prefs_dirty = true;
-                self.reload_patterns();
+                self.reload_team();
             }
-            if ui.button("Reload").on_hover_text("Read the library again after its files change").clicked() {
-                self.reload_patterns();
+            if ui.button("Reload").on_hover_text("Read it again after its files change").clicked() {
+                self.reload_team();
             }
         });
+        if self.prefs.team_dir.is_some() {
+            if self.team_rx.is_some() {
+                ui.weak("Reading…");
+            } else {
+                ui.weak(&self.team_summary);
+            }
+        }
+        // Folders chosen one by one before there was a team folder: still read, until cleared.
+        let mut cleared = false;
+        for (what, dir) in [("Line types and hatches also from", &mut self.prefs.pattern_dir), ("Templates also from", &mut self.prefs.template_dir)] {
+            if let Some(d) = dir.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(what);
+                    ui.monospace(d.display().to_string());
+                    if ui.small_button("Clear").clicked() {
+                        *dir = None;
+                        cleared = true;
+                    }
+                });
+            }
+        }
+        if cleared {
+            self.prefs_dirty = true;
+            self.reload_patterns();
+        }
         let (nl, nh) = (self.patterns.line_types.len(), self.patterns.hatches.len());
         ui.weak(format!("{nl} line types and {nh} hatches. Your own imports are kept in {}.", patterns::own_dir().display()));
         for p in self.patterns.problems.iter().take(3) {
             ui.colored_label(ui.visuals().warn_fg_color, format!("Couldn't read {p}"));
         }
-
-        group(ui, "Templates");
-        ui.horizontal(|ui| {
-            ui.label("Templates folder:");
-            match &self.prefs.template_dir {
-                Some(d) => ui.monospace(d.display().to_string()),
-                None => ui.weak("none"),
-            };
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Choose…").on_hover_text("A folder of PDFs a new document can start from (New ▸ From a template), such as the firm's shared sketch pads").clicked() {
-                self.ask = Some(Pick::TemplateDir);
-            }
-            if self.prefs.template_dir.is_some() && ui.button("Clear").clicked() {
-                self.prefs.template_dir = None;
-                self.prefs_dirty = true;
-            }
-        });
 
         group(ui, "Where your work is kept");
         ui.weak(format!("Markups save as you go to {}. The original PDF is never changed.", sidecar::dir().display()));
@@ -11389,6 +11462,7 @@ impl eframe::App for App {
         self.settle_cut();
         self.poll_dialog();
         self.poll_patterns();
+        self.poll_team();
         self.poll_cli();
         while let Ok((stored, target, generation, exact)) = self.pictures.1.try_recv() {
             self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
