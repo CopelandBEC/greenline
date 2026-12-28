@@ -246,35 +246,40 @@ pub fn carries(doc: &PdfDocument) -> bool {
 /// Takes the annotations standing for markups `doc` carries off its pages (only in
 /// the document as opened: the file is left as it is). Nothing to do, and
 /// quick, for a document that carries none.
-pub fn strip(doc: &PdfDocument, bytes: Option<&[u8]>) -> anyhow::Result<()> {
-    strip_where(doc, &|_| true, bytes)
+pub fn strip(doc: &PdfDocument, theirs: &Theirs<'_>) -> anyhow::Result<()> {
+    strip_where(doc, &|_| true, Some(theirs))
+}
+
+/// What replies to its markups a document carrying them has (`native::Written::reply_names`),
+/// read once from the file's bytes, for each time it's read.
+pub type Theirs<'a> = dyn Fn(&str) -> std::sync::Arc<HashMap<String, String>> + 'a;
+
+/// The replies to markups `bytes` has, named by those of `token`.
+pub fn replies_in(bytes: &[u8], token: &str) -> HashMap<String, String> {
+    crate::native::Written::read(bytes, &format!("{NAME}{token}:")).map(|w| w.reply_names()).unwrap_or_default()
 }
 
 /// `strip`, on the pages (by index) `only` says. Replies to its markups'
 /// annotations go too: those written for them, and those added elsewhere
 /// (Revu's: read from `bytes`, the file `doc` was read from, else saved from it),
 /// as they're the markups' threads now.
-fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool, bytes: Option<&[u8]>) -> anyhow::Result<()> {
+fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool, theirs: Option<&Theirs<'_>>) -> anyhow::Result<()> {
     if !carries(doc) {
         return Ok(());
     }
     let Some(c) = parse(doc) else { return Ok(()) };
-    let theirs: std::collections::HashSet<String> = if c.replies && c.parts {
-        let saved;
-        let bytes = match bytes {
-            Some(b) => b,
-            None => {
-                saved = doc.save_to_bytes().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                &saved
-            }
-        };
-        crate::native::Written::read(bytes, &format!("{NAME}{}:", c.token)).map(|w| w.reply_names()).unwrap_or_default()
+    let theirs = if c.parts {
+        match theirs {
+            Some(t) => t(&c.token),
+            None => std::sync::Arc::new(replies_in(&doc.save_to_bytes().map_err(|e| anyhow::anyhow!("{e:?}"))?, &c.token)),
+        }
     } else {
         Default::default()
     };
+    let markup = |n: &str| index_of(&c.token, n).map(|(k, _)| k);
     let ours = |n: &str| {
-        let k = index_of(&c.token, n).map(|(k, _)| k).or_else(|| reply_of(&c.token, n));
-        k.and_then(|k| c.annots.get(k)).is_some_and(usable) || theirs.contains(n)
+        let k = markup(n).or_else(|| reply_of(&c.token, n)).or_else(|| theirs.get(n).and_then(|m| markup(m)));
+        k.and_then(|k| c.annots.get(k)).is_some_and(usable)
     };
     for (_, mut page) in doc.pages().iter().enumerate().filter(|(i, _)| only(*i)) {
         let ours: Vec<PdfPageAnnotationIndex> = page
@@ -436,13 +441,18 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             if let Some(d) = written.as_ref().and_then(|w| w.get(*pi, &name(&c.token, k), nth)) {
                 b.style.locked = d.get(b"F").ok().and_then(|f| f.as_i64().ok()).is_some_and(|f| f & 128 != 0);
             }
-            // Its thread as the file has it now: replies taken back or edited there, and new ones.
-            if let Some(w) = written.as_ref().filter(|_| c.replies) {
-                b.info.replies = crate::native::thread_back(&a.info.replies, &w.replies_to(*pi, &name(&c.token, k), nth), &name(&c.token, k));
+            // Its thread as the file has it now: replies taken back or edited there, and new ones
+            // (from an export that didn't write its replies, those it carries, and new ones).
+            if let Some(w) = written.as_ref() {
+                b.info.replies = crate::native::thread_back(&a.info.replies, &w.replies_to(*pi, &name(&c.token, k), nth), &name(&c.token, k), !c.replies);
             }
             match native {
                 Some((now, was)) => {
                     more = crate::native::revise(&mut b, &was, now, &then, d, c.format);
+                    // (Strokes or highlights added there are markups of their own, the thread staying with the first.)
+                    for x in &mut more {
+                        x.info.replies.clear();
+                    }
                     // A measurement measured again where its points are now (on its page as exported),
                     // to its scale as exported, in the units it showed.
                     if let Kind::Measure { value, .. } = &b.kind {

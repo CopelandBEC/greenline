@@ -97,12 +97,14 @@ pub fn replies(a: &Annot, markup: &str) -> Vec<Dictionary> {
 /// A markup's thread as the file has it now: its replies (`was`) still there,
 /// as edited there, and those written there (in Revu, say), by date. `found`:
 /// the annotations replying to its annotation, named `markup`.
-pub fn thread_back(was: &[crate::annot::Reply], found: &[&Dictionary], markup: &str) -> Vec<crate::annot::Reply> {
+/// `keep`: `was` wasn't written there (an export before replies were), so all of it stays.
+pub fn thread_back(was: &[crate::annot::Reply], found: &[&Dictionary], markup: &str, keep: bool) -> Vec<crate::annot::Reply> {
     let ours = format!("{markup}.r");
     let text = |d: &Dictionary, k: &[u8]| d.get(k).ok().and_then(text_of);
-    let mut out: Vec<crate::annot::Reply> = Vec::new();
+    let mut out: Vec<crate::annot::Reply> = if keep { was.to_vec() } else { Vec::new() };
+    let was = if keep { &[][..] } else { was };
     for d in found {
-        let contents = text(d, b"Contents").unwrap_or_default();
+        let contents = text(d, b"Contents").unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
         let author = text(d, b"T");
         let mine = text(d, b"NM").and_then(|n| n.strip_prefix(&ours).and_then(|h| u64::from_str_radix(h, 16).ok())).and_then(|id| was.iter().find(|r| r.id == id));
         match mine {
@@ -651,9 +653,15 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
                 dict.set("IRT", Object::Reference(group));
                 dict.set("RT", name("Group"));
             }
-            // Its thread, each reply over it.
+            // Its thread, each reply over it, drawn as nothing: a thread is read
+            // in the comments list, not as icons over the drawing.
             for r in &f.replies {
                 let mut r = r.clone();
+                let nothing = doc.new_document.add_object(lopdf::Stream::new(
+                    lopdf::dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![Object::Integer(0), Object::Integer(0), Object::Integer(0), Object::Integer(0)] },
+                    Vec::new(),
+                ));
+                r.set("AP", lopdf::dictionary! { "N" => nothing });
                 r.set("P", Object::Reference(page_id));
                 r.set("IRT", Object::Reference(id));
                 if let Ok(at) = dict.get(b"Rect") {
@@ -788,7 +796,14 @@ fn load_keeping(bytes: &[u8], keep: &[lopdf::ObjectId]) -> lopdf::Result<lopdf::
 /// whatever app last had it: each one's dictionary by its page (from 0) and
 /// name, in the order they're on the page (a page copied there has its own).
 #[derive(Default)]
-pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>, HashMap<lopdf::ObjectId, Vec<Dictionary>>);
+pub struct Written(
+    HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>,
+    /// Replies in each markup's thread, by its annotation.
+    HashMap<lopdf::ObjectId, Vec<Dictionary>>,
+    /// The names of everything replying to them (review states too), and the
+    /// name of the markup annotation whose thread each is in.
+    HashMap<String, String>,
+);
 
 impl Written {
     pub fn read(bytes: &[u8], prefix: &str) -> anyhow::Result<Written> {
@@ -826,7 +841,7 @@ impl Written {
         }
         let mut out = Written::default();
         // (Markups' annotations, not replies written for them: a reply to one of those is in its markup's thread.)
-        let ids: std::collections::HashSet<lopdf::ObjectId> = found.iter().filter(|(_, _, nm, _)| !nm.rsplit(':').next().unwrap_or("").contains(".r")).filter_map(|(_, id, ..)| *id).collect();
+        let ids: HashMap<lopdf::ObjectId, String> = found.iter().filter(|(_, _, nm, _)| !nm.rsplit(':').next().unwrap_or("").contains(".r")).filter_map(|(_, id, nm, _)| Some(((*id)?, nm.clone()))).collect();
         for (i, id, nm, d) in found {
             out.0.entry((i, nm)).or_default().push((id, resolved(&d, &doc)));
         }
@@ -848,7 +863,7 @@ impl Written {
                 replying.push((to, own, resolved(d, &doc)));
             }
         }
-        let mut thread_of: HashMap<lopdf::ObjectId, lopdf::ObjectId> = ids.iter().map(|&id| (id, id)).collect();
+        let mut thread_of: HashMap<lopdf::ObjectId, lopdf::ObjectId> = ids.keys().map(|&id| (id, id)).collect();
         let mut placed = vec![false; replying.len()];
         loop {
             let mut more = false;
@@ -869,9 +884,15 @@ impl Written {
             }
         }
         for ((to, _, d), placed) in replying.into_iter().zip(placed) {
-            if placed {
-                out.1.entry(thread_of[&to]).or_default().push(d);
+            // Only those that can be told apart by name (as views take them out by it).
+            let Some(nm) = placed.then(|| d.get(b"NM").ok().and_then(text_of)).flatten().filter(|n| !n.is_empty()) else { continue };
+            let root = thread_of[&to];
+            out.2.insert(nm, ids[&root].clone());
+            // A review state (Accepted, a check mark) isn't a reply: it goes with the markup's annotation.
+            if d.has(b"State") || d.has(b"StateModel") {
+                continue;
             }
+            out.1.entry(root).or_default().push(d);
         }
         Ok(out)
     }
@@ -882,9 +903,10 @@ impl Written {
         id.and_then(|id| self.1.get(&id)).map(|v| v.iter().collect()).unwrap_or_default()
     }
 
-    /// The names (`/NM`) of every reply to one of them.
-    pub fn reply_names(&self) -> std::collections::HashSet<String> {
-        self.1.values().flatten().filter_map(|d| d.get(b"NM").ok().and_then(text_of)).collect()
+    /// The names (`/NM`) of everything replying to one of them, each with the
+    /// name of the markup annotation whose thread it's in.
+    pub fn reply_names(self) -> HashMap<String, String> {
+        self.2
     }
 
     /// The `nth` annotation named `name` on page `page` (its values all in it, none by reference).
@@ -2080,6 +2102,20 @@ fn num(x: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An export written before replies were carries a thread they don't have:
+    /// it stays, with replies added there after it.
+    #[test]
+    fn a_thread_not_written_there_is_kept() {
+        let mine = crate::annot::Reply::new("Matt", 10, "Mine", &[]);
+        let mut d = Dictionary::new();
+        d.set("T", Object::string_literal("Derrick"));
+        d.set("Contents", Object::string_literal("Theirs"));
+        d.set("CreationDate", Object::string_literal("D:20270101120000Z"));
+        let back = thread_back(std::slice::from_ref(&mine), &[&d], "greenline:t:0", true);
+        assert_eq!(back.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["Mine", "Theirs"]);
+        assert_eq!(thread_back(std::slice::from_ref(&mine), &[&d], "greenline:t:0", false).len(), 1, "written there: taken back");
+    }
     use crate::patterns::{builtin_line_types, LinePattern, LineType};
     use egui::{pos2, Rect};
     use std::sync::Arc;

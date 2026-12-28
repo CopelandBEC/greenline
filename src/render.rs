@@ -2113,6 +2113,7 @@ pub(crate) mod tests {
         let r2 = crate::annot::Reply::new("Sean", 1_798_000_100, "Or 6?", std::slice::from_ref(&r1));
         a.info.replies = vec![r1.clone(), r2.clone()];
         let b = annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(200.0, 300.0), egui::vec2(50.0, 50.0)) });
+        let (back_a, b_) = (a.clone(), b.clone());
         export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &[a, b], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
 
         let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
@@ -2128,6 +2129,16 @@ pub(crate) mod tests {
             assert_eq!((text(d, b"T").unwrap(), text(d, b"Contents").unwrap()), ("Matt".into(), "Lap it 4 in.".into()));
         }
         assert_eq!(annots.len(), 4, "two markups and two replies");
+        // Other viewers draw the markups alone, no note icons over the drawing.
+        let pixels = |p: &std::path::Path| {
+            let pdf = pdfium.load_pdf_from_file(p, None).unwrap();
+            let cfg = PdfRenderConfig::new().set_fixed_size(200, 300).render_annotations(true);
+            pdf.pages().get(0).unwrap().render_with_config(&cfg).unwrap().as_raw_bytes().to_vec()
+        };
+        let mut bare = back_a.clone();
+        bare.info.replies.clear();
+        export(pdfium, &f("src.pdf"), None, &f("bare.pdf"), &[bare, b_.clone()], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        assert!(pixels(&f("editable.pdf")) == pixels(&f("bare.pdf")), "replies drawn");
         // In Revu: the first reply edited, the second taken back, and one added.
         lo.get_object_mut(first).unwrap().as_dict_mut().unwrap().set("Contents", lopdf::Object::string_literal("Lap it 8 in."));
         let mut d = lopdf::Dictionary::new();
@@ -2144,18 +2155,24 @@ pub(crate) mod tests {
         // And a reply to Matt's, which Revu threads the same way.
         d.set("IRT", first);
         d.set("T", lopdf::Object::string_literal("Sean"));
-        d.set("Contents", lopdf::Object::string_literal("Done."));
+        d.set("Contents", lopdf::Object::string_literal("Done,\rlapped."));
         d.set("NM", lopdf::Object::string_literal("b0c2-revu"));
         d.set("CreationDate", lopdf::Object::string_literal("D:20270102120000Z"));
-        let revu2 = lo.add_object(d);
-        let kept: Vec<lopdf::Object> = annots.iter().filter(|id| **id != second).map(|id| lopdf::Object::Reference(*id)).chain([lopdf::Object::Reference(revu2), lopdf::Object::Reference(revu)]).collect();
+        let revu2 = lo.add_object(d.clone());
+        // And Derrick's check mark on the markup: a review state, not a reply.
+        d.set("IRT", markup);
+        d.set("State", lopdf::Object::string_literal("Accepted"));
+        d.set("StateModel", lopdf::Object::string_literal("Review"));
+        d.set("NM", lopdf::Object::string_literal("b0c3-revu"));
+        let state = lo.add_object(d);
+        let kept: Vec<lopdf::Object> = annots.iter().filter(|id| **id != second).map(|id| lopdf::Object::Reference(*id)).chain([lopdf::Object::Reference(revu2), lopdf::Object::Reference(revu), lopdf::Object::Reference(state)]).collect();
         lo.get_object_mut(page).unwrap().as_dict_mut().unwrap().set("Annots", kept);
         lo.save(f("revu.pdf")).unwrap();
 
         let held = crate::pages::Held::open(&f("revu.pdf")).unwrap();
         let back = crate::pages::carried(pdfium, &held).expect("carried markups").annots;
         let thread: Vec<(&str, &str)> = back[0].info.replies.iter().map(|r| (r.author.as_str(), r.text.as_str())).collect();
-        assert_eq!(thread, [("Matt", "Lap it 8 in."), ("Derrick", "Agreed, 8."), ("Sean", "Done.")]);
+        assert_eq!(thread, [("Matt", "Lap it 8 in."), ("Derrick", "Agreed, 8."), ("Sean", "Done,\nlapped.")]);
         assert_eq!(back[0].info.replies[0].id, r1.id, "the same reply");
         assert!(back[1].info.replies.is_empty());
         // Views show none of them: markups and their threads are drawn by the app.
