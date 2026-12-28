@@ -130,6 +130,17 @@ impl Info {
         h.0
     }
 
+    /// Whether `a` is as last stamped (unchanged since saved).
+    pub fn current(a: &mut Annot) -> bool {
+        let look = Self::look(a);
+        a.info.seen == Some((a.id, look))
+    }
+
+    /// A copy's properties: its subject and comment; who made it and when are the copy's own.
+    pub fn copied(&self) -> Info {
+        Info { subject: self.subject.clone(), comment: self.comment.clone(), ..Info::default() }
+    }
+
     /// Whether it has a comment of its own: not a note (its text is) nor a
     /// measurement (its `/Contents` is its value).
     pub fn takes_comment(a: &Annot) -> bool {
