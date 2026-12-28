@@ -292,7 +292,16 @@ impl Held {
     /// carries (`carry`) left out, as the markups are drawn instead.
     fn load<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
         let doc = self.load_whole(pdfium)?;
-        crate::carry::strip(&doc)?;
+        // (The file's bytes, for replies to them added elsewhere: only for a document carrying markups.)
+        let bytes = if crate::carry::carries(&doc) {
+            match &self.filled {
+                Some(b) => Some(b.to_vec()),
+                None => self.bytes().ok(),
+            }
+        } else {
+            None
+        };
+        crate::carry::strip(&doc, bytes.as_deref())?;
         Ok(doc)
     }
 
@@ -303,7 +312,7 @@ impl Held {
             None => self.bytes()?,
         };
         let doc = pdfium.load_pdf_from_byte_vec(crate::forms::unform(bytes)?, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))?;
-        crate::carry::strip(&doc)?;
+        crate::carry::strip(&doc, None)?;
         Ok(doc)
     }
 

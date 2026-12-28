@@ -60,6 +60,62 @@ pub struct Finish {
     /// Another part of a markup than its first: the place, among its page's
     /// stamps being finished, of the first part, which it's grouped with.
     pub part_of: Option<usize>,
+    /// Its thread (`replies`): written after it, each replying to it (`/IRT`).
+    pub replies: Vec<Dictionary>,
+}
+
+/// The name of reply `id` under the markup annotation named `markup`.
+pub fn reply_name(markup: &str, id: u64) -> String {
+    format!("{markup}.r{id:x}")
+}
+
+/// `a`'s replies as PDF comment replies (Text annotations, `/IRT` and `/Rect`
+/// set by `finish`), so Revu and Acrobat show the thread; named for it (`reply_name`).
+pub fn replies(a: &Annot, markup: &str) -> Vec<Dictionary> {
+    a.info
+        .replies
+        .iter()
+        .map(|r| {
+            let mut d = Dictionary::new();
+            d.set("Type", name("Annot"));
+            d.set("Subtype", name("Text"));
+            d.set("NM", string(&reply_name(markup, r.id)));
+            d.set("T", string(&r.author));
+            d.set("Contents", string(&r.text));
+            d.set("CreationDate", string(&pdf_date(r.at)));
+            d.set("M", string(&pdf_date(r.at)));
+            d.set("Name", name("Comment"));
+            // Print, no zoom, no rotate: as Acrobat writes a reply.
+            d.set("F", 28);
+            d.set("Open", false);
+            d.set("RT", name("R"));
+            d
+        })
+        .collect()
+}
+
+/// A markup's thread as the file has it now: its replies (`was`) still there,
+/// as edited there, and those written there (in Revu, say), by date. `found`:
+/// the annotations replying to its annotation, named `markup`.
+pub fn thread_back(was: &[crate::annot::Reply], found: &[&Dictionary], markup: &str) -> Vec<crate::annot::Reply> {
+    let ours = format!("{markup}.r");
+    let text = |d: &Dictionary, k: &[u8]| d.get(k).ok().and_then(text_of);
+    let mut out: Vec<crate::annot::Reply> = Vec::new();
+    for d in found {
+        let contents = text(d, b"Contents").unwrap_or_default();
+        let author = text(d, b"T");
+        let mine = text(d, b"NM").and_then(|n| n.strip_prefix(&ours).and_then(|h| u64::from_str_radix(h, 16).ok())).and_then(|id| was.iter().find(|r| r.id == id));
+        match mine {
+            Some(r) if !out.iter().any(|o| o.id == r.id) => out.push(crate::annot::Reply { text: contents, author: author.unwrap_or_else(|| r.author.clone()), ..r.clone() }),
+            _ => {
+                let at = text(d, b"CreationDate").or_else(|| text(d, b"M")).and_then(|t| parse_pdf_date(&t)).unwrap_or(0);
+                let r = crate::annot::Reply::new(author.as_deref().unwrap_or(""), at, &contents, &out);
+                out.push(r);
+            }
+        }
+    }
+    out.sort_by_key(|r| r.at);
+    out
 }
 
 /// The pieces `a` is exported as in `format`, each an annotation of its own:
@@ -567,6 +623,7 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
                 _ => doc.new_document.try_new_object_id(),
             })
             .collect::<lopdf::Result<Vec<ObjectId>>>()?;
+        let mut thread = Vec::new();
         for ((entry, f), &id) in entries[first..].iter_mut().zip(finishes).zip(&ids) {
             let mut dict = match entry {
                 Object::Reference(id) => doc.get_prev_documents().get_dictionary(*id)?.clone(),
@@ -594,9 +651,20 @@ pub fn finish(src: &Path, out: &Path, pages: &[(usize, Vec<Finish>)], viewports:
                 dict.set("IRT", Object::Reference(group));
                 dict.set("RT", name("Group"));
             }
+            // Its thread, each reply over it.
+            for r in &f.replies {
+                let mut r = r.clone();
+                r.set("P", Object::Reference(page_id));
+                r.set("IRT", Object::Reference(id));
+                if let Ok(at) = dict.get(b"Rect") {
+                    r.set("Rect", at.clone());
+                }
+                thread.push(Object::Reference(doc.new_document.add_object(r)));
+            }
             doc.new_document.set_object(id, dict);
             *entry = Object::Reference(id);
         }
+        entries.append(&mut thread);
         *annots_in(&mut doc.new_document, holder_id, holder.is_none())? = entries;
     }
     // Each page's viewports: an earlier export's replaced by this one's (none, for a page that's lost its scales).
@@ -720,7 +788,7 @@ fn load_keeping(bytes: &[u8], keep: &[lopdf::ObjectId]) -> lopdf::Result<lopdf::
 /// whatever app last had it: each one's dictionary by its page (from 0) and
 /// name, in the order they're on the page (a page copied there has its own).
 #[derive(Default)]
-pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>);
+pub struct Written(HashMap<(usize, String), Vec<(Option<lopdf::ObjectId>, Dictionary)>>, HashMap<lopdf::ObjectId, Vec<Dictionary>>);
 
 impl Written {
     pub fn read(bytes: &[u8], prefix: &str) -> anyhow::Result<Written> {
@@ -757,10 +825,66 @@ impl Written {
             found = named(&doc);
         }
         let mut out = Written::default();
+        // (Markups' annotations, not replies written for them: a reply to one of those is in its markup's thread.)
+        let ids: std::collections::HashSet<lopdf::ObjectId> = found.iter().filter(|(_, _, nm, _)| !nm.rsplit(':').next().unwrap_or("").contains(".r")).filter_map(|(_, id, ..)| *id).collect();
         for (i, id, nm, d) in found {
             out.0.entry((i, nm)).or_default().push((id, resolved(&d, &doc)));
         }
+        // Replies to them (Revu's and ours; not a markup's other parts, which are
+        // grouped with it), and replies to those, all in the markup's thread.
+        let mut replying: Vec<(lopdf::ObjectId, Option<lopdf::ObjectId>, Dictionary)> = Vec::new();
+        for (_, page_id) in doc.get_pages() {
+            let Ok(annots) = doc.get_dictionary(page_id).and_then(|p| p.get_deref(b"Annots", &doc)).and_then(Object::as_array) else { continue };
+            for a in annots {
+                let (own, d) = match a {
+                    Object::Reference(id) => (Some(*id), doc.get_dictionary(*id)),
+                    o => (None, o.as_dict()),
+                };
+                let Ok(d) = d else { continue };
+                let Some(to) = d.get(b"IRT").ok().and_then(|o| o.as_reference().ok()) else { continue };
+                if d.get(b"RT").ok().and_then(|o| o.as_name().ok()) == Some(b"Group") {
+                    continue;
+                }
+                replying.push((to, own, resolved(d, &doc)));
+            }
+        }
+        let mut thread_of: HashMap<lopdf::ObjectId, lopdf::ObjectId> = ids.iter().map(|&id| (id, id)).collect();
+        let mut placed = vec![false; replying.len()];
+        loop {
+            let mut more = false;
+            for (k, (to, own, _)) in replying.iter().enumerate() {
+                if placed[k] {
+                    continue;
+                }
+                if let Some(&root) = thread_of.get(to) {
+                    placed[k] = true;
+                    more = true;
+                    if let Some(own) = own {
+                        thread_of.entry(*own).or_insert(root);
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        for ((to, _, d), placed) in replying.into_iter().zip(placed) {
+            if placed {
+                out.1.entry(thread_of[&to]).or_default().push(d);
+            }
+        }
         Ok(out)
+    }
+
+    /// The replies to the `nth` annotation named `name` on page `page`, in the file's order.
+    pub fn replies_to(&self, page: usize, name: &str, nth: usize) -> Vec<&Dictionary> {
+        let id = self.0.get(&(page, name.to_string())).and_then(|v| v.get(nth)).and_then(|(id, _)| *id);
+        id.and_then(|id| self.1.get(&id)).map(|v| v.iter().collect()).unwrap_or_default()
+    }
+
+    /// The names (`/NM`) of every reply to one of them.
+    pub fn reply_names(&self) -> std::collections::HashSet<String> {
+        self.1.values().flatten().filter_map(|d| d.get(b"NM").ok().and_then(text_of)).collect()
     }
 
     /// The `nth` annotation named `name` on page `page` (its values all in it, none by reference).

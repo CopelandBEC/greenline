@@ -1255,11 +1255,9 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                         }
                         emit_prims(&mut doc, stamp.objects_mut(), &m, part.prims(), &mut fonts, &mut images)?;
                         let rect = [bounds.left().value, bounds.bottom().value, bounds.right().value, bounds.top().value];
-                        finishes.push(crate::native::Finish {
-                            name: crate::carry::part_name(&token, place[&i], k),
-                            native: crate::native::describe(part, &on, rect),
-                            part_of: (k > 0).then_some(first),
-                        });
+                        let name = crate::carry::part_name(&token, place[&i], k);
+                        let replies = if k == 0 { crate::native::replies(a, &name) } else { Vec::new() };
+                        finishes.push(crate::native::Finish { native: crate::native::describe(part, &on, rect), part_of: (k > 0).then_some(first), replies, name });
                     }
                 }
             }
@@ -1307,7 +1305,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT };
+        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT, replies: true };
         crate::carry::attach(&mut doc, &c)?;
     }
 
@@ -2096,6 +2094,84 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A markup's replies go out as comment replies to its annotation, and come
+    /// back as the file has them: edited, taken back, or new ones added in Revu.
+    /// Views leave them all out, and an export over it writes the thread once.
+    #[test]
+    fn replies_go_out_as_comment_replies_and_come_back() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-replies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let mut a = annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(50.0, 50.0), egui::vec2(100.0, 60.0)) });
+        let r1 = crate::annot::Reply::new("Matt", 1_798_000_000, "Lap it 4 in.", &[]);
+        let r2 = crate::annot::Reply::new("Sean", 1_798_000_100, "Or 6?", std::slice::from_ref(&r1));
+        a.info.replies = vec![r1.clone(), r2.clone()];
+        let b = annot(0, Kind::Rect { rect: egui::Rect::from_min_size(pos2(200.0, 300.0), egui::vec2(50.0, 50.0)) });
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &[a, b], &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let text = |d: &lopdf::Dictionary, k: &[u8]| d.get(k).ok().map(|o| lopdf::decode_text_string(o).unwrap());
+        let annots: Vec<lopdf::ObjectId> = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| o.as_reference().unwrap()).collect();
+        let named = |n: &str| *annots.iter().find(|id| text(lo.get_dictionary(**id).unwrap(), b"NM").is_some_and(|m| m.ends_with(n))).unwrap();
+        let (markup, first, second) = (named(":0"), named(&format!(".r{:x}", r1.id)), named(&format!(".r{:x}", r2.id)));
+        {
+            let d = lo.get_dictionary(first).unwrap();
+            assert_eq!(d.get(b"IRT").unwrap().as_reference().unwrap(), markup);
+            assert_eq!(d.get(b"Subtype").unwrap().as_name().unwrap(), b"Text");
+            assert_eq!((text(d, b"T").unwrap(), text(d, b"Contents").unwrap()), ("Matt".into(), "Lap it 4 in.".into()));
+        }
+        assert_eq!(annots.len(), 4, "two markups and two replies");
+        // In Revu: the first reply edited, the second taken back, and one added.
+        lo.get_object_mut(first).unwrap().as_dict_mut().unwrap().set("Contents", lopdf::Object::string_literal("Lap it 8 in."));
+        let mut d = lopdf::Dictionary::new();
+        d.set("Type", lopdf::Object::Name(b"Annot".to_vec()));
+        d.set("Subtype", lopdf::Object::Name(b"Text".to_vec()));
+        d.set("IRT", markup);
+        d.set("P", page);
+        d.set("Rect", vec![lopdf::Object::Integer(0), 0.into(), 20.into(), 20.into()]);
+        d.set("T", lopdf::Object::string_literal("Derrick"));
+        d.set("Contents", lopdf::Object::string_literal("Agreed, 8."));
+        d.set("NM", lopdf::Object::string_literal("b0c1-revu"));
+        d.set("CreationDate", lopdf::Object::string_literal("D:20270101120000Z"));
+        let revu = lo.add_object(d.clone());
+        // And a reply to Matt's, which Revu threads the same way.
+        d.set("IRT", first);
+        d.set("T", lopdf::Object::string_literal("Sean"));
+        d.set("Contents", lopdf::Object::string_literal("Done."));
+        d.set("NM", lopdf::Object::string_literal("b0c2-revu"));
+        d.set("CreationDate", lopdf::Object::string_literal("D:20270102120000Z"));
+        let revu2 = lo.add_object(d);
+        let kept: Vec<lopdf::Object> = annots.iter().filter(|id| **id != second).map(|id| lopdf::Object::Reference(*id)).chain([lopdf::Object::Reference(revu2), lopdf::Object::Reference(revu)]).collect();
+        lo.get_object_mut(page).unwrap().as_dict_mut().unwrap().set("Annots", kept);
+        lo.save(f("revu.pdf")).unwrap();
+
+        let held = crate::pages::Held::open(&f("revu.pdf")).unwrap();
+        let back = crate::pages::carried(pdfium, &held).expect("carried markups").annots;
+        let thread: Vec<(&str, &str)> = back[0].info.replies.iter().map(|r| (r.author.as_str(), r.text.as_str())).collect();
+        assert_eq!(thread, [("Matt", "Lap it 8 in."), ("Derrick", "Agreed, 8."), ("Sean", "Done.")]);
+        assert_eq!(back[0].info.replies[0].id, r1.id, "the same reply");
+        assert!(back[1].info.replies.is_empty());
+        // Views show none of them: markups and their threads are drawn by the app.
+        let view = crate::pages::open_held(pdfium, &held, None).unwrap();
+        assert_eq!(view.pages().get(0).unwrap().annotations().len(), 0);
+        drop(view);
+        // Exported again, the thread is written once, Derrick's reply as ours now.
+        export(pdfium, &f("revu.pdf"), None, &f("again.pdf"), &back, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let lo = lopdf::Document::load(f("again.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let subs: Vec<String> = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| String::from_utf8_lossy(lo.get_dictionary(o.as_reference().unwrap()).unwrap().get(b"Subtype").unwrap().as_name().unwrap()).into_owned()).collect();
+        assert_eq!(subs.iter().filter(|s| *s == "Text").count(), 3, "{subs:?}");
+        assert_eq!(subs.len(), 5, "{subs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Markups whose annotations were edited in Revu come back edited: words,
     /// formatting, size, color, box, a callout's tip and leaders, a line's
     /// points and ends, a shape's rectangle, fill, width, dashes and clouding,
@@ -2436,12 +2512,12 @@ pub(crate) mod tests {
         let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
         emit_prims(&mut doc, stamp.objects_mut(), &m, callout.prims(), &mut fonts, &mut images).unwrap();
         drop(page);
-        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0 }).unwrap();
+        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0, replies: false }).unwrap();
         json.as_object_mut().unwrap().remove("parts");
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None }])], &[], &[]).unwrap();
+        crate::native::finish(&f("old.part"), &f("old.pdf"), &[(0, vec![crate::native::Finish { name: crate::carry::name("old", 0), native: None, part_of: None, replies: Vec::new() }])], &[], &[]).unwrap();
         // Moved 20 points right in another app.
         let doc = pdfium.load_pdf_from_file(&f("old.pdf"), None).unwrap();
         {
@@ -3002,7 +3078,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
+        crate::native::finish(&f("moved.part"), &f("moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None, replies: Vec::new() }])], &[], &[]).unwrap();
         let c = carried(&f("moved.pdf"));
         assert_eq!(c.annots.len(), 1);
         let shown = pos2((bounds.left().value + bounds.right().value) / 2.0, 800.0 - (bounds.bottom().value + bounds.top().value) / 2.0);
@@ -3094,7 +3170,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("blank_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
+        crate::native::finish(&f("blank_moved.part"), &f("blank_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None, replies: Vec::new() }])], &[], &[]).unwrap();
         let c = carried(&f("blank_moved.pdf"));
         assert_eq!(c.annots.iter().map(|a| a.page).collect::<Vec<_>>(), [1, 1]);
         // The first keeps its scale; the second, now with the first's stamp too, can't be told for sure: none rather than a guess.
@@ -3135,7 +3211,7 @@ pub(crate) mod tests {
         doc.pages().get(1).unwrap().annotations_mut().create_stamp_annotation().unwrap().set_bounds(bounds).unwrap();
         doc.save_to_file(&f("lone_moved.part")).unwrap();
         drop(doc);
-        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None }])], &[], &[]).unwrap();
+        crate::native::finish(&f("lone_moved.part"), &f("lone_moved.pdf"), &[(1, vec![crate::native::Finish { name, native: None, part_of: None, replies: Vec::new() }])], &[], &[]).unwrap();
         assert_eq!(carried(&f("lone_moved.pdf")).scales, first);
 
         // Scans swapped elsewhere, then a smaller copy made: their scales still find them.

@@ -58,6 +58,10 @@ pub struct Carried {
     /// (and 2.2's, whose stamps had none).
     #[serde(default)]
     pub format: u32,
+    /// Its markups' replies were written as comment replies (`native::replies`),
+    /// to be read back as the file has them now.
+    #[serde(default)]
+    pub replies: bool,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -199,6 +203,15 @@ fn index_of(token: &str, name: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// The place in the list of the markup an annotation named `name` is a reply
+/// to (`native::reply_name`), if it's one of `token`'s.
+fn reply_of(token: &str, name: &str) -> Option<usize> {
+    let rest = name.strip_prefix(NAME)?.strip_prefix(token)?.strip_prefix(':')?;
+    let (k, id) = rest.split_once(".r")?;
+    u64::from_str_radix(id, 16).ok()?;
+    k.parse().ok()
+}
+
 /// Whether `a` can be drawn here: a stamp image must be in the library.
 fn usable(a: &Annot) -> bool {
     match &a.kind {
@@ -233,22 +246,42 @@ pub fn carries(doc: &PdfDocument) -> bool {
 /// Takes the annotations standing for markups `doc` carries off its pages (only in
 /// the document as opened: the file is left as it is). Nothing to do, and
 /// quick, for a document that carries none.
-pub fn strip(doc: &PdfDocument) -> anyhow::Result<()> {
-    strip_where(doc, &|_| true)
+pub fn strip(doc: &PdfDocument, bytes: Option<&[u8]>) -> anyhow::Result<()> {
+    strip_where(doc, &|_| true, bytes)
 }
 
-/// `strip`, on the pages (by index) `only` says.
-fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
+/// `strip`, on the pages (by index) `only` says. Replies to its markups'
+/// annotations go too: those written for them, and those added elsewhere
+/// (Revu's: read from `bytes`, the file `doc` was read from, else saved from it),
+/// as they're the markups' threads now.
+fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool, bytes: Option<&[u8]>) -> anyhow::Result<()> {
     if !carries(doc) {
         return Ok(());
     }
     let Some(c) = parse(doc) else { return Ok(()) };
+    let theirs: std::collections::HashSet<String> = if c.replies && c.parts {
+        let saved;
+        let bytes = match bytes {
+            Some(b) => b,
+            None => {
+                saved = doc.save_to_bytes().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                &saved
+            }
+        };
+        crate::native::Written::read(bytes, &format!("{NAME}{}:", c.token)).map(|w| w.reply_names()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let ours = |n: &str| {
+        let k = index_of(&c.token, n).map(|(k, _)| k).or_else(|| reply_of(&c.token, n));
+        k.and_then(|k| c.annots.get(k)).is_some_and(usable) || theirs.contains(n)
+    };
     for (_, mut page) in doc.pages().iter().enumerate().filter(|(i, _)| only(*i)) {
         let ours: Vec<PdfPageAnnotationIndex> = page
             .annotations()
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.name().and_then(|n| index_of(&c.token, &n)).and_then(|(k, _)| c.annots.get(k)).is_some_and(usable))
+            .filter(|(_, a)| a.name().is_some_and(|n| ours(&n)))
             .map(|(i, _)| i as PdfPageAnnotationIndex)
             .collect();
         if ours.is_empty() {
@@ -279,7 +312,7 @@ fn detach(doc: &mut PdfDocument) -> anyhow::Result<()> {
 /// (annotations on pages inserted from a copy of it have no markups to stand for
 /// them), and what it carries let go: for an export about to write its own.
 pub fn remove(doc: &mut PdfDocument, from_source: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
-    strip_where(doc, from_source)?;
+    strip_where(doc, from_source, None)?;
     detach(doc)
 }
 
@@ -402,6 +435,10 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             // (No /F at all: no flags, so unlocked.)
             if let Some(d) = written.as_ref().and_then(|w| w.get(*pi, &name(&c.token, k), nth)) {
                 b.style.locked = d.get(b"F").ok().and_then(|f| f.as_i64().ok()).is_some_and(|f| f & 128 != 0);
+            }
+            // Its thread as the file has it now: replies taken back or edited there, and new ones.
+            if let Some(w) = written.as_ref().filter(|_| c.replies) {
+                b.info.replies = crate::native::thread_back(&a.info.replies, &w.replies_to(*pi, &name(&c.token, k), nth), &name(&c.token, k));
             }
             match native {
                 Some((now, was)) => {
