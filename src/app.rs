@@ -197,6 +197,18 @@ fn strip_ctrl(m: &mut egui::Modifiers) {
     m.mac_cmd = false;
 }
 
+/// The properties popover (Alt+Enter): the markups it shows, and what's typed
+/// in its fields until it's put on them (`App::commit_info`).
+#[derive(Default)]
+struct InfoPop {
+    ids: Vec<u64>,
+    subject: String,
+    comment: String,
+    author: String,
+    /// The fields typed in since they were loaded: subject, comment, author.
+    edited: [bool; 3],
+}
+
 /// Split screen scrolling together: what the last frame's sync left. A change of `key`
 /// (which side is active, the documents or page tab shown, the active side's size) is a
 /// new start, not a move to follow; `views` and `pages` (each side's top page) tell
@@ -806,6 +818,8 @@ pub struct App {
     text_hl: Option<usize>,
     /// The dimension whose value is being typed, and the text so far.
     dim_edit: Option<(u64, String)>,
+    /// The properties popover, when it's open (or pinned: `Prefs::props_pinned`).
+    info_pop: Option<InfoPop>,
     /// Match format: the look picked up, given to each markup clicked (Esc ends).
     matching: Option<Annot>,
     /// The color menu's custom picker, before it's used.
@@ -1056,6 +1070,7 @@ impl App {
             segs_asked: HashSet::new(),
             text_hl: None,
             dim_edit: None,
+            info_pop: None,
             matching: None,
             custom_color: Color32::from_rgb(0x6B, 0x9A, 0x1E),
             notice: None,
@@ -1114,6 +1129,7 @@ impl App {
             self.end_drag();
         }
         self.commit_edit();
+        self.info_pop = None;
         self.save_sidecar();
         let mut p = Box::<Parked>::default();
         self.swap_doc(&mut p);
@@ -1739,6 +1755,7 @@ impl App {
         self.undo.clear();
         self.redo.clear();
         self.selected.clear();
+        self.info_pop = None;
         self.editing = None;
         self.drag = Drag::None;
         self.placing = None;
@@ -2376,6 +2393,228 @@ impl App {
     fn local_date(&self, t: i64) -> String {
         use chrono::TimeZone;
         chrono::Local.timestamp_opt(t, 0).single().map(|d| format!("{} {}", d.format(&self.prefs.date_format), d.format("%H:%M"))).unwrap_or_default()
+    }
+
+    /// Alt+Enter: the properties popover opens on the selection, or closes (a
+    /// pinned pane is unpinned).
+    fn toggle_info(&mut self) {
+        if self.prefs.props_pinned {
+            self.set_props_pinned(false);
+            self.close_info();
+        } else if self.info_pop.is_some() {
+            self.close_info();
+        } else {
+            self.open_info();
+        }
+    }
+
+    fn open_info(&mut self) {
+        if self.selected.is_empty() && !self.prefs.props_pinned {
+            self.toast("Select a markup to see its properties".into());
+            return;
+        }
+        self.commit_info();
+        self.info_pop = Some(self.load_info());
+    }
+
+    /// The popover's fields as the markups have them now (after an undo, say).
+    fn reload_info(&mut self) {
+        if self.info_pop.is_some() {
+            self.info_pop = Some(self.load_info());
+        }
+    }
+
+    /// Puts what was typed on the markups, and closes the popover.
+    fn close_info(&mut self) {
+        self.commit_info();
+        self.info_pop = None;
+    }
+
+    fn set_props_pinned(&mut self, on: bool) {
+        self.prefs.props_pinned = on;
+        self.prefs_dirty = true;
+        if on && self.info_pop.is_none() {
+            self.info_pop = Some(self.load_info());
+        }
+    }
+
+    /// The fields as the selection has them (one shared value, else blank).
+    fn load_info(&self) -> InfoPop {
+        let picked: Vec<&Annot> = self.selected.iter().filter_map(|&id| self.find(id)).collect();
+        let same = |f: &dyn Fn(&Annot) -> &str| -> String {
+            match picked.split_first() {
+                Some((a, rest)) if rest.iter().all(|b| f(b) == f(a)) => f(a).to_string(),
+                _ => String::new(),
+            }
+        };
+        InfoPop {
+            ids: picked.iter().map(|a| a.id).collect(),
+            subject: same(&|a| a.info.subject.as_str()),
+            comment: same(&|a| a.info.comment.as_str()),
+            author: same(&|a| a.info.author.as_str()),
+            edited: [false; 3],
+        }
+    }
+
+    /// What was typed in the popover, put on the markups it showed (not locked
+    /// ones) as one undo step.
+    fn commit_info(&mut self) {
+        let Some(pop) = self.info_pop.as_mut() else { return };
+        if pop.edited == [false; 3] {
+            return;
+        }
+        let edited = std::mem::take(&mut pop.edited);
+        let (ids, subject, comment, author) = (pop.ids.clone(), pop.subject.trim().to_string(), pop.comment.trim_end().to_string(), pop.author.trim().to_string());
+        let mut new = Vec::new();
+        for (i, a) in self.annots.iter().enumerate().filter(|(_, a)| ids.contains(&a.id) && !a.style.locked) {
+            let mut b = a.clone();
+            if edited[0] {
+                b.info.subject = subject.clone();
+            }
+            if edited[1] && annot::Info::takes_comment(&b) {
+                b.info.comment = comment.clone();
+            }
+            if edited[2] {
+                b.info.author = author.clone();
+            }
+            if b != *a {
+                new.push((i, b));
+            }
+        }
+        if new.is_empty() {
+            return;
+        }
+        self.snapshot();
+        for (i, b) in new {
+            self.annots[i] = b;
+        }
+        self.changed();
+    }
+
+    /// The popover beside the selection (unless pinned as a pane).
+    fn info_popover(&mut self, ctx: &egui::Context) {
+        // It follows the selection: what was typed goes on the markups it was typed for.
+        let shown: Vec<u64> = self.selected.iter().copied().filter(|&id| self.find(id).is_some()).collect();
+        if self.info_pop.as_ref().is_some_and(|p| p.ids != shown) {
+            self.commit_info();
+            if shown.is_empty() && !self.prefs.props_pinned {
+                self.info_pop = None;
+            } else {
+                self.info_pop = Some(self.load_info());
+            }
+        }
+        if self.prefs.props_pinned && self.info_pop.is_none() {
+            self.info_pop = Some(self.load_info());
+        }
+        if self.info_pop.is_none() || self.prefs.props_pinned || self.overview {
+            return;
+        }
+        // Beside the selection on screen, kept in the window.
+        let mut around = Rect::NOTHING;
+        for a in self.selected.iter().filter_map(|&id| self.find(id)) {
+            let b = a.bounds();
+            around = around.union(Rect::from_two_pos(self.page_to_screen(a.page, b.min), self.page_to_screen(a.page, b.max)));
+        }
+        let screen = ctx.content_rect();
+        let w = 270.0;
+        let x = if around.max.x + 12.0 + w <= screen.max.x { around.max.x + 12.0 } else { (around.min.x - 12.0 - w).max(screen.min.x + 4.0) };
+        let y = around.min.y.clamp(screen.min.y + 40.0, (screen.max.y - 240.0).max(screen.min.y + 40.0));
+        egui::Area::new(egui::Id::new("greenline-properties"))
+            .fixed_pos(pos2(x, y))
+            .order(egui::Order::Foreground)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(w);
+                    self.info_ui(ui);
+                });
+            });
+    }
+
+    /// The properties: what the markups are, their subject, comment and author
+    /// (typed in, put on them as the field is left), dates, and lock.
+    fn info_ui(&mut self, ui: &mut Ui) {
+        let picked: Vec<Annot> = self.selected.iter().filter_map(|&id| self.find(id)).cloned().collect();
+        ui.horizontal(|ui| {
+            let title = match &picked[..] {
+                [] => "Properties".to_string(),
+                [a] => a.kind_name().to_string(),
+                many => format!("{} markups", many.len()),
+            };
+            ui.strong(title);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pinned = self.prefs.props_pinned;
+                if !pinned && ui.small_button("✖").on_hover_text("Close (Esc)").clicked() {
+                    self.close_info();
+                }
+                let tip = if pinned { "Back to a popover beside the selection" } else { "Keep open as a pane at the side" };
+                if ui.selectable_label(pinned, "Pin").on_hover_text(tip).clicked() {
+                    self.set_props_pinned(!pinned);
+                }
+            });
+        });
+        if picked.is_empty() {
+            ui.weak("Select a markup to see its properties.");
+            return;
+        }
+        let Some(mut pop) = self.info_pop.take() else { return };
+        let locked = picked.iter().all(|a| a.style.locked);
+        let comments = picked.iter().all(annot::Info::takes_comment);
+        let mut leave = false;
+        ui.add_enabled_ui(!locked, |ui| {
+            egui::Grid::new("greenline-properties-grid").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
+                let several = |f: &dyn Fn(&Annot) -> String| picked.iter().any(|b| f(b) != f(&picked[0]));
+                ui.label("Subject");
+                let hint = if several(&|a| annot::Info::subject_of(a).to_string()) { "Several".to_string() } else { annot::Info::subject_of(&picked[0]).to_string() };
+                let r = ui.add(egui::TextEdit::singleline(&mut pop.subject).hint_text(hint).desired_width(f32::INFINITY));
+                pop.edited[0] |= r.changed();
+                leave |= r.lost_focus();
+                ui.end_row();
+                if comments {
+                    ui.label("Comment");
+                    let hint = if several(&|a| a.info.comment.clone()) { "Several" } else { "" };
+                    let r = ui.add(egui::TextEdit::multiline(&mut pop.comment).hint_text(hint).desired_rows(3).desired_width(f32::INFINITY));
+                    pop.edited[1] |= r.changed();
+                    leave |= r.lost_focus();
+                    ui.end_row();
+                }
+                ui.label("Author");
+                let hint = if several(&|a| a.info.author.clone()) { "Several".to_string() } else if picked[0].info.author.is_empty() { self.author() } else { String::new() };
+                let r = ui.add(egui::TextEdit::singleline(&mut pop.author).hint_text(hint).desired_width(f32::INFINITY));
+                pop.edited[2] |= r.changed();
+                leave |= r.lost_focus();
+                ui.end_row();
+            });
+        });
+        if !comments {
+            match &picked[..] {
+                [a] if a.text_size().is_some() => ui.weak("A note's text is its comment: Enter edits it."),
+                [a] if matches!(a.kind, Kind::Measure { .. }) => ui.weak(format!("Its comment is its value: {}", a.label())),
+                _ => ui.weak("Notes and measurements keep their own text as their comment."),
+            };
+        }
+        if let [a] = &picked[..] {
+            let date = |t: Option<i64>| t.map_or_else(|| "Not yet saved".to_string(), |t| self.local_date(t));
+            ui.weak(format!("Made {}", date(a.info.created)));
+            if a.info.modified.is_some() {
+                ui.weak(format!("Changed {}", date(a.info.modified)));
+            }
+        }
+        if locked {
+            ui.weak("Locked: unlock it to change these.");
+        }
+        let restore = self.info_pop.is_none();
+        if restore {
+            self.info_pop = Some(pop);
+        }
+        if leave {
+            self.commit_info();
+        }
+        let mut lock = picked.iter().any(|a| a.style.locked);
+        if ui.checkbox(&mut lock, "Locked (Ctrl+L)").on_hover_text("A locked markup can be selected but not moved, changed or deleted").changed() {
+            self.commit_info();
+            self.toggle_lock();
+        }
     }
 
     /// "By … · date" for a markup, as far as it's known.
@@ -4292,6 +4531,7 @@ impl App {
     /// Ends any typing under way: a note, a dimension's value, a form field.
     /// (Called before the document is saved, parked or closed, and before undo.)
     fn commit_edit(&mut self) {
+        self.commit_info();
         self.commit_dim_edit();
         self.commit_field_edit();
         if let Some(id) = self.editing.take() {
@@ -4684,6 +4924,7 @@ impl App {
             let back = self.restore(step);
             self.redo.push(back);
         }
+        self.reload_info();
     }
 
     fn redo(&mut self) {
@@ -4692,6 +4933,7 @@ impl App {
             let back = self.restore(step);
             self.undo.push(back);
         }
+        self.reload_info();
     }
 
     /// Puts back the markups, scales (and arrangement) of an undo or redo step;
@@ -5164,6 +5406,10 @@ impl App {
                 self.ungroup_selected();
                 ui.close();
             }
+            if ui.add(egui::Button::new("Properties").shortcut_text("Alt+Enter")).on_hover_text("Subject, comment, author and dates").clicked() {
+                self.open_info();
+                ui.close();
+            }
             let lock = if self.free_selected().is_empty() { "Unlock" } else { "Lock" };
             if ui.add(egui::Button::new(lock).shortcut_text("Ctrl+L")).on_hover_text("A locked markup can be selected but not moved, changed or deleted").clicked() {
                 self.toggle_lock();
@@ -5621,7 +5867,9 @@ impl App {
         if pressed(Key::Delete) || pressed(Key::Backspace) {
             self.delete_selected();
         }
-        if pressed(Key::Enter) {
+        if pressed(Key::Enter) && ctx.input(|i| i.modifiers.alt) {
+            self.toggle_info();
+        } else if pressed(Key::Enter) {
             if let Some(id) = self.sole().filter(|a| a.text_size().is_some()).map(|a| a.id) {
                 if !self.is_locked(id) {
                     self.snapshot();
@@ -5702,6 +5950,11 @@ impl App {
         }
         // Pages being dragged stay where they are.
         if self.page_drag.take().is_some() {
+            return;
+        }
+        // An open properties popover closes first (a pinned one stays).
+        if self.info_pop.is_some() && !self.prefs.props_pinned {
+            self.close_info();
             return;
         }
         // Cancel any gesture in progress (the rest of it is swallowed until release).
@@ -7591,6 +7844,7 @@ impl App {
             Action::Scale => self.scale_win.open,
             Action::Split => self.other.is_some(),
             Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
+            Action::Properties => self.info_pop.is_some() || self.prefs.props_pinned,
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -7648,6 +7902,7 @@ impl App {
             Action::Group => self.group_selected(),
             Action::Ungroup => self.ungroup_selected(),
             Action::Lock => self.toggle_lock(),
+            Action::Properties => self.toggle_info(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -10963,6 +11218,11 @@ impl eframe::App for App {
         // The review row under the pointer is set while its panel draws; start
         // each frame clear so a closed panel leaves no hung highlight.
         self.props_hover = None;
+        if self.prefs.props_pinned && has_doc && !self.overview {
+            egui::Panel::right("properties").resizable(true).default_size(260.0).size_range(200.0..=500.0).frame(egui::Frame::side_top_panel(ui.style()).fill(sheets)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.info_ui(ui));
+            });
+        }
         if self.show_review {
             egui::Panel::right("review").resizable(true).default_size(300.0).size_range(220.0..=600.0).frame(egui::Frame::side_top_panel(ui.style()).fill(sheets)).show(ui, |ui| self.review_panel(ui));
         } else if self.show_stamps {
@@ -10978,6 +11238,7 @@ impl eframe::App for App {
         }
         self.text_editor(&ctx);
         self.dim_editor(&ctx);
+        self.info_popover(&ctx);
         self.field_editor(&ctx);
         self.scale_window(&ctx);
         self.goto_overlay(&ctx);
@@ -11827,6 +12088,88 @@ mod tests {
 
     fn rect(app: &mut App, x: f32, y: f32) -> u64 {
         app.add(0, Kind::Rect { rect: Rect::from_min_size(pos2(x, y), vec2(100.0, 100.0)) })
+    }
+
+    /// Alt+Enter opens the properties beside the selection; what's typed goes on the
+    /// markups as one undo step (not on locked ones, not a note's comment), changes
+    /// their modified date, and Pin keeps them open as a pane.
+    #[test]
+    fn properties_are_typed_in_beside_the_selection() {
+        let (mut app, _dir) = reviewing("properties");
+        app.prefs.author = "Matt".into();
+        let a = rect(&mut app, 10.0, 10.0);
+        let b = rect(&mut app, 200.0, 10.0);
+        let n = app.add(0, Kind::Text { pos: pos2(10.0, 300.0), box_w: 200.0, text: "Note".into(), size: 12.0 });
+        app.changed();
+        app.save_sidecar();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let events = if matches!(events.first(), Some(egui::Event::ModifiersChanged(_))) { events } else { [vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)], events].concat() };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                app.shortcuts(ui.ctx());
+                app.info_popover(ui.ctx());
+            })
+            .textures_delta.clear();
+        };
+        let alt_enter = || vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::ALT }];
+        // Nothing selected: nothing opens.
+        frame(&mut app, alt_enter());
+        assert!(app.info_pop.is_none());
+        app.selected = vec![a, b];
+        frame(&mut app, alt_enter());
+        let pop = app.info_pop.as_mut().expect("open");
+        assert_eq!((pop.ids.clone(), pop.author.as_str()), (vec![a, b], "Matt"));
+        pop.subject = "Flashing".into();
+        pop.comment = "Lap 4\" min".into();
+        pop.edited = [true, true, false];
+        let steps = app.undo.len();
+        frame(&mut app, vec![]);
+        app.commit_info();
+        assert_eq!(app.undo.len(), steps + 1, "one undo step");
+        let info = |app: &App, id: u64| app.find(id).unwrap().info.clone();
+        assert_eq!((info(&app, a).subject.as_str(), info(&app, b).comment.as_str()), ("Flashing", "Lap 4\" min"));
+        // Saved: changed, by the same author.
+        app.save_sidecar();
+        assert!(info(&app, a).modified.is_some() && info(&app, a).author == "Matt");
+        app.undo();
+        assert_eq!(info(&app, a).subject, "");
+        assert_eq!(app.info_pop.as_ref().unwrap().subject, "", "the fields follow the undo");
+        // A note's text is its comment; a locked markup is left alone.
+        app.selected = vec![b];
+        app.toggle_lock();
+        app.selected = vec![a, b, n];
+        frame(&mut app, vec![]);
+        let pop = app.info_pop.as_mut().unwrap();
+        assert_eq!(pop.ids, vec![a, b, n]);
+        pop.comment = "x".into();
+        pop.subject = "Roof".into();
+        pop.edited = [true, true, false];
+        app.commit_info();
+        assert_eq!((info(&app, a).subject.as_str(), info(&app, a).comment.as_str()), ("Roof", "x"));
+        assert_eq!(info(&app, b).subject, "", "locked");
+        assert_eq!((info(&app, n).subject.as_str(), info(&app, n).comment.as_str()), ("Roof", ""));
+        // Escape closes it; the selection stays.
+        frame(&mut app, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+        assert!(app.info_pop.is_none());
+        assert_eq!(app.selected.len(), 3);
+        // Pinned: open with nothing selected, and kept in prefs.
+        app.set_props_pinned(true);
+        app.selected.clear();
+        frame(&mut app, vec![]);
+        assert!(app.info_pop.is_some() && app.prefs.props_pinned && app.prefs_dirty);
+        frame(&mut app, alt_enter());
+        assert!(app.info_pop.is_none() && !app.prefs.props_pinned);
+        // A name typed in before the first save stays.
+        let c = rect(&mut app, 400.0, 10.0);
+        app.selected = vec![c];
+        app.open_info();
+        let pop = app.info_pop.as_mut().unwrap();
+        pop.author = "Derrick".into();
+        pop.edited = [false, false, true];
+        app.close_info();
+        app.save_sidecar();
+        assert_eq!(info(&app, c).author, "Derrick");
     }
 
     /// Markups get their author and dates as they're saved: made by whoever made them,

@@ -38,6 +38,7 @@ pub enum Action {
     Group,
     Ungroup,
     Lock,
+    Properties,
     InsertPage,
     DuplicatePage,
     ExtractPages,
@@ -75,7 +76,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 64] = [
+    pub const ALL: [Action; 65] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -109,6 +110,7 @@ impl Action {
         Action::Group,
         Action::Ungroup,
         Action::Lock,
+        Action::Properties,
         Action::MatchFormat,
         Action::TurnClockwise,
         Action::TurnCounterclockwise,
@@ -176,6 +178,7 @@ impl Action {
             Action::Group => "Group (Ctrl+G)",
             Action::Ungroup => "Ungroup (Ctrl+Shift+G)",
             Action::Lock => "Lock or unlock (Ctrl+L)",
+            Action::Properties => "Properties: subject, comment, author and dates (Alt+Enter)",
             Action::InsertPage => "Insert a blank page after this one",
             Action::DuplicatePage => "Duplicate this page with its markups",
             Action::ExtractPages => "Extract this page: save it as a PDF of its own, with its markups",
@@ -246,6 +249,7 @@ impl Action {
             Action::Group => "🔗",
             Action::Ungroup => "✂",
             Action::Lock => "🔒",
+            Action::Properties => "🏷",
             Action::InsertPage => "➕",
             Action::DuplicatePage => "📄",
             Action::ExtractPages => "📑",
@@ -305,6 +309,7 @@ impl Action {
             Action::FlipVertical => "Flip up/down",
             Action::Duplicate => "Duplicate",
             Action::Lock => "Lock",
+            Action::Properties => "Properties",
             Action::FitBox => "Fit box to text",
             Action::BringForward => "Bring forward",
             Action::SendBackward => "Send backward",
@@ -393,7 +398,7 @@ impl Action {
         use Action::*;
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | Cut | InsertImage | Stamps | Scale | Snap => 0,
-            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
+            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | Properties | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 | RotatePages => 2,
             _ => 3,
         }
@@ -430,6 +435,7 @@ impl Action {
             FlipHorizontal | FlipVertical => "mirror flip markups",
             Duplicate => "copy clone",
             Lock => "unlock protect freeze pin fix keep",
+            Properties => "info details subject comment description note author who date created modified changed inspector panel",
             FitBox => "shrink tight size note text box callout",
             Delete => "remove erase markups",
             DuplicatePage => "page sheet copy clone repeat",

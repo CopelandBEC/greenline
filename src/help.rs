@@ -78,7 +78,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Ctrl+Shift+V"], "Paste in place: where they were copied from, on the page under the pointer"),
             row(&["Arrows"], "Nudge the selection 1 pixel at this zoom (Shift: 10)"),
             row(&["Ctrl+G", "Ctrl+Shift+G"], "Group / ungroup. Alt+click picks one piece of a group"),
-            row(&["Ctrl+L"], "Lock / unlock: a locked markup can be selected but not moved, changed or deleted"),
+            row(&["Alt+Enter", "Ctrl+L"], "Properties: subject, comment, author and dates (Pin keeps them at the side) / lock or unlock: selectable, not changeable"),
             row(&["Ctrl+R", "Ctrl+Shift+R"], "Rotate 90° clockwise / counterclockwise"),
             row(&["Ctrl+Shift+H", "Ctrl+Shift+J"], "Flip horizontally / vertically"),
             row(&["Ctrl+]", "Ctrl+["], "Bring forward / send backward"),

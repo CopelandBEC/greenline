@@ -87,7 +87,10 @@ impl Info {
                 true
             }
             _ => {
-                a.info.author = author.to_string();
+                // (A name typed in before it was first saved stays; a copy's is replaced.)
+                if a.info.seen.is_some() || a.info.author.trim().is_empty() {
+                    a.info.author = author.to_string();
+                }
                 a.info.created = Some(now);
                 a.info.modified = None;
                 a.info.seen = Some((a.id, look));
@@ -96,8 +99,9 @@ impl Info {
         }
     }
 
-    /// A hash of what `a` is: not its id, page, group, lock or properties (a page
-    /// moved, markups grouped or locked change nothing about them), nor a
+    /// A hash of what `a` is, its subject and comment included: not its id, page,
+    /// group, lock, author or dates (a page moved, markups grouped or locked change
+    /// nothing about them), nor a
     /// measurement's value (worked out from its points, in the units shown).
     /// Hashed as it's written out, without a copy.
     fn look(a: &mut Annot) -> u64 {
@@ -113,7 +117,9 @@ impl Info {
                 Ok(())
             }
         }
-        let info = std::mem::take(&mut a.info);
+        let mut info = std::mem::take(&mut a.info);
+        a.info.subject = std::mem::take(&mut info.subject);
+        a.info.comment = std::mem::take(&mut info.comment);
         let kept = (a.id, a.page, a.group.take(), std::mem::replace(&mut a.style.locked, false));
         (a.id, a.page) = (0, 0);
         let value = match &mut a.kind {
@@ -126,6 +132,8 @@ impl Info {
         if let (Kind::Measure { value: v, .. }, Some(value)) = (&mut a.kind, value) {
             *v = value;
         }
+        info.subject = std::mem::take(&mut a.info.subject);
+        info.comment = std::mem::take(&mut a.info.comment);
         a.info = info;
         h.0
     }
