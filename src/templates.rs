@@ -72,7 +72,7 @@ fn walk(root: &Path, d: &Path, depth: usize, out: &mut Vec<Template>) {
             if depth < 2 && !e.file_name().to_string_lossy().starts_with('.') {
                 walk(root, &p, depth + 1, out);
             }
-        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) {
+        } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")) && !e.file_name().to_string_lossy().starts_with('.') {
             let group = p.parent().and_then(|q| q.strip_prefix(root).ok()).map(|g| g.to_string_lossy().replace('\\', "/")).unwrap_or_default();
             let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             out.push(Template { group, name, path: p });

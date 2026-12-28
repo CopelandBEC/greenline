@@ -352,6 +352,8 @@ impl Library {
                 }
             }
             files.sort();
+            // (Not hidden ones: a Mac's ._ files beside each on a shared drive.)
+            files.retain(|f| !f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
             for f in files {
                 lib.add_file(&f, tag);
             }

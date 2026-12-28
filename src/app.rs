@@ -2383,9 +2383,10 @@ impl App {
     /// be on a slow network drive); the pickers show it when it's in.
     fn reload_patterns(&mut self) {
         let (tx, rx) = mpsc::channel();
-        let dirs = crate::team::pattern_dirs(self.prefs.team_dir.as_deref(), self.prefs.pattern_dir.as_deref());
+        let (team, older) = (self.prefs.team_dir.clone(), self.prefs.pattern_dir.clone());
         let ctx = self.repaint.clone();
         std::thread::spawn(move || {
+            let dirs = crate::team::pattern_dirs(team.as_deref(), older.as_deref());
             let _ = tx.send(patterns::Library::load(&dirs));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();

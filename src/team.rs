@@ -106,7 +106,9 @@ pub fn summary(team: &Path) -> String {
             rd.flatten()
                 .map(|e| e.path())
                 .map(|p| {
-                    if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                        0
+                    } else if p.is_dir() {
                         if depth < 1 { go(&p, depth + 1, exts) } else { 0 }
                     } else {
                         usize::from(p.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str())))
