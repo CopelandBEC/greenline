@@ -13556,20 +13556,23 @@ fn arc_steps(turn: f32, width: f32) -> usize {
     (turn / step).ceil().clamp(2.0, most) as usize
 }
 
-/// `painter`, its clip a hair smaller for every other run of `BATCH` markups
+/// `painter`, its clip a hair taller for every other run of `BATCH` markups
 /// (the `n`th being drawn). egui puts everything drawn in a row under one clip
 /// and texture into one mesh; with a thousand markups or more in view that
 /// mesh runs to hundreds of thousands of vertices, and growing it (copying, and
-/// fresh memory each frame) took longer than tessellating it: in runs of about
-/// a thousand shapes, about a third as long. The clip still rounds to the same
-/// pixels, so nothing shows; it only starts a new mesh (another draw call).
+/// fresh memory each frame) cost more than tessellating it (a frame's
+/// tessellation took 22–35% less once split). The renderer rounds the clip to
+/// whole pixels, and layout puts edges on whole or half pixels, which a
+/// thousandth more rounds the same way (a thousandth less would drop a row at
+/// a half pixel, as at 150% scaling); so it only starts a new mesh (another draw call).
 fn batch(painter: &Painter, n: usize) -> Painter {
     const BATCH: usize = 64;
-    if (n / BATCH) % 2 == 0 {
-        return painter.clone();
+    let mut p = painter.clone();
+    if (n / BATCH) % 2 == 1 {
+        let c = painter.clip_rect();
+        p.set_clip_rect(Rect::from_min_max(c.min, c.max + vec2(0.0, 1e-3)));
     }
-    let c = painter.clip_rect();
-    painter.with_clip_rect(Rect::from_min_max(c.min, c.max - vec2(0.0, 1e-3)))
+    p
 }
 
 /// Paints prims for a page whose top-left is at `origin` on screen, drawn at
@@ -18423,6 +18426,25 @@ mod tests {
         for (n, t) in names.iter().zip(parts) {
             eprintln!("  {n}: {:?}/frame", t / frames);
         }
+    }
+
+    /// Many markups in view are tessellated into several meshes (`batch`), not
+    /// one huge one, and still in the order drawn.
+    #[test]
+    fn many_markups_draw_in_several_meshes() {
+        let mut app = busy_app_with(400);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                app.canvas = ui.max_rect();
+                app.paint(ui);
+            });
+        });
+        let meshes = ctx.tessellate(out.shapes, 1.0).into_iter().filter(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_))).count();
+        assert!(meshes >= 400 / 64, "{meshes} meshes");
+        assert_eq!(batch(&ctx.layer_painter(egui::LayerId::background()), 0).clip_rect(), ctx.layer_painter(egui::LayerId::background()).clip_rect());
     }
 
     #[test]
