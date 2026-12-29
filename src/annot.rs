@@ -65,6 +65,100 @@ pub struct Info {
     /// (a reply doesn't change it), and not copied with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
+    /// Placed by a counting tool: which count, and its number there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<Count>,
+}
+
+/// How a tool counts what it places (`chest::Saved::count`): numbered from
+/// `start` (on each page again, if `per_page`), and with a sequence each mark
+/// labelled `prefix` + number + `suffix` in its subject and in its notes'
+/// `{n}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountSet {
+    pub sequence: bool,
+    pub prefix: String,
+    pub suffix: String,
+    pub start: u32,
+    pub per_page: bool,
+}
+
+impl Default for CountSet {
+    fn default() -> Self {
+        CountSet { sequence: false, prefix: String::new(), suffix: String::new(), start: 1, per_page: false }
+    }
+}
+
+impl CountSet {
+    /// What mark `n` is called: its number, with a sequence's prefix and suffix.
+    pub fn label(&self, n: u32) -> String {
+        if self.sequence {
+            format!("{}{n}{}", self.prefix, self.suffix)
+        } else {
+            n.to_string()
+        }
+    }
+}
+
+/// A mark of a count: placed by the tool `tool` (its id; `name` as it was
+/// then), number `n`, counted as the tool said (`set`). `subject` and `text`
+/// are its subject and words as saved (`{n}` where the number goes), to
+/// number again by `Renumber` while they're still as numbered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Count {
+    pub tool: String,
+    pub name: String,
+    pub n: u32,
+    pub set: CountSet,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl Count {
+    /// Mark `n`'s subject, with a sequence: the saved one's `{n}` filled in, or
+    /// the label after it (alone, if it had none); without, the saved one.
+    pub fn subject_for(&self, n: u32) -> String {
+        let label = self.set.label(n);
+        if !self.set.sequence {
+            self.subject.clone()
+        } else if self.subject.contains("{n}") {
+            self.subject.replace("{n}", &label)
+        } else if self.subject.trim().is_empty() {
+            label
+        } else {
+            format!("{} {label}", self.subject.trim_end())
+        }
+    }
+
+    /// Numbers `a` (a mark) as mark `n`: its subject and its words' `{n}`,
+    /// each left alone once changed by hand from what it was numbered.
+    pub fn number(a: &mut Annot, n: u32) {
+        let Some(c) = a.info.count.as_mut() else { return };
+        let (old_subject, old_label) = (c.subject_for(c.n), c.set.label(c.n));
+        c.n = n;
+        let (subject, label) = (c.subject_for(n), c.set.label(n));
+        let saved = c.text.clone();
+        let fresh = a.info.subject == c.subject;
+        if fresh || a.info.subject == old_subject {
+            a.info.subject = subject;
+        }
+        if let (Some(saved), Some(text)) = (saved, a.text_mut()) {
+            if *text == saved || *text == saved.replace("{n}", &old_label) {
+                *text = saved.replace("{n}", &label);
+            }
+        }
+    }
+
+    /// Makes `a` (as a tool placed it) mark `n` of the tool `tool` (`id`, `name`).
+    pub fn mark(a: &mut Annot, id: &str, name: &str, set: &CountSet, n: u32) {
+        let text = a.text().contains("{n}").then(|| a.text().to_string());
+        a.info.count = Some(Count { tool: id.into(), name: name.into(), n, set: set.clone(), subject: a.info.subject.clone(), text });
+        Count::number(a, n);
+    }
 }
 
 /// A reply on a markup: who wrote what, when.
@@ -173,7 +267,7 @@ impl Info {
 
     /// A copy's properties: its subject and comment; who made it and when are the copy's own.
     pub fn copied(&self) -> Info {
-        Info { subject: self.subject.clone(), comment: self.comment.clone(), ..Info::default() }
+        Info { subject: self.subject.clone(), comment: self.comment.clone(), count: self.count.clone(), ..Info::default() }
     }
 
     /// Whether it has a comment of its own: not a note (its text is) nor a

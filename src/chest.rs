@@ -9,11 +9,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
     pub name: String,
     /// On page 0, their bounds' top-left at the origin.
     pub markups: Vec<Annot>,
+    /// Its own (kept through a rename), naming the count its marks belong to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// Each placing counted (and numbered, with a sequence) as it's placed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<crate::annot::CountSet>,
 }
 
 impl Saved {
@@ -90,6 +96,13 @@ impl Chest {
         let all = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("tools").and_then(|t| t.as_array()).map(|t| t.len()));
         match serde_json::from_slice::<Chest>(&bytes) {
             Ok(mut c) => {
+                // Tools from before counts: each its own id now, the same each time
+                // it's read until it's saved.
+                for i in 0..c.tools.len() {
+                    if c.tools[i].id.is_empty() {
+                        c.tools[i].id = format!("{:016x}", crate::sidecar::fnv(format!("{}\u{0}{i}", c.tools[i].name).as_bytes()));
+                    }
+                }
                 if all.is_some_and(|n| n > c.tools.len()) {
                     c.unread = Some(format!("{} tool(s) in {} were made by a newer Greenline", all.unwrap_or(0) - c.tools.len(), path.display()));
                 }
@@ -552,7 +565,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             });
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
             match weighed.filter(|(t, (c, fill))| pictured(t) && total + c <= MAX_TEAM_COST && filling + fill <= MAX_TEAM_FILL_WORK) {
-                Some((t, (c, fill))) => match Some(make(&name, &t.markups)).filter(sane) {
+                Some((t, (c, fill))) => match Some(make(&name, &t.markups)).filter(sane).map(|made| counted_as(made, &t, f)) {
                     Some(t) => {
                         total += c;
                         filling += fill;
@@ -618,7 +631,9 @@ pub fn make(name: &str, src: &[Annot]) -> Saved {
         .map(|(i, a)| {
             let n = groups.len() as u64 + 1;
             let group = a.group.map(|g| *groups.entry(g).or_insert(n));
-            let mut b = Annot { id: i as u64 + 1, page: 0, group, info: a.info.copied(), ..(*a).clone() };
+            // Not a mark of a count it was placed for (the tool's own count is its setting).
+            let info = crate::annot::Info { count: None, ..a.info.copied() };
+            let mut b = Annot { id: i as u64 + 1, page: 0, group, info, ..(*a).clone() };
             b.style.locked = false;
             // Placed as markups, to be picked; a break line without its erased area is a line.
             b.style.flat = false;
@@ -631,7 +646,32 @@ pub fn make(name: &str, src: &[Annot]) -> Saved {
             b
         })
         .collect();
-    Saved { name: name.trim().to_string(), markups }
+    Saved { name: name.trim().to_string(), markups, ..Default::default() }
+}
+
+/// `made` (a team tool made again), counting as `read` said, within reason,
+/// under `read`'s id (else one from its file and name, the same each time).
+fn counted_as(mut made: Saved, read: &Saved, file: &Path) -> Saved {
+    let cap = |s: &str| s.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
+    made.id = match cap(&read.id) {
+        id if !id.is_empty() => id,
+        _ => format!("{:016x}", crate::sidecar::fnv(format!("{}\u{0}{}", file.display(), made.name).as_bytes())),
+    };
+    made.count = read.count.as_ref().map(|c| crate::annot::CountSet { prefix: cap(&c.prefix), suffix: cap(&c.suffix), start: c.start.min(999_999), ..c.clone() });
+    made
+}
+
+/// A new tool id, unlike any in `taken`.
+pub fn new_id(name: &str, taken: &[Saved]) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut k = 0u64;
+    loop {
+        let id = format!("{:016x}", crate::sidecar::fnv(format!("{name}\u{0}{now}\u{0}{k}").as_bytes()));
+        if !taken.iter().any(|t| t.id == id) {
+            return id;
+        }
+        k += 1;
+    }
 }
 
 /// A name to start from: its subject, or the words of a note, or its kind.
@@ -735,7 +775,10 @@ mod tests {
         let mut c = Chest::default();
         c.tools.push(make("One", &[rect(0.0, 0.0, None)]));
         c.save_to(&path).unwrap();
-        assert_eq!(Chest::load_from(&path).tools, c.tools);
+        let first = Chest::load_from(&path).tools;
+        assert!(!first[0].id.is_empty() && first == Chest::load_from(&path).tools, "one from before counts: an id, the same each time");
+        c.tools[0].id = first[0].id.clone();
+        assert_eq!(first, c.tools);
 
         // One tool from a newer Greenline: the rest still load, and the file is kept before saving.
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -763,6 +806,8 @@ mod tests {
 
         // A set to share, read back as the team's: named by its file; a missing picture counted.
         let mut t = make("Seal", &[rect(0.0, 0.0, None)]);
+        t.id = "seal".into();
+        t.count = Some(crate::annot::CountSet { sequence: true, prefix: "S".repeat(100), ..Default::default() });
         t.markups[0].kind = Kind::Image { rect: Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), image: "00000000deadbeef.png".into(), name: "Seal".into() };
         let set = dir.join("Envelope.json");
         assert_eq!(write_set(&set, &[t.clone(), make("Box", &[rect(0.0, 0.0, None)])]).unwrap(), (1, None));
@@ -770,7 +815,10 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].name, "Envelope");
-        assert_eq!(sets[0].tools[0], t);
+        assert_eq!(sets[0].tools[0].count.as_ref().unwrap().prefix.len(), 40, "a label within reason");
+        t.count.as_mut().unwrap().prefix = "S".repeat(40);
+        assert_eq!(sets[0].tools[0], t, "its id and count kept");
+        assert!(!sets[0].tools[1].id.is_empty(), "one without an id gets one from its file and name");
         // A picture that isn't what its name says is refused, not stored.
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
         v["images"] = serde_json::json!({"00000000deadbeef.png": "00ff"});
@@ -918,19 +966,19 @@ mod tests {
         zig.style.hatch = hatch((20000.0, 0.02));
         assert!(cost(&zig).is_none(), "a sliver of a tile");
         zig.style.hatch = hatch((8.0, 8.0));
-        assert!(measured(&Saved { name: "z".into(), markups: vec![zig.clone()] }).is_none(), "clipping too much: many strokes, many corners");
+        assert!(measured(&Saved { name: "z".into(), markups: vec![zig.clone()], ..Default::default() }).is_none(), "clipping too much: many strokes, many corners");
         let mut area = rect(0.0, 0.0, None);
         area.kind = Kind::Rect { rect: Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)) };
         area.style.hatch = hatch((8.0, 8.0));
-        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()] }).is_some(), "an ordinary hatched area");
+        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()], ..Default::default() }).is_some(), "an ordinary hatched area");
         area.kind = Kind::Rect { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
-        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()] }).is_some(), "a sheet-size hatched area");
+        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()], ..Default::default() }).is_some(), "a sheet-size hatched area");
         area.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
-        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()] }).is_some(), "a hatched cloud");
+        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()], ..Default::default() }).is_some(), "a hatched cloud");
         area.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
-        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()] }).is_some(), "a sheet-size hatched cloud");
+        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()], ..Default::default() }).is_some(), "a sheet-size hatched cloud");
         area.kind = Kind::Poly { pts: (0..300).map(|i| { let t = i as f32 / 300.0 * std::f32::consts::TAU; pos2(300.0 + 250.0 * t.cos(), 300.0 + 200.0 * t.sin()) }).collect(), closed: true };
-        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()] }).is_some(), "a hatched polygon of 300 corners");
+        assert!(cost(&area).is_some() && measured(&Saved { name: "a".into(), markups: vec![area.clone()], ..Default::default() }).is_some(), "a hatched polygon of 300 corners");
         // Shapes whose clipping is slow for their size: cut short, and in good time.
         let started = std::time::Instant::now();
         let mut flat = rect(0.0, 0.0, None);
@@ -939,32 +987,32 @@ mod tests {
             pattern: std::sync::Arc::new(crate::patterns::Hatch { name: "v".into(), tile: vec2(50.0, 1.0), line_width: 0.1, lines: (0..80).map(|k| [pos2(k as f32 / 80.0, 0.0), pos2(k as f32 / 80.0, 1.0)]).collect(), dots: vec![] }),
             scale: 1.0,
         });
-        let (_, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, MAX_CLIPPING, MAX_FILL_WORK);
+        let (_, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()], ..Default::default() }, MAX_CLIPPING, MAX_FILL_WORK);
         assert!(work > 0.0 && work <= MAX_CLIPPING, "a flat zigzag: {work}");
         // (Another shape: the first is remembered, which costs nothing to draw again.)
         flat.kind = Kind::Poly { pts: (0..1990).map(|i| pos2(i as f32 * 401.0 / 1990.0, (i % 2) as f32)).collect(), closed: true };
-        let (short, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, 1000.0, MAX_FILL_WORK);
+        let (short, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()], ..Default::default() }, 1000.0, MAX_FILL_WORK);
         assert!(short.is_none() && work <= 1000.0, "cut short within what was left");
         flat.kind = Kind::Cloud { rect: Rect::from_min_max(pos2(7900.0, 60.0), pos2(0.0, 0.0)) };
         flat.style.hatch = hatch((20.0, 1.0));
-        let _ = measured(&Saved { name: "f".into(), markups: vec![flat] });
+        let _ = measured(&Saved { name: "f".into(), markups: vec![flat], ..Default::default() });
         assert!(started.elapsed().as_secs_f32() < 2.0, "{:?}", started.elapsed());
         let mut cloud = rect(0.0, 0.0, None);
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(19000.0, 19000.0)) };
         cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a fill of many thousand points");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()], ..Default::default() }).is_none(), "a fill of many thousand points");
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_some(), "an ordinary filled cloud");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()], ..Default::default() }).is_some(), "an ordinary filled cloud");
         // A hatch's outline is cut into triangles as its tint when zoomed out, fill or not.
         cloud.style.fill = None;
         cloud.kind = Kind::Cloud { rect: Rect::from_min_max(pos2(19000.0, 19000.0), Pos2::ZERO) };
         cloud.style.hatch = hatch((400.0, 400.0));
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a hatch outline of many thousand points");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()], ..Default::default() }).is_none(), "a hatch outline of many thousand points");
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_some(), "a hatched sheet-size cloud");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()], ..Default::default() }).is_some(), "a hatched sheet-size cloud");
         cloud.style.hatch = None;
         cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone(); 4] }).is_some(), "filled sheet-size clouds");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone(); 4], ..Default::default() }).is_some(), "filled sheet-size clouds");
         // A thin crescent: few points, but cutting it into triangles takes about their cube.
         let arc = |r: f32| (0..1000).map(move |i| {
             let t = (i as f32 / 999.0) * 300f32.to_radians();
@@ -974,7 +1022,7 @@ mod tests {
         pts.rotate_left(1);
         cloud.kind = Kind::Poly { pts, closed: true };
         let started = std::time::Instant::now();
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_none(), "a crescent");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud], ..Default::default() }).is_none(), "a crescent");
         assert!(started.elapsed().as_secs_f32() < 1.0, "{:?}", started.elapsed());
         // A box of no width isn't one.
         tall["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(-20000.0);
