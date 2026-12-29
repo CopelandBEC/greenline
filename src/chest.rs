@@ -265,7 +265,12 @@ pub fn cost(a: &Annot) -> Option<f64> {
         } as f64;
         for l in &lt.lines {
             // As Bluebeam's files have them: lengths not below zero, offsets near the line.
-            if l.offset.abs() > 100.0 || l.comps.iter().any(|c| matches!(c, crate::patterns::Comp::Dash(x) | crate::patterns::Comp::Space(x) if *x < 0.0)) {
+            let backwards = |c: &crate::patterns::Comp| match c {
+                crate::patterns::Comp::Dash(x) | crate::patterns::Comp::Space(x) => *x < 0.0,
+                crate::patterns::Comp::Symbol { left, right, stretch, .. } => *left < 0.0 || *right < 0.0 || *stretch <= 0.0,
+                crate::patterns::Comp::Dot => false,
+            };
+            if l.offset.abs() > 100.0 || l.comps.iter().any(backwards) {
                 return None;
             }
             let mut period = 0.0;
@@ -721,6 +726,12 @@ mod tests {
         w["tools"][1]["markups"][0]["style"] = serde_json::json!({"line": {"name": "x", "scale_with_width": false, "lines": [{"offset": 0.0, "comps": [{"Dash": -1.0}, {"Space": 2.0}]}]}});
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "negative dash");
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 0.0, "comps": [{"Symbol": {"left": -19.0, "right": 0.0, "stretch": 1.0, "fill": false, "paths": []}}, {"Dash": 20.0}]});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "a symbol taking room backwards");
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"][0]["comps"][0]["Symbol"]["left"] = serde_json::json!(1.0);
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2, "the same symbol the right way round");
         w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 5000.0, "comps": [{"Dash": 1.0}]});
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "far offset");
