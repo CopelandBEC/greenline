@@ -4,6 +4,7 @@
 pub mod annot;
 pub mod app;
 pub mod carry;
+pub mod chest;
 pub mod cli;
 pub mod filter;
 pub mod fonts;
