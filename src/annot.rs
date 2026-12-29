@@ -566,31 +566,38 @@ pub fn wrap_b(text: &str, size: f32, max_w: f32, bold: bool) -> Vec<String> {
 /// character's width. Lines break at spaces (the space belongs to neither
 /// line) and at newlines (kept as breaks); a word too wide alone is broken.
 pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range<usize>> {
-    // Summed in order, character by character, as the lines' text would be.
-    let width = |r: std::ops::Range<usize>| -> f32 { w[r].iter().sum() };
+    // Summed in order, character by character, as the lines' text would be:
+    // a line's width is kept as it grows (the same sums, in the same order),
+    // so long text wraps in time proportional to its length.
+    let more = |from: f32, r: std::ops::Range<usize>| -> f32 { w[r].iter().fold(from, |s, x| s + x) };
     let mut out = Vec::new();
     let mut start = 0;
     for para in chars.split(|&c| c == '\n') {
         let end = start + para.len();
         let mut line = start..start;
+        let mut lw = 0.0f32;
         let mut ws = start;
         for word in para.split(|&c| c == ' ') {
             let word_r = ws..ws + word.len();
             ws = word_r.end + 1;
-            let candidate = if line.is_empty() { word_r.clone() } else { line.start..word_r.end };
-            if width(candidate.clone()) <= max_w || line.is_empty() && width(word_r.clone()) <= max_w {
+            let (candidate, cw) = if line.is_empty() { (word_r.clone(), more(0.0, word_r.clone())) } else { (line.start..word_r.end, more(lw, line.end..word_r.end)) };
+            if cw <= max_w || line.is_empty() && more(0.0, word_r.clone()) <= max_w {
                 line = candidate;
+                lw = cw;
                 continue;
             }
             if !line.is_empty() {
                 out.push(std::mem::replace(&mut line, word_r.start..word_r.start));
+                lw = 0.0;
             }
             // Break a word that alone is too wide.
             for i in word_r {
-                if !line.is_empty() && width(line.clone()) + w[i] > max_w {
+                if !line.is_empty() && lw + w[i] > max_w {
                     out.push(std::mem::replace(&mut line, i..i));
+                    lw = 0.0;
                 }
                 line = if line.is_empty() { i..i + 1 } else { line.start..i + 1 };
+                lw += w[i];
             }
         }
         out.push(line);
@@ -2038,6 +2045,15 @@ mod tests {
             out.push(line);
         }
         out
+    }
+
+    #[test]
+    fn long_text_wraps_in_time() {
+        let text = "a ".repeat(20000);
+        let started = std::time::Instant::now();
+        let lines = wrap(&text, 4.0, 9000.0);
+        assert!(started.elapsed().as_secs_f32() < 0.5, "{:?}", started.elapsed());
+        assert!(!lines.is_empty());
     }
 
     #[test]

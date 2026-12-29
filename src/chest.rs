@@ -374,8 +374,14 @@ pub fn weigh(t: &Saved, clip: f64) -> (Option<(f64, f64)>, f64) {
         }
         used += points_in(&prims);
         // A fill is cut into triangles on screen, which takes about its points squared.
-        let big_fill = prims.iter().any(|p| matches!(p, crate::annot::Prim::Fill { pts, .. } if pts.len() > MAX_FILLED_OUTLINE));
-        fills += prims.iter().map(|p| if let crate::annot::Prim::Fill { pts, .. } = p { (pts.len() as f64).powi(2) } else { 0.0 }).sum::<f64>();
+        // So is a hatch's outline, when zoomed out too far to see its lines (its tint).
+        let filled = |p: &crate::annot::Prim| match p {
+            crate::annot::Prim::Fill { pts, .. } => Some(pts.len()),
+            crate::annot::Prim::Segments { tint: Some((pts, _)), .. } => Some(pts.len()),
+            _ => None,
+        };
+        let big_fill = prims.iter().filter_map(filled).any(|n| n > MAX_FILLED_OUTLINE);
+        fills += prims.iter().filter_map(filled).map(|n| (n as f64).powi(2)).sum::<f64>();
         if more || big_fill || used > MAX_COST || fills > MAX_FILL_WORK {
             return (None, clipped);
         }
@@ -905,7 +911,14 @@ mod tests {
         cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
         assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a fill of many thousand points");
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_some(), "an ordinary filled cloud");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_some(), "an ordinary filled cloud");
+        // A hatch's outline is cut into triangles as its tint when zoomed out, fill or not.
+        cloud.style.fill = None;
+        cloud.kind = Kind::Cloud { rect: Rect::from_min_max(pos2(19000.0, 19000.0), Pos2::ZERO) };
+        cloud.style.hatch = hatch((400.0, 400.0));
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a hatch outline of many thousand points");
+        cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_some(), "a hatched sheet-size cloud");
         // A box of no width isn't one.
         tall["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(-20000.0);
         let t: Saved = serde_json::from_value(tall["tools"][1].clone()).unwrap();
