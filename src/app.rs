@@ -12488,8 +12488,7 @@ impl App {
                 let key = (sidecar::fnv(note.as_bytes()) ^ sidecar::fnv(details.as_bytes()).rotate_left(1) ^ width.to_bits() as u64, *kind);
                 if let Some(&(k, h)) = heights.get(id) {
                     let probe = Rect::from_min_size(ui.cursor().min + vec2(0.0, skipped), vec2(width, h));
-                    // (Not the row with keyboard focus: kept, so the focus stays on it.)
-                    if k == key && !ui.is_rect_visible(probe) && ui.memory(|m| m.focused()) != Some(ui.next_auto_id()) {
+                    if k == key && !ui.is_rect_visible(probe) {
                         skipped += h + gap;
                         // Its id used as laying it out would, so the rows after keep theirs.
                         ui.skip_ahead_auto_ids(1);
