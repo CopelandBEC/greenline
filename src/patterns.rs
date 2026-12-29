@@ -533,11 +533,17 @@ thread_local! {
 /// whether a pattern wanted more. A team tool's drawing is measured so, before
 /// it is ever drawn without a limit.
 pub fn within<R>(points: f64, f: impl FnOnce() -> R) -> (R, bool) {
-    let before = BUDGET.with(|b| b.replace(Some(points)));
-    let wanted = WANTED_MORE.with(|w| w.replace(false));
+    /// Puts the budget back as it was, even if `f` panics.
+    struct Restore(Option<f64>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUDGET.with(|b| b.set(self.0));
+            WANTED_MORE.with(|w| w.set(self.1));
+        }
+    }
+    let _restore = Restore(BUDGET.with(|b| b.replace(Some(points))), WANTED_MORE.with(|w| w.replace(false)));
     let r = f();
-    let more = WANTED_MORE.with(|w| w.replace(wanted));
-    BUDGET.with(|b| b.set(before));
+    let more = WANTED_MORE.with(|w| w.get());
     (r, more)
 }
 

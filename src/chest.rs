@@ -159,7 +159,7 @@ pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<(usize, Option<
         too_big = Some(format!("it has more than {MAX_PICTURES} pictures"));
     } else if tools.len() > MAX_TOOLS {
         too_big = Some(format!("only its first {MAX_TOOLS} tools will be listed"));
-    } else if let Some(t) = tools.iter().find(|t| !serde_json::to_value(t).is_ok_and(|v| sane_json(&v)) || !sane(t) || tool_cost(t).is_none()) {
+    } else if let Some(t) = tools.iter().find(|t| !serde_json::to_value(t).is_ok_and(|v| sane_json(&v)) || !sane(t) || tool_cost(t).is_none() || measured(t).is_none()) {
         too_big.get_or_insert(format!("\"{}\" is too large to share", t.name));
     }
     Ok((missing, too_big))
@@ -226,6 +226,11 @@ const MAX_TEAM_PIXELS: u64 = 64 << 20;
 const MAX_PATTERN_LINES: usize = 8;
 const MAX_PATTERN_COMPS: usize = 64;
 const MAX_HATCH_PARTS: usize = 256;
+/// Points around a hatched markup's outline, and a filled one's, in a team tool.
+const MAX_HATCHED_OUTLINE: usize = 500;
+const MAX_FILLED_OUTLINE: usize = 4000;
+/// Estimated work spent weighing a team folder's tools, kept or not, before the rest are left unread.
+const MAX_TEAM_WEIGHING: f64 = 3.0 * MAX_TEAM_COST;
 
 /// About how much drawing `a` takes, worked out from its points and look
 /// alone (without drawing it); `None` if its line type or hatch is past what
@@ -304,11 +309,17 @@ pub fn cost(a: &Annot) -> Option<f64> {
         // Its strokes near their tile (they may run over its edge a little), as Bluebeam's are.
         let near = |p: &Pos2| p.x.abs() <= 4.0 && p.y.abs() <= 4.0;
         let wild = h.pattern.lines.iter().flatten().any(|p| !near(p)) || h.pattern.dots.iter().any(|(p, d)| !near(p) || d.abs() > 100.0);
-        if wild || !(tile.x > 0.0 && tile.y > 0.0) || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
+        // Tiles of a point or more, not drawn out to a sliver, inside outlines of not too many points:
+        // clipping a hatch takes about its strokes times the outline's edges near each.
+        let sliver = tile.x.max(tile.y) > 50.0 * tile.x.min(tile.y);
+        if wild || !(tile.x >= 1.0 && tile.y >= 1.0) || sliver || points > MAX_HATCHED_OUTLINE || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
             return None;
         }
         let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
-        work += (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
+        // (A cloud's scallops and a stroke's width reach past its points.)
+        let area = area.expand(16.0);
+        let strokes = (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
+        work += strokes * (1.0 + points as f64 / 50.0);
     }
     (work.is_finite() && work >= 0.0).then_some(work)
 }
@@ -336,7 +347,9 @@ pub fn measured(t: &Saved) -> Option<f64> {
     for a in &t.markups {
         let (prims, more) = crate::patterns::within(MAX_COST - used, || a.prims());
         used += points_in(&prims);
-        if more || used > MAX_COST {
+        // A fill is cut into triangles on screen, which takes about its points squared.
+        let big_fill = prims.iter().any(|p| matches!(p, crate::annot::Prim::Fill { pts, .. } if pts.len() > MAX_FILLED_OUTLINE));
+        if more || big_fill || used > MAX_COST {
             return None;
         }
     }
@@ -388,6 +401,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut sets = Vec::new();
     let mut problems = Vec::new();
     let mut total = 0.0;
+    let mut weighing = 0.0;
     let mut pixels: u64 = 0;
     let mut refused: BTreeSet<String> = BTreeSet::new();
     // Pictures counted already: one seal carried by many sets counts once.
@@ -460,7 +474,15 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             // Weighed before anything of it is drawn (`make` works out its bounds).
             let read = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok() } else { None };
             // Estimated first (hatches, whose drawing isn't held back), then drawn under a limit and counted.
-            let weighed = read.filter(|t| tool_cost(t).is_some()).and_then(|t| measured(&t).map(|c| (t, c)));
+            let estimate = read.as_ref().and_then(tool_cost);
+            if let Some(e) = estimate {
+                weighing += e;
+            }
+            if weighing > MAX_TEAM_WEIGHING {
+                problems.push(format!("{}: the team's tools take too long to read; the rest are left out", f.display()));
+                break;
+            }
+            let weighed = read.filter(|_| estimate.is_some()).and_then(|t| measured(&t).map(|c| (t, c)));
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
             match weighed.filter(|(t, c)| pictured(t) && total + c <= MAX_TEAM_COST) {
                 Some((t, c)) => match Some(make(&name, &t.markups)).filter(sane) {
@@ -799,6 +821,29 @@ mod tests {
         assert!(measured(&t).is_none(), "costly as drawn");
         std::fs::write(&set, serde_json::to_vec(&tall).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "a tall dotted box");
+        // Hatches past what clipping can take quickly, and a fill too big to cut into triangles.
+        let hatch = |tile: (f32, f32)| {
+            Some(crate::patterns::HatchFill {
+                pattern: std::sync::Arc::new(crate::patterns::Hatch { name: "h".into(), tile: vec2(tile.0, tile.1), line_width: 0.1, lines: vec![[pos2(0.0, 0.0), pos2(1.0, 0.0)]], dots: vec![] }),
+                scale: 1.0,
+            })
+        };
+        let mut zig = rect(0.0, 0.0, None);
+        zig.kind = Kind::Poly { pts: (0..1000).map(|i| pos2((i % 500) as f32 * 40.0, if i % 2 == 0 { 0.0 } else { 300.0 })).collect(), closed: true };
+        zig.style.hatch = hatch((20000.0, 0.02));
+        assert!(cost(&zig).is_none(), "a sliver of a tile");
+        zig.style.hatch = hatch((8.0, 8.0));
+        assert!(cost(&zig).is_none(), "an outline of too many points");
+        let mut area = rect(0.0, 0.0, None);
+        area.kind = Kind::Rect { rect: Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)) };
+        area.style.hatch = hatch((8.0, 8.0));
+        assert!(cost(&area).is_some(), "an ordinary hatched area");
+        let mut cloud = rect(0.0, 0.0, None);
+        cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(19000.0, 19000.0)) };
+        cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a fill of many thousand points");
+        cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_some(), "an ordinary filled cloud");
         // A box of no width isn't one.
         tall["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(-20000.0);
         let t: Saved = serde_json::from_value(tall["tools"][1].clone()).unwrap();
