@@ -13893,9 +13893,18 @@ fn sync_carried(c: carry::Carried, sync: Option<(PathBuf, Option<carry::Synced>)
         return (take_carried(c, annots, scales, next_id, accepted) > 0, None);
     };
     match synced {
-        Some(base) => {
-            let Some((m, now)) = carry::merge(&c, annots, &base, next_id) else { return (false, None) };
+        Some(mut base) => {
+            // A merge whose markups never reached the markups file (its save
+            // failed, then Greenline closed) is made again from what was synced before it.
+            let had = carry::markups_hash(annots);
+            if let Some((h, prev)) = base.before.take() {
+                if h == had {
+                    base = *prev;
+                }
+            }
+            let Some((m, mut now)) = carry::merge(&c, annots, &base, next_id) else { return (false, None) };
             if !read_only && now != base {
+                now.before = Some((had, Box::new(base)));
                 let _ = now.save(&file);
             }
             (m.changed(), merged_note(&m, annots))
@@ -18544,6 +18553,38 @@ mod tests {
         let meshes = ctx.tessellate(out.shapes, 1.0).into_iter().filter(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_))).count();
         assert!(meshes >= 400 / 64, "{meshes} meshes");
         assert_eq!(batch(&ctx.layer_painter(egui::LayerId::background()), 0).clip_rect(), ctx.layer_painter(egui::LayerId::background()).clip_rect());
+    }
+
+    /// A merge whose markups never reached the markups file (its save lost) is
+    /// made again next time, not taken as done.
+    #[test]
+    fn a_merge_lost_before_its_save_is_made_again() {
+        let dir = std::env::temp_dir().join(format!("greenline-test-synced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.json");
+        let rect = |id: u64, x: f32| Annot { id, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Rect { rect: Rect::from_min_size(pos2(x, 0.0), vec2(10.0, 10.0)) }, wrap_w: None, group: None, style: Default::default(), info: Default::default() };
+        let c = |annots: Vec<Annot>, origins: Vec<[usize; 3]>| carry::Carried { token: "t".into(), annots, origins, edits_read: true, ..Default::default() };
+        // Taken in first.
+        let (mut annots, mut scales, mut next) = (Vec::new(), Vec::new(), 1);
+        sync_carried(c(vec![rect(1, 0.0)], vec![[0, 0, 0]]), Some((file.clone(), None)), &mut annots, &mut scales, &mut next, &[], false);
+        let saved = annots.clone();
+        // Changed in Revu; merged, but the markups never saved.
+        let back = c(vec![rect(9, 30.0), rect(9, 60.0)], vec![[0, 0, 0], [0, 1, 0]]);
+        let mut merged = saved.clone();
+        let (dirty, _) = sync_carried(back.clone(), Some((file.clone(), carry::Synced::load(&file))), &mut merged, &mut scales, &mut next, &[], false);
+        assert!(dirty);
+        assert_eq!(merged.len(), 2);
+        // Opened again with the markups file as it was: the same merge.
+        let mut again = saved.clone();
+        let mut next2 = first_free_id(&again, &[]);
+        sync_carried(back.clone(), Some((file.clone(), carry::Synced::load(&file))), &mut again, &mut scales, &mut next2, &[], false);
+        assert_eq!(again.iter().map(|a| a.bounds()).collect::<Vec<_>>(), merged.iter().map(|a| a.bounds()).collect::<Vec<_>>());
+        // Once saved, opened again: nothing more.
+        let mut after = merged.clone();
+        let (dirty, note) = sync_carried(back, Some((file.clone(), carry::Synced::load(&file))), &mut after, &mut scales, &mut next, &[], false);
+        assert!(!dirty && note.is_none(), "{note:?}");
+        assert_eq!(after, merged);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -68,6 +68,11 @@ pub struct Carried {
     /// What `merge` matches markups by.
     #[serde(skip)]
     pub origins: Vec<[usize; 3]>,
+    /// Read with what its annotations say now (`read`), so `annots` has the
+    /// edits made to them elsewhere (an export from before 2.3, or one whose
+    /// file couldn't be read through, has them as exported).
+    #[serde(skip)]
+    pub edits_read: bool,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -538,6 +543,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
     }
     c.annots = out;
     c.origins = origins;
+    c.edits_read = written.is_some();
     Some(c)
 }
 
@@ -551,6 +557,16 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
 pub struct Synced {
     pub token: String,
     pub annots: Vec<SyncedAnnot>,
+    /// What was synced before this, and a hash of the markups then
+    /// (`markups_hash`): while the markups file still has those (its save
+    /// since lost), the merge is made from that again, not from this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<(u64, Box<Synced>)>,
+}
+
+/// A hash of markups as saved, for `Synced::before`.
+pub fn markups_hash(annots: &[Annot]) -> u64 {
+    crate::sidecar::fnv(&serde_json::to_vec(annots).unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -563,7 +579,7 @@ impl Synced {
     /// As `c` has its markups, under the ids `ids` (in the same order).
     pub fn of(c: &Carried, ids: impl IntoIterator<Item = u64>) -> Synced {
         let annots = c.origins.iter().zip(&c.annots).zip(ids).map(|((o, a), id)| SyncedAnnot { origin: *o, annot: Annot { id, ..a.clone() } }).collect();
-        Synced { token: c.token.clone(), annots }
+        Synced { token: c.token.clone(), annots, before: None }
     }
 
     pub fn file_for(markups_file: &Path) -> std::path::PathBuf {
@@ -610,6 +626,10 @@ fn body(a: &Annot) -> Annot {
     let mut b = Annot { id: 0, group: None, ..a.clone() };
     b.info.seen = None;
     b.info.replies.clear();
+    // (A count's mark copied in another app is made afresh each time it's read.)
+    if let Some(c) = b.info.count.as_mut() {
+        c.mark = 0;
+    }
     if let Kind::Measure { value, typed: None, .. } = &mut b.kind {
         value.clear();
     }
@@ -670,18 +690,21 @@ fn merge_replies(ours: &mut Vec<crate::annot::Reply>, base: &[crate::annot::Repl
 /// in `Merged::kept`). None if `c` is another export than the one synced.
 /// Also what's now synced.
 pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut u64) -> Option<(Merged, Synced)> {
-    if c.token != synced.token || c.origins.len() != c.annots.len() {
+    // (Without what its annotations say now, it would look as exported: not changes.)
+    if c.token != synced.token || c.origins.len() != c.annots.len() || !c.edits_read {
         return None;
     }
-    let base: HashMap<[usize; 3], &Annot> = synced.annots.iter().map(|s| (s.origin, &s.annot)).collect();
+    // New ids past every one taken before, deleted here since or not: one
+    // left in `synced` must never name another markup.
+    let most = ours.iter().map(|a| a.id).chain(synced.annots.iter().map(|s| s.annot.id)).max().unwrap_or(0);
+    *next_id = (*next_id).max(most + 1);
+    let matched = pair(c, synced);
     let mut m = Merged::default();
-    let mut now = Synced { token: c.token.clone(), annots: Vec::new() };
+    let mut now = Synced { token: c.token.clone(), annots: Vec::new(), before: None };
     let mut groups: HashMap<(u64, usize), u64> = HashMap::new();
     let mut next_group = ours.iter().filter_map(|a| a.group).chain(synced.annots.iter().filter_map(|s| s.annot.group)).max().unwrap_or(0) + 1;
-    let mut seen = std::collections::HashSet::new();
-    for (o, t) in c.origins.iter().zip(&c.annots) {
-        seen.insert(*o);
-        let Some(b) = base.get(o) else {
+    for (ti, (o, t)) in c.origins.iter().zip(&c.annots).enumerate() {
+        let Some(b) = matched[ti].map(|bi| &synced.annots[bi].annot) else {
             // Added there (a copy, or a stroke added to a markup).
             let mut a = t.clone();
             a.id = *next_id;
@@ -714,14 +737,17 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
                 crate::annot::Info::stamp(&mut a, "", 0, true);
                 *mine = a;
                 m.taken += 1;
-            } else {
+            } else if !same(mine, t) {
+                // (Changed the same way in both: nothing to keep over.)
                 m.kept.push(mine.id);
             }
         }
         m.replies += merge_replies(&mut mine.info.replies, &b.info.replies, &t.info.replies);
     }
     // Deleted there.
-    for s in synced.annots.iter().filter(|s| !seen.contains(&s.origin)) {
+    let paired: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
+    for (bi, s) in synced.annots.iter().enumerate().filter(|(bi, _)| !paired.contains(bi)) {
+        let _ = bi;
         let Some(at) = ours.iter().position(|a| a.id == s.annot.id) else { continue };
         if same(&ours[at], &s.annot) && ours[at].info.replies == s.annot.info.replies {
             ours.remove(at);
@@ -731,6 +757,43 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
         }
     }
     Some((m, now))
+}
+
+/// Which of `synced` each of `c`'s markups is (by index), if any. Only one
+/// from the same markup as exported and the same part of it (`Carried::origins`,
+/// not which of its annotations: a copy made in Revu, on a page before it or
+/// in front of it, comes before the original in the file); among those, one
+/// as it was first, then the nearest on the same page.
+fn pair(c: &Carried, synced: &Synced) -> Vec<Option<usize>> {
+    let key = |o: &[usize; 3]| (o[0], o[2]);
+    let mut by: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for (bi, s) in synced.annots.iter().enumerate() {
+        by.entry(key(&s.origin)).or_default().push(bi);
+    }
+    let mut cost = Vec::new();
+    for (ti, (o, t)) in c.origins.iter().zip(&c.annots).enumerate() {
+        for &bi in by.get(&key(o)).into_iter().flatten() {
+            let b = &synced.annots[bi].annot;
+            let d = if same(t, b) {
+                0.0
+            } else if t.page != b.page {
+                continue;
+            } else {
+                1.0 + (t.bounds().center() - b.bounds().center()).length()
+            };
+            cost.push((d, ti, bi));
+        }
+    }
+    cost.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut out = vec![None; c.annots.len()];
+    let mut used = vec![false; synced.annots.len()];
+    for (_, ti, bi) in cost {
+        if out[ti].is_none() && !used[bi] {
+            out[ti] = Some(bi);
+            used[bi] = true;
+        }
+    }
+    out
 }
 
 /// Where the annotations of what a document carries are now, and its pages as they are.
@@ -864,7 +927,7 @@ mod tests {
     }
 
     fn carried(annots: Vec<Annot>, origins: Vec<[usize; 3]>) -> Carried {
-        Carried { token: "t".into(), annots, origins, ..Default::default() }
+        Carried { token: "t".into(), annots, origins, edits_read: true, ..Default::default() }
     }
 
     /// Exported with three markups, taken in as ids 1-3; then changed in Revu and in Greenline.
@@ -908,6 +971,60 @@ mod tests {
         let (again, _) = merge(&back, &mut ours, &now, &mut next).unwrap();
         assert!(!again.changed() && again.kept.is_empty(), "{again:?}");
         assert_eq!(ours, before);
+    }
+
+    /// A copy made in Revu on a page before the original's comes first in the
+    /// file: the original is still told by what it is, not where it comes.
+    #[test]
+    fn a_copy_on_an_earlier_page_is_a_new_markup() {
+        let mut a = rect(1, 0.0);
+        a.page = 1;
+        let first = carried(vec![a.clone()], vec![[0, 0, 0]]);
+        let synced = Synced::of(&first, [1]);
+        let mut ours = vec![a.clone()];
+        ours[0].info.comment = "mine".into();
+        let mut copy = a.clone();
+        copy.page = 0;
+        let back = carried(vec![copy, a], vec![[0, 0, 0], [0, 1, 0]]);
+        let mut next = 2;
+        let (m, now) = merge(&back, &mut ours, &synced, &mut next).unwrap();
+        assert_eq!(m, Merged { added: 1, ..Default::default() });
+        assert_eq!(ours.iter().map(|a| (a.id, a.page, a.info.comment.as_str())).collect::<Vec<_>>(), vec![(1, 1, "mine"), (2, 0, "")]);
+        // Opened again: the same.
+        let before = ours.clone();
+        let (again, _) = merge(&back, &mut ours, &now, &mut next).unwrap();
+        assert_eq!(again, Merged::default());
+        assert_eq!(ours, before);
+    }
+
+    /// An id of a markup deleted here is never given to another (whose thread
+    /// would then pick up replies written there to the one deleted).
+    #[test]
+    fn ids_taken_before_are_never_reused() {
+        let first = carried(vec![rect(1, 0.0), rect(2, 100.0)], vec![[0, 0, 0], [1, 0, 0]]);
+        let synced = Synced::of(&first, [1, 2]);
+        let mut ours = vec![first.annots[0].clone()];
+        let mut t2 = rect(9, 100.0);
+        t2.info.replies.push(reply(1, "on the one deleted"));
+        let back = carried(vec![rect(9, 0.0), rect(9, 50.0), t2], vec![[0, 0, 0], [0, 1, 0], [1, 0, 0]]);
+        // As the markups file gives it: past what it has.
+        let mut next = 2;
+        let (m, now) = merge(&back, &mut ours, &synced, &mut next).unwrap();
+        assert_eq!(m.added, 1);
+        assert_eq!(ours.iter().map(|a| a.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert!(ours.iter().all(|a| a.info.replies.is_empty()));
+        let mut ids: Vec<u64> = now.annots.iter().map(|s| s.annot.id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    /// Read without what its annotations say now: no merge (it would undo what came in before).
+    #[test]
+    fn no_merge_without_the_files_edits() {
+        let first = carried(vec![rect(1, 0.0)], vec![[0, 0, 0]]);
+        let synced = Synced::of(&first, [1]);
+        let back = Carried { edits_read: false, ..carried(vec![rect(9, 30.0)], vec![[0, 0, 0]]) };
+        assert!(merge(&back, &mut first.annots.clone(), &synced, &mut 2).is_none());
     }
 
     #[test]

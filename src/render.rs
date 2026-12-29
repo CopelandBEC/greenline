@@ -1305,7 +1305,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT, replies: true, origins: Vec::new() };
+        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT, replies: true, origins: Vec::new(), edits_read: false };
         crate::carry::attach(&mut doc, &c)?;
     }
 
@@ -2572,7 +2572,7 @@ pub(crate) mod tests {
         let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
         emit_prims(&mut doc, stamp.objects_mut(), &m, callout.prims(), &mut fonts, &mut images).unwrap();
         drop(page);
-        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0, replies: false, origins: Vec::new() }).unwrap();
+        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0, replies: false, origins: Vec::new(), edits_read: false }).unwrap();
         json.as_object_mut().unwrap().remove("parts");
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
