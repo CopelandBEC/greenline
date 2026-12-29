@@ -68,6 +68,7 @@ struct TeamLoad {
     summary: String,
     templates: Option<PathBuf>,
     staff: Vec<crate::team::Person>,
+    tools: Vec<crate::chest::TeamSet>,
 }
 
 /// A file dialog to show. Dialogs run on their own thread so the window keeps
@@ -85,6 +86,8 @@ enum Pick {
     NewFrom(PathBuf),
     /// The team folder (`team`).
     TeamDir,
+    /// Where to save one's tools as a set to share.
+    ShareTools,
     /// A PDF to keep as a template of one's own.
     AddTemplate,
     /// A photo or sketch to place as a markup.
@@ -362,7 +365,14 @@ enum Place {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Act(Action),
-    Tool(usize),
+    Tool(ToolRef),
+}
+
+/// A saved tool: one's own (in the chest), or set `.0`'s tool `.1` from the team folder.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ToolRef {
+    Own(usize),
+    Team(usize, usize),
 }
 
 /// What a right-click on a saved tool asked for.
@@ -883,6 +893,8 @@ pub struct App {
     patterns_rx: Option<mpsc::Receiver<patterns::Library>>,
     /// The team folder's stamps (`team`), listed under Team; not saved in one's own library.
     team_stamps: Vec<stamps::Entry>,
+    /// The team folder's tool sets (`Tools/`), read only.
+    team_tools: Vec<crate::chest::TeamSet>,
     /// The team folder being read in the background.
     team_rx: Option<mpsc::Receiver<TeamLoad>>,
     /// What the team folder had when last read, for Settings.
@@ -1185,6 +1197,7 @@ impl App {
             patterns: patterns::Library::builtins(),
             patterns_rx: None,
             team_stamps: Vec::new(),
+            team_tools: Vec::new(),
             team_rx: None,
             team_summary: String::new(),
             team_templates: None,
@@ -2261,6 +2274,7 @@ impl App {
                 }
             }
             Pick::TeamDir => d,
+            Pick::ShareTools => d.add_filter("Greenline tool set", &["json"]).set_file_name("Tools.json"),
             Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
             Pick::Extract(src, pages, _) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name(extract_name(src, pages).file_name().unwrap().to_string_lossy());
@@ -2280,6 +2294,7 @@ impl App {
                 Pick::Picture => d.pick_file().into_iter().collect(),
                 Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
                 Pick::TeamDir => d.pick_folder().into_iter().collect(),
+                Pick::ShareTools => d.save_file().into_iter().collect(),
                 Pick::InsertPages(_) => d.pick_file().into_iter().collect(),
                 Pick::AddTemplate => d.pick_files().unwrap_or_default(),
             };
@@ -2348,6 +2363,34 @@ impl App {
             Pick::NewFrom(template) => {
                 if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
                     self.create_from(path, real, &template);
+                }
+            }
+            Pick::ShareTools => {
+                if let Some(path) = paths.into_iter().next() {
+                    // Named .json, or the team folder won't read it; a name the dialog didn't ask about isn't written over.
+                    let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    let path = if json {
+                        path
+                    } else {
+                        let mut name = path.into_os_string();
+                        name.push(".json");
+                        PathBuf::from(name)
+                    };
+                    if !json && path.exists() {
+                        self.toast(format!("{} is there already: choose another name", path.display()));
+                        return;
+                    }
+                    match crate::chest::write_set(&path, &self.chest.tools) {
+                        Ok((missing, too_big)) => {
+                            let n = self.chest.tools.len();
+                            let mut lost = if missing > 0 { format!(" ({missing} picture(s) they use couldn't be read and were left out)") } else { String::new() };
+                            if let Some(why) = too_big {
+                                lost.push_str(&format!(". The team folder won't take all of it: {why}"));
+                            }
+                            self.toast(format!("Saved {n} tool{} to {}{lost}. Put it in the team folder's Tools folder to share it", if n == 1 { "" } else { "s" }, path.display()));
+                        }
+                        Err(e) => self.toast(format!("Could not save the tools: {e}")),
+                    }
                 }
             }
             Pick::TeamDir => {
@@ -2530,7 +2573,10 @@ impl App {
             let summary = dir.as_deref().map(crate::team::summary).unwrap_or_default();
             let templates = dir.as_deref().and_then(|d| crate::team::child(d, crate::team::TEMPLATES));
             let staff = crate::team::staff(dir.as_deref());
-            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates, staff });
+            let (tools, tool_problems) = crate::chest::team_sets(&crate::team::tool_files(dir.as_deref()));
+            let mut problems = problems;
+            problems.extend(tool_problems);
+            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates, staff, tools });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -2553,9 +2599,10 @@ impl App {
         self.team_summary = t.summary;
         self.team_templates = t.templates;
         self.staff = t.staff;
+        self.team_tools = t.tools;
         if let Some(p) = t.problems.first() {
             let more = t.problems.len() - 1;
-            self.toast(format!("Couldn't read the team stamp {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
+            self.toast(format!("Couldn't read from the team folder: {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
         }
     }
 
@@ -9011,7 +9058,7 @@ impl App {
         // Those that can be done now first, keeping their order.
         let (now, later): (Vec<Action>, Vec<Action>) = crate::quickbar::find(&query).into_iter().partition(|a| self.action_enabled(*a));
         // Saved tools by name, after what can be done now (first when typed for and nothing else is).
-        let tools: Vec<Hit> = if query.trim().is_empty() { Vec::new() } else { (0..self.chest.tools.len()).filter(|&i| crate::chest::matches(&self.chest.tools[i].name, &query)).map(Hit::Tool).collect() };
+        let tools: Vec<Hit> = if query.trim().is_empty() { Vec::new() } else { self.tool_refs().into_iter().filter(|&r| self.tool_at(r).is_some_and(|t| crate::chest::matches(&t.name, &query))).map(Hit::Tool).collect() };
         let mut hits: Vec<Hit> = now.into_iter().map(Hit::Act).collect();
         hits.extend(tools);
         hits.extend(later.into_iter().map(Hit::Act));
@@ -9041,7 +9088,14 @@ impl App {
                     Some((n, k)) if k.ends_with(')') => (n.to_string(), a.icon(), k.trim_end_matches(')').to_string()),
                     _ => (a.name().to_string(), a.icon(), String::new()),
                 },
-                Hit::Tool(i) => (format!("Place tool: {}", self.chest.tools[*i].name), Action::SaveTool.icon(), String::new()),
+                Hit::Tool(r) => {
+                    let name = self.tool_at(*r).map(|t| t.name.as_str()).unwrap_or("");
+                    let label = match r {
+                        ToolRef::Own(_) => format!("Place tool: {name}"),
+                        ToolRef::Team(s, _) => format!("Place team tool: {name} ({})", self.team_tools[*s].name),
+                    };
+                    (label, Action::SaveTool.icon(), String::new())
+                }
             })
             .collect();
         let Some(pal) = self.palette.as_mut() else { return };
@@ -9084,7 +9138,7 @@ impl App {
             self.palette = None;
             match h {
                 Hit::Act(a) if self.action_enabled(a) => self.run_action(a),
-                Hit::Tool(i) => self.place_tool(i),
+                Hit::Tool(r) => self.place_tool(r),
                 _ => {}
             }
         } else if close {
@@ -9117,7 +9171,7 @@ impl App {
                 _ => None,
             })
             // Pictures in saved tools, for their previews.
-            .chain(self.chest.tools.iter().flat_map(|t| t.markups.iter()).filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image) } else { None }))
+            .chain(self.chest.tools.iter().chain(self.team_tools.iter().flat_map(|s| s.tools.iter())).flat_map(|t| t.markups.iter()).filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image) } else { None }))
             .filter(|n| !self.textures.contains_key(*n) && !self.tex_failed.contains(*n))
             .cloned()
             .collect();
@@ -11378,14 +11432,22 @@ impl App {
         ui.strong("Tools & stamps");
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.strong("Tools");
+            ui.horizontal(|ui| {
+                ui.strong("Tools");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let tip = "Save your tools as a file, with the pictures they use, to put in the team folder's Tools folder";
+                    if ui.add_enabled(!self.chest.tools.is_empty(), egui::Button::new("Share…")).on_hover_text(tip).clicked() {
+                        self.ask = Some(Pick::ShareTools);
+                    }
+                });
+            });
             if self.chest.tools.is_empty() {
                 ui.weak("Select markups you use again and again (a typical note, a callout with its cloud), right-click, Save as tool.");
             }
             let mut gone = None;
             let mut moved = None;
             for i in 0..self.chest.tools.len() {
-                match self.tool_row(ui, i) {
+                match self.tool_row(ui, ToolRef::Own(i)) {
                     ToolRow::Remove => gone = Some(i),
                     ToolRow::Up if i > 0 => moved = Some((i, i - 1)),
                     ToolRow::Down if i + 1 < self.chest.tools.len() => moved = Some((i, i + 1)),
@@ -11412,6 +11474,14 @@ impl App {
                 self.save_chest();
             }
             ui.add_space(10.0);
+            // The team folder's sets, as they are there.
+            for s in 0..self.team_tools.len() {
+                ui.strong(format!("Team: {}", self.team_tools[s].name)).on_hover_text(self.prefs.team_dir.as_ref().map(|d| d.join(crate::team::TOOLS).display().to_string()).unwrap_or_default());
+                for i in 0..self.team_tools[s].tools.len() {
+                    self.tool_row(ui, ToolRef::Team(s, i));
+                }
+                ui.add_space(10.0);
+            }
             let mut remove = None;
             for kind in [stamps::Use::Stamp, stamps::Use::Signature] {
                 ui.horizontal(|ui| {
@@ -11497,7 +11567,14 @@ impl App {
         let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
         if let Some((i, (_, buf))) = own.zip(self.renaming.as_mut()).filter(|(i, (r, _))| r == i) {
             let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf));
-            if edit.lost_focus() {
+            // Enter or Esc ends the name here, and does nothing else.
+            let esc = edit.lost_focus() && ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                i.consume_key(egui::Modifiers::NONE, Key::Escape)
+            });
+            if esc {
+                self.renaming = None;
+            } else if edit.lost_focus() {
                 let name = buf.trim().to_string();
                 self.renaming = None;
                 if !name.is_empty() {
@@ -11543,10 +11620,20 @@ impl App {
 
     /// One saved tool: a small picture of it and its name. Click to place it;
     /// right-click to rename, move or remove it.
-    fn tool_row(&mut self, ui: &mut Ui, i: usize) -> ToolRow {
-        let t = self.chest.tools[i].clone();
+    fn tool_row(&mut self, ui: &mut Ui, r: ToolRef) -> ToolRow {
+        // Only one's own are renamed, moved or removed here.
+        let i = match r {
+            ToolRef::Own(i) => Some(i),
+            ToolRef::Team(..) => None,
+        };
         let width = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+        // Scrolled out of sight: nothing to draw (unless its name is being typed, which brings it into view).
+        let naming = i.is_some() && self.renaming_tool.as_ref().map(|n| n.0) == i;
+        if !naming && !ui.is_rect_visible(rect) {
+            return ToolRow::None;
+        }
+        let Some(t) = self.tool_at(r).cloned() else { return ToolRow::None };
         let active = matches!(&self.placing, Some(Place::Tool(p)) if *p == t);
         if active || resp.hovered() {
             let bg = if active { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill };
@@ -11566,7 +11653,7 @@ impl App {
             }
         }
         let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
-        if let Some((_, buf)) = self.renaming_tool.as_mut().filter(|(r, _)| *r == i) {
+        if let Some((i, (_, buf))) = i.zip(self.renaming_tool.as_mut()).filter(|(i, (r, _))| r == i) {
             let len = buf.chars().count();
             let edit_id = ui.id().with(("tool-name", i));
             let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf).id(edit_id));
@@ -11601,11 +11688,13 @@ impl App {
             ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
         }
         let n = t.markups.len();
-        let resp = resp.on_hover_text(format!("{n} markup{}. Click, then click on the sheet to place it. Right-click to rename, move or remove it.", if n == 1 { "" } else { "s" }));
+        let more = if i.is_some() { "Right-click to rename, move or remove it." } else { "From the team folder." };
+        let resp = resp.on_hover_text(format!("{n} markup{}. Click, then click on the sheet to place it. {more}", if n == 1 { "" } else { "s" }));
         if resp.clicked() {
-            self.place_tool(i);
+            self.place_tool(r);
         }
         let mut out = ToolRow::None;
+        let Some(i) = i else { return out };
         resp.context_menu(|ui| {
             if ui.button("Rename").clicked() {
                 self.renaming_tool = Some((i, t.name.clone()));
@@ -11627,9 +11716,23 @@ impl App {
         out
     }
 
-    /// Starts placing the chest's tool `i`.
-    fn place_tool(&mut self, i: usize) {
-        let Some(t) = self.chest.tools.get(i).cloned() else { return };
+    /// Every saved tool: one's own, then the team's.
+    fn tool_refs(&self) -> Vec<ToolRef> {
+        let own = (0..self.chest.tools.len()).map(ToolRef::Own);
+        let team = self.team_tools.iter().enumerate().flat_map(|(s, set)| (0..set.tools.len()).map(move |i| ToolRef::Team(s, i)));
+        own.chain(team).collect()
+    }
+
+    fn tool_at(&self, r: ToolRef) -> Option<&crate::chest::Saved> {
+        match r {
+            ToolRef::Own(i) => self.chest.tools.get(i),
+            ToolRef::Team(s, i) => self.team_tools.get(s).and_then(|set| set.tools.get(i)),
+        }
+    }
+
+    /// Starts placing a saved tool.
+    fn place_tool(&mut self, r: ToolRef) {
+        let Some(t) = self.tool_at(r).cloned() else { return };
         if self.pages.is_empty() {
             self.toast("Open a PDF first".into());
         } else {
@@ -12037,7 +12140,7 @@ impl App {
         }
 
         group(ui, "Team folder");
-        ui.weak("One shared folder for the firm, on a synced drive: its Patterns (.blx, .bhx), Templates (PDFs), Stamps (PNG, JPEG) and words.txt (spelling) show for everyone pointed at it.");
+        ui.weak("One shared folder for the firm, on a synced drive: its Patterns (.blx, .bhx), Templates (PDFs), Stamps (PNG, JPEG), Tools (sets saved with Share… in the Stamps pane), words.txt (spelling) and staff.txt (who replies can tag) show for everyone pointed at it.");
         ui.horizontal(|ui| {
             ui.label("Team folder:");
             match &self.prefs.team_dir {
@@ -12453,55 +12556,60 @@ fn convex(pts: &[Pos2]) -> bool {
     true
 }
 
-/// Ear-clipping triangulation of a simple polygon (vertex indices). `None`
-/// for one that crosses itself.
+/// `annot::triangulate_within`, held to `annot::SCREEN_TRIANGLES` of work, so
+/// no outline (a team tool's or a document's) can stall the screen; one that
+/// needs more isn't filled.
 fn triangulate(pts: &[Pos2]) -> Option<Vec<[usize; 3]>> {
-    let n = pts.len();
-    let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
-    let ccw = area > 0.0;
-    let in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| {
-        let (d1, d2, d3) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
-        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-    };
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut tris = Vec::new();
-    while idx.len() > 3 {
-        let m = idx.len();
-        let ear = (0..m).find_map(|i| {
-            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
-            let t = cross(pts[a], pts[b], pts[c]);
-            if t.abs() < 1e-6 {
-                return Some((i, None)); // a straight-through point: drop it
-            }
-            let ok = (t > 0.0) == ccw && !idx.iter().any(|&j| j != a && j != b && j != c && in_tri(pts[j], pts[a], pts[b], pts[c]));
-            ok.then_some((i, Some([a, b, c])))
-        })?;
-        tris.extend(ear.1);
-        idx.remove(ear.0);
-    }
-    if idx.len() == 3 {
-        tris.push([idx[0], idx[1], idx[2]]);
-    }
-    Some(tris)
+    annot::triangulate_within(pts, annot::SCREEN_TRIANGLES).0
 }
 
 type Triangles = std::rc::Rc<Vec<[usize; 3]>>;
 
 /// `triangulate` remembered by outline, so a filled cloud or polygon isn't
-/// re-triangulated every frame (the triangles don't change with pan or zoom).
+/// re-triangulated every frame (the triangles don't change with pan or zoom):
+/// by its exact points, else by shape wherever it sits (points within a
+/// hundredth of a point of it, measured from its first point, as moving a
+/// markup rounds its points a little differently), so moving one or placing a
+/// tool doesn't cut it into triangles again.
 fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     use std::cell::RefCell;
+    #[derive(Default)]
+    struct Cache {
+        exact: HashMap<u64, Option<Triangles>>,
+        // By point count and size (to a point), the outlines from their first point.
+        shapes: HashMap<(usize, i64, i64), Vec<(Vec<Pos2>, Option<Triangles>)>>,
+        kept: usize,
+    }
     thread_local! {
-        static CACHE: RefCell<HashMap<u64, Option<Triangles>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
     }
     let bytes: Vec<u8> = pts.iter().flat_map(|p| [p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()]).flatten().collect();
     let key = sidecar::fnv(&bytes);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() > 2000 {
-            c.clear();
+        if let Some(t) = c.exact.get(&key) {
+            return t.clone();
         }
-        c.entry(key).or_insert_with(|| triangulate(pts).map(std::rc::Rc::new)).clone()
+        if c.exact.len() > 2000 || c.kept > 2000 {
+            *c = Cache::default();
+        }
+        let o = pts.first().copied().unwrap_or(Pos2::ZERO);
+        let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
+        let size = Rect::from_points(&rel).size();
+        let bucket = (rel.len(), size.x.round() as i64, size.y.round() as i64);
+        let same = |a: &[Pos2]| a.iter().zip(&rel).all(|(a, b)| (a.x - b.x).abs() <= 0.01 && (a.y - b.y).abs() <= 0.01);
+        let found = c.shapes.get(&bucket).and_then(|v| v.iter().find(|(a, _)| same(a)).map(|(_, t)| t.clone()));
+        let tris = match found {
+            Some(t) => t,
+            None => {
+                let t = triangulate(&rel).map(std::rc::Rc::new);
+                c.shapes.entry(bucket).or_default().push((rel, t.clone()));
+                c.kept += 1;
+                t
+            }
+        };
+        c.exact.insert(key, tris.clone());
+        tris
     })
 }
 
@@ -13261,7 +13369,7 @@ mod tests {
 
         let before = app.annots.len();
         app.set_tool(Tool::Rect);
-        app.place_tool(0);
+        app.place_tool(ToolRef::Own(0));
         assert!(matches!(app.placing, Some(Place::Tool(_))));
         app.place(1, pos2(300.0, 400.0), pos2(300.0, 400.0));
         assert_eq!(app.annots.len(), before + 2);
@@ -13277,6 +13385,13 @@ mod tests {
         // One undo step takes them away.
         app.undo();
         assert_eq!(app.annots.len(), before);
+        // The team's, listed after one's own, are placed the same way.
+        app.team_tools = vec![crate::chest::TeamSet { name: "Envelope".into(), tools: vec![t.clone(), t.clone()] }];
+        assert_eq!(app.tool_refs(), vec![ToolRef::Own(0), ToolRef::Team(0, 0), ToolRef::Team(0, 1)]);
+        assert!(app.tool_at(ToolRef::Team(0, 2)).is_none());
+        app.place_tool(ToolRef::Team(0, 1));
+        app.place(0, pos2(300.0, 300.0), pos2(300.0, 300.0));
+        assert_eq!(app.annots.len(), before + 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16174,6 +16289,18 @@ mod tests {
         let area: f32 = tris.iter().map(|[a, b, c]| cross(pts[*a], pts[*b], pts[*c]).abs() / 2.0).sum();
         assert!((area as f64 - measure::area_pt2(&pts)).abs() < 1.0, "{area}");
         assert!(std::rc::Rc::ptr_eq(&tris, &cached_triangles(&pts).unwrap()), "second call is cached");
+        for d in [vec2(0.37, 811.13), vec2(1234.567, 0.01), vec2(-3.3, 77.7)] {
+            let moved: Vec<Pos2> = pts.iter().map(|p| *p + d).collect();
+            assert!(std::rc::Rc::ptr_eq(&tris, &cached_triangles(&moved).unwrap()), "moved by {d:?}");
+        }
+        // Many clouds of one point count, drawn frame after frame: each cut into triangles once.
+        let clouds: Vec<Vec<Pos2>> = (0..100).map(|j| annot::cloud_pts(Rect::from_min_size(pos2(j as f32, 0.0), vec2(500.0 + j as f32 * 0.5, 300.0)))).collect();
+        let first: Vec<Triangles> = clouds.iter().map(|p| cached_triangles(p).unwrap()).collect();
+        for (p, t) in clouds.iter().zip(&first) {
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(p).unwrap()));
+            let moved: Vec<Pos2> = p.iter().map(|q| *q + vec2(3.21, 0.7)).collect();
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&moved).unwrap()));
+        }
     }
 
     #[test]

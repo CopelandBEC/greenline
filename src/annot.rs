@@ -566,37 +566,102 @@ pub fn wrap_b(text: &str, size: f32, max_w: f32, bold: bool) -> Vec<String> {
 /// character's width. Lines break at spaces (the space belongs to neither
 /// line) and at newlines (kept as breaks); a word too wide alone is broken.
 pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range<usize>> {
-    // Summed in order, character by character, as the lines' text would be.
-    let width = |r: std::ops::Range<usize>| -> f32 { w[r].iter().sum() };
+    // Summed in order, character by character, as the lines' text would be:
+    // a line's width is kept as it grows (the same sums, in the same order),
+    // so long text wraps in time proportional to its length.
+    let more = |from: f32, r: std::ops::Range<usize>| -> f32 { w[r].iter().fold(from, |s, x| s + x) };
     let mut out = Vec::new();
     let mut start = 0;
     for para in chars.split(|&c| c == '\n') {
         let end = start + para.len();
         let mut line = start..start;
+        let mut lw = 0.0f32;
         let mut ws = start;
         for word in para.split(|&c| c == ' ') {
             let word_r = ws..ws + word.len();
             ws = word_r.end + 1;
-            let candidate = if line.is_empty() { word_r.clone() } else { line.start..word_r.end };
-            if width(candidate.clone()) <= max_w || line.is_empty() && width(word_r.clone()) <= max_w {
+            let (candidate, cw) = if line.is_empty() { (word_r.clone(), more(0.0, word_r.clone())) } else { (line.start..word_r.end, more(lw, line.end..word_r.end)) };
+            if cw <= max_w || line.is_empty() && more(0.0, word_r.clone()) <= max_w {
                 line = candidate;
+                lw = cw;
                 continue;
             }
             if !line.is_empty() {
                 out.push(std::mem::replace(&mut line, word_r.start..word_r.start));
+                lw = 0.0;
             }
             // Break a word that alone is too wide.
             for i in word_r {
-                if !line.is_empty() && width(line.clone()) + w[i] > max_w {
+                if !line.is_empty() && lw + w[i] > max_w {
                     out.push(std::mem::replace(&mut line, i..i));
+                    lw = 0.0;
                 }
                 line = if line.is_empty() { i..i + 1 } else { line.start..i + 1 };
+                lw += w[i];
             }
         }
         out.push(line);
         start = end + 1;
     }
     out
+}
+
+/// Work an outline may take to cut into triangles for the screen
+/// (`triangulate_within`), a few hundred milliseconds at most, once (the
+/// triangles are remembered): enough for a filled cloud over a big sheet.
+pub const SCREEN_TRIANGLES: f64 = 100_000_000.0;
+
+fn tri_cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b - a).x * (c - b).y - (b - a).y * (c - b).x
+}
+
+/// Ear-clipping triangulation of a simple polygon (vertex indices). `None`
+/// for one that crosses itself, or that would take more than `budget` work
+/// (corners looked at and points tested against an ear, at most about
+/// points cubed); and the work done.
+pub fn triangulate_within(pts: &[Pos2], budget: f64) -> (Option<Vec<[usize; 3]>>, f64) {
+    let n = pts.len();
+    let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
+    let ccw = area > 0.0;
+    let in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| {
+        let (d1, d2, d3) = (tri_cross(a, b, p), tri_cross(b, c, p), tri_cross(c, a, p));
+        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+    };
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::new();
+    let mut work = 0.0f64;
+    while idx.len() > 3 {
+        let m = idx.len();
+        let mut over = false;
+        let ear = (0..m).find_map(|i| {
+            work += 1.0;
+            if work > budget {
+                over = true;
+                return Some((i, None));
+            }
+            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let t = tri_cross(pts[a], pts[b], pts[c]);
+            if t.abs() < 1e-6 {
+                return Some((i, None)); // a straight-through point: drop it
+            }
+            let ok = (t > 0.0) == ccw
+                && !idx.iter().any(|&j| {
+                    work += 1.0;
+                    j != a && j != b && j != c && in_tri(pts[j], pts[a], pts[b], pts[c])
+                });
+            ok.then_some((i, Some([a, b, c])))
+        });
+        let ear = match ear {
+            Some(e) if !over => e,
+            _ => return (None, work),
+        };
+        tris.extend(ear.1);
+        idx.remove(ear.0);
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    (Some(tris), work)
 }
 
 /// The margin between a note's box and its text (kept tight, as on a drawing).
@@ -2038,6 +2103,15 @@ mod tests {
             out.push(line);
         }
         out
+    }
+
+    #[test]
+    fn long_text_wraps_in_time() {
+        let text = "a ".repeat(20000);
+        let started = std::time::Instant::now();
+        let lines = wrap(&text, 4.0, 9000.0);
+        assert!(started.elapsed().as_secs_f32() < 0.5, "{:?}", started.elapsed());
+        assert!(!lines.is_empty());
     }
 
     #[test]

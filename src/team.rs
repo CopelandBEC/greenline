@@ -20,6 +20,7 @@ pub const TEMPLATES: &str = "Templates";
 pub const STAMPS: &str = "Stamps";
 pub const WORDS: &str = "words.txt";
 pub const STAFF: &str = "staff.txt";
+pub const TOOLS: &str = "Tools";
 
 /// Someone on the staff list, to tag in a reply and write to.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -113,16 +114,29 @@ pub fn stamp_files(team: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// The team's tool sets (`.json`, as Share… writes them), by name; two levels down at most.
+pub fn tool_files(team: Option<&Path>) -> Vec<PathBuf> {
+    let Some(dir) = team.and_then(|t| child(t, TOOLS)) else { return Vec::new() };
+    let mut out = Vec::new();
+    walk_ext(&dir, 0, &["json"], &mut out);
+    out.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    out
+}
+
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    walk_ext(dir, depth, &["png", "jpg", "jpeg"], out)
+}
+
+fn walk_ext(dir: &Path, depth: usize, exts: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for p in rd.flatten().map(|e| e.path()) {
         if p.is_dir() {
             if depth < 1 {
-                walk(&p, depth + 1, out);
+                walk_ext(&p, depth + 1, exts, out);
             }
         } else if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             // (A Mac's ._ files beside each picture on a shared drive, and the like.)
-        } else if p.extension().is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "png" | "jpg" | "jpeg")) {
+        } else if p.extension().is_some_and(|e| exts.contains(&e.to_string_lossy().to_lowercase().as_str())) {
             out.push(p);
         }
     }
@@ -158,10 +172,11 @@ pub fn summary(team: &Path) -> String {
     // (Counted as they're listed.)
     let templates = template_dirs(Some(team), None);
     format!(
-        "{}, {}, {}, {}, {} on the staff list",
+        "{}, {}, {}, {}, {}, {} on the staff list",
         n(count(PATTERNS, &["blx", "bhx"]), "pattern file", "pattern files"),
         n(crate::templates::list(&templates).len(), "template", "templates"),
         n(stamp_files(Some(team)).len(), "stamp", "stamps"),
+        n(tool_files(Some(team)).len(), "tool set", "tool sets"),
         n(words, "word", "words"),
         staff,
     )
@@ -192,7 +207,7 @@ mod tests {
         assert_eq!(words(Some(&dir)), ["CopelandBEC", "WRB"]);
         let stamps: Vec<String> = stamp_files(Some(&dir)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(stamps, ["Oregon seal.png", "Seal.JPG"]);
-        assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 2 words, 0 on the staff list");
+        assert_eq!(summary(&dir), "1 pattern file, 1 template, 2 stamps, 0 tool sets, 2 words, 0 on the staff list");
         std::fs::write(dir.join("Staff.txt"), "# CopelandBEC\nDerrick Jones <derrick@example.com>\nSean Smith, sean@example.com\nEdward\nmatt@example.com\nderrick jones\n").unwrap();
         let people: Vec<(&str, &str)> = vec![("Derrick Jones", "derrick@example.com"), ("Sean Smith", "sean@example.com"), ("Edward", ""), ("matt", "matt@example.com")];
         assert_eq!(staff(Some(&dir)).iter().map(|p| (p.name.as_str(), p.email.as_str())).collect::<Vec<_>>(), people);
