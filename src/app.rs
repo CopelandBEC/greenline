@@ -3474,7 +3474,9 @@ impl App {
                 egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
                 egui::Event::PointerGone => {
                     self.pointer_at = None;
-                    self.wheel_turn = None;
+                    // A touchpad gesture goes on off the window (egui holds it till its End):
+                    // kept, so a wheel notch after an End that never came still ends it.
+                    self.wheel_turn = self.wheel_turn.filter(|t| t.gesture);
                 }
                 egui::Event::MouseWheel { delta, modifiers, phase, unit, .. } => {
                     // A touchpad gesture's start and end, wherever the pointer is (egui may keep a
@@ -3819,6 +3821,10 @@ impl App {
         if let Some(rx) = &nd.scanning {
             match rx.try_recv() {
                 Ok(t) => {
+                    // A template picked that's no longer there can't be made from.
+                    if nd.template.as_ref().is_some_and(|p| !t.iter().any(|t| &t.path == p)) {
+                        nd.template = None;
+                    }
                     nd.templates = t;
                     nd.scanning = None;
                 }
@@ -3848,6 +3854,12 @@ impl App {
                 } else if nd.templates.is_empty() {
                     ui.weak("No templates yet. Choose the team folder (its Templates folder holds the firm's PDFs), or add PDFs of your own.");
                 } else {
+                    if scanning {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("Looking again…");
+                        });
+                    }
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         let mut group = None;
                         for t in &nd.templates {
@@ -15725,6 +15737,21 @@ mod tests {
     }
 
     #[test]
+    fn a_gesture_that_left_the_window_is_ended_by_a_wheel_notch() {
+        let mut app = app();
+        app.prefs.wheel_zooms = true;
+        let ctx = egui::Context::default();
+        let ev = |d: Vec2, unit, phase| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit, delta: d, modifiers: egui::Modifiers::NONE, phase };
+        let mut raw = egui::RawInput { events: vec![ev(Vec2::ZERO, egui::MouseWheelUnit::Point, egui::TouchPhase::Start), ev(vec2(0.0, -40.0), egui::MouseWheelUnit::Point, egui::TouchPhase::Move), egui::Event::PointerGone], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        assert!(app.wheel_turn.is_some_and(|t| t.gesture), "kept past the pointer leaving");
+        let mut raw = egui::RawInput { events: vec![ev(vec2(0.0, -1.0), egui::MouseWheelUnit::Line, egui::TouchPhase::Move)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        assert!(matches!(raw.events[0], egui::Event::MouseWheel { phase: egui::TouchPhase::End, .. }), "{:?}", raw.events);
+        assert_eq!(raw.events.len(), 2);
+    }
+
+    #[test]
     fn length_by_clicks_finishes_on_double_click() {
         let mut app = app();
         app.scales.push(Scale::from_ratio(0, None, 48.0, "1/4\" = 1'-0\""));
@@ -15807,6 +15834,7 @@ mod tests {
         assert_eq!(round_corners(square.clone(), true, 10.0).len(), 4 * (1 + arc_steps(std::f32::consts::FRAC_PI_2, 10.0)));
         assert_eq!(arc_steps(std::f32::consts::FRAC_PI_2, 10.0), 3);
         assert_eq!(arc_steps(std::f32::consts::FRAC_PI_2, 1.0), 2);
+        assert_eq!(arc_steps(85.0_f32.to_radians(), 1.0), 2, "at least two, though one would do");
         assert_eq!(arc_steps(std::f32::consts::PI, 400.0), 15, "never more than before");
         let gentle = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(200.0, 30.0)];
         assert_eq!(round_corners(gentle.clone(), false, 10.0), gentle);
