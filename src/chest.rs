@@ -227,8 +227,13 @@ const MAX_PATTERN_LINES: usize = 8;
 const MAX_PATTERN_COMPS: usize = 64;
 const MAX_HATCH_PARTS: usize = 256;
 /// Points around a hatched markup's outline, and a filled one's, in a team tool.
-const MAX_HATCHED_OUTLINE: usize = 500;
-const MAX_FILLED_OUTLINE: usize = 4000;
+const MAX_HATCHED_OUTLINE: usize = 5000;
+const MAX_FILLED_OUTLINE: usize = 5000;
+/// Hatch strokes times outline corners (clipping looks at each stroke's nearby edges once).
+const MAX_CLIPPING: f64 = 50_000_000.0;
+/// Filled outlines' points squared (cutting one into triangles takes about that), in a tool and in all the team's.
+const MAX_FILL_WORK: f64 = 40_000_000.0;
+const MAX_TEAM_FILL_WORK: f64 = 200_000_000.0;
 /// Estimated work spent weighing a team folder's tools, kept or not, before the rest are left unread.
 const MAX_TEAM_WEIGHING: f64 = 3.0 * MAX_TEAM_COST;
 
@@ -312,14 +317,18 @@ pub fn cost(a: &Annot) -> Option<f64> {
         // Tiles of a point or more, not drawn out to a sliver, inside outlines of not too many points:
         // clipping a hatch takes about its strokes times the outline's edges near each.
         let sliver = tile.x.max(tile.y) > 50.0 * tile.x.min(tile.y);
-        if wild || !(tile.x >= 1.0 && tile.y >= 1.0) || sliver || points > MAX_HATCHED_OUTLINE || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
+        let corners = outline_points(a);
+        if wild || !(tile.x >= 1.0 && tile.y >= 1.0) || sliver || corners > MAX_HATCHED_OUTLINE || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
             return None;
         }
         let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
         // (A cloud's scallops and a stroke's width reach past its points.)
         let area = area.expand(16.0);
         let strokes = (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
-        work += strokes * (1.0 + points as f64 / 50.0);
+        if strokes * corners as f64 > MAX_CLIPPING {
+            return None;
+        }
+        work += strokes;
     }
     (work.is_finite() && work >= 0.0).then_some(work)
 }
@@ -343,17 +352,34 @@ fn points_in(prims: &[crate::annot::Prim]) -> f64 {
 /// file can't make this take long), `None` if any wanted more. Run after
 /// `tool_cost` has held back costly hatches, which this doesn't limit.
 pub fn measured(t: &Saved) -> Option<f64> {
+    measured_with_fills(t).map(|(points, _)| points)
+}
+
+/// `measured`, and the work of cutting its fills into triangles (points squared).
+pub fn measured_with_fills(t: &Saved) -> Option<(f64, f64)> {
+    let mut fills = 0.0;
     let mut used = 0.0;
     for a in &t.markups {
         let (prims, more) = crate::patterns::within(MAX_COST - used, || a.prims());
         used += points_in(&prims);
         // A fill is cut into triangles on screen, which takes about its points squared.
         let big_fill = prims.iter().any(|p| matches!(p, crate::annot::Prim::Fill { pts, .. } if pts.len() > MAX_FILLED_OUTLINE));
-        if more || big_fill || used > MAX_COST {
+        fills += prims.iter().map(|p| if let crate::annot::Prim::Fill { pts, .. } = p { (pts.len() as f64).powi(2) } else { 0.0 }).sum::<f64>();
+        if more || big_fill || used > MAX_COST || fills > MAX_FILL_WORK {
             return None;
         }
     }
-    Some(used)
+    Some((used, fills))
+}
+
+/// Corners of the outline a markup's hatch or fill follows, as drawn.
+fn outline_points(a: &Annot) -> usize {
+    match &a.kind {
+        Kind::Cloud { rect } => crate::annot::cloud_pts(*rect).len(),
+        Kind::Ellipse { .. } => 360,
+        Kind::Poly { pts, .. } | Kind::Measure { pts, .. } | Kind::Pen { pts } => pts.len(),
+        _ => 4,
+    }
 }
 
 /// About how much drawing a whole tool takes (`cost`), if it may be drawn at all.
@@ -401,6 +427,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut sets = Vec::new();
     let mut problems = Vec::new();
     let mut total = 0.0;
+    let mut filling = 0.0;
     let mut weighing = 0.0;
     let mut pixels: u64 = 0;
     let mut refused: BTreeSet<String> = BTreeSet::new();
@@ -482,12 +509,13 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
                 problems.push(format!("{}: the team's tools take too long to read; the rest are left out", f.display()));
                 break;
             }
-            let weighed = read.filter(|_| estimate.is_some()).and_then(|t| measured(&t).map(|c| (t, c)));
+            let weighed = read.filter(|_| estimate.is_some()).and_then(|t| measured_with_fills(&t).map(|c| (t, c)));
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
-            match weighed.filter(|(t, c)| pictured(t) && total + c <= MAX_TEAM_COST) {
-                Some((t, c)) => match Some(make(&name, &t.markups)).filter(sane) {
+            match weighed.filter(|(t, (c, fill))| pictured(t) && total + c <= MAX_TEAM_COST && filling + fill <= MAX_TEAM_FILL_WORK) {
+                Some((t, (c, fill))) => match Some(make(&name, &t.markups)).filter(sane) {
                     Some(t) => {
                         total += c;
+                        filling += fill;
                         tools.push(t);
                     }
                     None => problems.push(format!("{}: tool \"{name}\" left out (too large to draw)", f.display())),
@@ -833,11 +861,17 @@ mod tests {
         zig.style.hatch = hatch((20000.0, 0.02));
         assert!(cost(&zig).is_none(), "a sliver of a tile");
         zig.style.hatch = hatch((8.0, 8.0));
-        assert!(cost(&zig).is_none(), "an outline of too many points");
+        assert!(cost(&zig).is_none(), "clipping too much: many strokes, many corners");
         let mut area = rect(0.0, 0.0, None);
         area.kind = Kind::Rect { rect: Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)) };
         area.style.hatch = hatch((8.0, 8.0));
         assert!(cost(&area).is_some(), "an ordinary hatched area");
+        area.kind = Kind::Rect { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
+        assert!(cost(&area).is_some(), "a sheet-size hatched area");
+        area.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
+        assert!(cost(&area).is_some(), "a hatched cloud");
+        area.kind = Kind::Poly { pts: (0..300).map(|i| { let t = i as f32 / 300.0 * std::f32::consts::TAU; pos2(300.0 + 250.0 * t.cos(), 300.0 + 200.0 * t.sin()) }).collect(), closed: true };
+        assert!(cost(&area).is_some(), "a hatched polygon of 300 corners");
         let mut cloud = rect(0.0, 0.0, None);
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(19000.0, 19000.0)) };
         cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
