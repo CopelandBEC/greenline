@@ -5712,7 +5712,7 @@ impl App {
         if self.tool == t {
             self.enter_tool_look(t);
         }
-        self.toast(format!("{} no longer have a saved look: their color, fill, line and ends stay as they are until Greenline restarts", capitalized(&tool_label(t))));
+        self.toast(format!("{} no longer have a saved look: their color, fill, line, ends and hatch stay as they are until Greenline restarts", capitalized(&tool_label(t))));
     }
 
     /// Whether the lead selected markup's tool has a saved look.
@@ -6202,7 +6202,7 @@ impl App {
                     self.set_default();
                     ui.close();
                 }
-                if self.has_default() && ui.button("Forget default").on_hover_text(format!("New {} go back to the look in use, and aren't kept after a restart", tool_label(t))).clicked() {
+                if self.has_default() && ui.button("Forget default").on_hover_text(format!("New {} go back to your usual width, text size, format, alignment and fill opacity; color, fill, line, ends and hatch stay as they are until Greenline restarts", tool_label(t))).clicked() {
                     self.forget_default();
                     ui.close();
                 }
