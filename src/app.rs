@@ -790,6 +790,10 @@ pub struct App {
     markups_file: Option<PathBuf>,
     /// Proposed markups already accepted, saved with the markups (`Sidecar::accepted`).
     accepted: Vec<String>,
+    /// Documents being opened (by generation) whose editable-export markups
+    /// are wanted back: the markups file, and what was last taken in from the
+    /// file if it has markups of its own already (`carry::merge`).
+    syncing: HashMap<u64, (PathBuf, Option<carry::Synced>)>,
     props_mtime: Option<std::time::SystemTime>,
     props_checked: f64,
     /// Proposal row under the pointer: batch id and markup id (outlined on the sheet).
@@ -1159,6 +1163,7 @@ impl App {
             props_path: None,
             markups_file: None,
             accepted: Vec::new(),
+            syncing: HashMap::new(),
             props_mtime: None,
             props_checked: f64::NEG_INFINITY,
             props_hover: None,
@@ -1988,8 +1993,11 @@ impl App {
             Ok(None) => why = Some("open in another Greenline window".to_string()),
             Err(e) => why = Some(format!("could not lock markups file ({e})")),
         }
-        // No markups of its own yet: an editable export brings back those it carries.
+        // No markups of its own yet: an editable export brings back those it
+        // carries. With markups of its own taken from it before, what was changed
+        // in it since (in Revu, say) comes in (`carry::merge`).
         let mut restore = false;
+        let mut synced = None;
         match sidecar::load(&path) {
             Ok(Some(s)) => {
                 self.next_id = first_free_id(&s.annots, &s.accepted);
@@ -1999,6 +2007,11 @@ impl App {
                 self.accepted = s.accepted;
                 self.layout = s.pages;
                 self.fields = s.fields;
+                // (Not once its pages are arranged: the file's pages are counted as they are.)
+                if self.layout.is_none() {
+                    synced = carry::Synced::load(&sidecar::file_for(&path));
+                    restore = synced.is_some();
+                }
             }
             Ok(None) => restore = true,
             // Never autosave over a markups file we couldn't read (but an editable
@@ -2010,6 +2023,9 @@ impl App {
         }
         self.read_only = why.is_some();
         self.read_only_why = why.unwrap_or_default();
+        if restore {
+            self.syncing.insert(self.generation, (sidecar::file_for(&path), synced));
+        }
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
         w.send(Req::Open { generation: self.generation, path: path.clone(), layout: self.layout.clone(), fields: self.fields.clone(), restore });
@@ -2024,6 +2040,7 @@ impl App {
     }
 
     fn on_opened(&mut self, ctx: &egui::Context, pages: Vec<Vec2>, source: usize, carried: Option<carry::Carried>) {
+        let sync = self.syncing.remove(&self.generation);
         // Pages a reissued set has gained since it was arranged were added at the end.
         if let Some(l) = &mut self.layout {
             if l.fit(source) && !self.read_only {
@@ -2032,8 +2049,11 @@ impl App {
         }
         // An editable export's markups, back as markups and saved as this file's own
         // (shown, not saved, when another window has it: their stamps aren't drawn).
+        let mut merged = None;
         if let Some(c) = carried {
-            self.dirty |= take_carried(c, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted) > 0 && !self.read_only;
+            let (dirty, note) = sync_carried(c, sync, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted, self.read_only);
+            self.dirty |= dirty && !self.read_only;
+            merged = note;
         }
         (self.page_y, self.doc_w, self.doc_h) = layout(&pages);
         self.pages = pages;
@@ -2049,6 +2069,10 @@ impl App {
             return;
         }
         let said = if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) };
+        if let Some(note) = merged {
+            self.toast(format!("{name}: {note}"));
+            return;
+        }
         let fields = self.form.iter().filter(|f| !f.read_only).map(|f| &f.name).collect::<HashSet<_>>().len();
         if fields > 0 {
             // Clicks fill it in (a drawing tool would put a markup there).
@@ -3167,6 +3191,9 @@ impl App {
         let Some(w) = &self.worker else { return };
         let msgs: Vec<Resp> = w.rx.try_iter().collect();
         for m in msgs {
+            if let Resp::OpenFailed { generation, .. } = &m {
+                self.syncing.remove(generation);
+            }
             match m {
                 Resp::Opened { generation, pages, source, carried, form } if generation == self.generation => {
                     self.form = form;
@@ -3174,17 +3201,26 @@ impl App {
                 }
                 // A document that finished loading after its tab went to the background.
                 Resp::Opened { generation, pages, source, carried, form } => {
+                    let mut parked_note = None;
                     if let Some(p) = self.tabs.iter_mut().filter_map(|t| t.parked.as_mut()).find(|p| p.generation == generation) {
                         p.form = form;
                         if let Some(l) = &mut p.layout {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
                         if let Some(c) = carried {
-                            p.dirty |= take_carried(c, &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted) > 0 && !p.read_only;
+                            let (dirty, note) = sync_carried(c, self.syncing.remove(&generation), &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted, p.read_only);
+                            p.dirty |= dirty && !p.read_only;
+                            if let Some(note) = note {
+                                let name = p.path.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                                parked_note = Some(format!("{name}: {note}"));
+                            }
                         }
                         (p.page_y, p.doc_w, p.doc_h) = layout(&pages);
                         p.pages = pages;
                         p.view.fit_pending = true;
+                    }
+                    if let Some(note) = parked_note {
+                        self.toast(note);
                     }
                 }
                 Resp::OpenFailed { generation, error } if generation != self.generation => {
@@ -13846,6 +13882,67 @@ fn note_of(a: &Annot) -> &str {
 /// undone accept's id must not come back for something else).
 /// Takes in the markups an opened editable export carries, if the document has
 /// none yet (they'd be twice over otherwise). Returns how many came in.
+/// An editable export's markups `c`, opened as a document: taken as its
+/// markups if it has none of its own yet (`take_carried`), else what was
+/// changed in the file since they were last taken in (`sync`: the markups
+/// file, and what was taken then) merged into them (`carry::merge`), and what
+/// it has now kept beside the markups file for next time (not when
+/// `read_only`). Whether the markups changed, and what to say of a merge.
+fn sync_carried(c: carry::Carried, sync: Option<(PathBuf, Option<carry::Synced>)>, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String], read_only: bool) -> (bool, Option<String>) {
+    let Some((file, synced)) = sync else {
+        return (take_carried(c, annots, scales, next_id, accepted) > 0, None);
+    };
+    match synced {
+        Some(base) => {
+            let Some((m, now)) = carry::merge(&c, annots, &base, next_id) else { return (false, None) };
+            if !read_only && now != base {
+                let _ = now.save(&file);
+            }
+            (m.changed(), merged_note(&m, annots))
+        }
+        None => {
+            let ids: Vec<u64> = c.annots.iter().map(|a| a.id).collect();
+            let snap = carry::Synced::of(&c, ids);
+            let took = take_carried(c, annots, scales, next_id, accepted) > 0;
+            if took && !read_only {
+                let _ = snap.save(&file);
+            }
+            (took, None)
+        }
+    }
+}
+
+/// What a merge of changes made to an export elsewhere took in, and the edits
+/// of Greenline's it kept over changes there (Greenline's win), for the status bar.
+fn merged_note(m: &carry::Merged, annots: &[Annot]) -> Option<String> {
+    if !m.changed() && m.kept.is_empty() {
+        return None;
+    }
+    let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+    let mut took = Vec::new();
+    if m.taken > 0 {
+        took.push(format!("{} changed", n(m.taken, "markup", "markups")));
+    }
+    if m.added > 0 {
+        took.push(format!("{} added", m.added));
+    }
+    if m.removed > 0 {
+        took.push(format!("{} deleted", m.removed));
+    }
+    if m.replies > 0 {
+        took.push(n(m.replies, "reply", "replies"));
+    }
+    let mut said = if took.is_empty() { String::new() } else { format!("took in changes made to this file elsewhere ({})", took.join(", ")) };
+    if !m.kept.is_empty() {
+        let named: Vec<String> = m.kept.iter().map(|id| annots.iter().find(|a| a.id == *id).map_or_else(|| "one you deleted".to_string(), |a| format!("{} on p. {}", a.kind_name(), a.page + 1))).collect();
+        if !said.is_empty() {
+            said.push_str("; ");
+        }
+        said.push_str(&format!("kept your edits where they were changed there too: {}", named.join(", ")));
+    }
+    Some(said)
+}
+
 fn take_carried(c: carry::Carried, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String]) -> usize {
     if !annots.is_empty() || !scales.is_empty() || c.annots.is_empty() && c.scales.is_empty() {
         return 0;

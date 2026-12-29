@@ -39,7 +39,7 @@ This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the cu
 - Editing a polyline length or an area measurement in Revu can hide its value on the sheet there. Revu still measures it, and Greenline shows it again when the file comes back. Straight measurements keep theirs.
 - A measurement edited in Revu can show its value in Revu's own format. Back in Greenline, it reads as before.
 - Greenline keeps one scale per sheet or detail. A measurement recalibrated on its own in Revu comes back using its sheet's or detail's scale.
-- Replies and other changes made in Revu come back when the editable export is opened in Greenline without saved markups of its own (as when it's opened for the first time).
+- Changes made in Revu to an editable export you've already opened in Greenline come in when you open it again, unless you've moved, added or deleted its pages in Greenline. Where a markup was changed in both, your Greenline edit is kept, and the status bar names those markups.
 - A sheet replaced in Revu by another of the same size, in the same place and still holding its Greenline markups, keeps the old sheet's scales. Check the scale after replacing a sheet with a revision.
 
 Press `F1` in the app for the help guide and settings.

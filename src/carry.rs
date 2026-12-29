@@ -62,6 +62,12 @@ pub struct Carried {
     /// to be read back as the file has them now.
     #[serde(default)]
     pub replies: bool,
+    /// Where each of `annots` came from, once read (`read`): its markup's place
+    /// in the list as exported, which of that markup's annotations it is, and
+    /// 0 for the markup or 1… for strokes or highlights added to it there.
+    /// What `merge` matches markups by.
+    #[serde(skip)]
+    pub origins: Vec<[usize; 3]>,
 }
 
 /// A page's turn (`/Rotate`, degrees) and size (view points) when exported.
@@ -401,6 +407,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
     let sv = survey(doc, &c)?;
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     let mut out = Vec::new();
+    let mut origins = Vec::new();
     // Marks of a count copied in another app on a page that has them already:
     // a mark of their own each (one per placing copied).
     let mut copied: HashMap<(String, u64, usize, usize), u64> = HashMap::new();
@@ -494,6 +501,8 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                     }
                 }
             }
+            origins.push([k, j, 0]);
+            origins.extend((0..more.len()).map(|m| [k, j, m + 1]));
             out.push(b);
             out.extend(more);
         }
@@ -528,7 +537,200 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
         }
     }
     c.annots = out;
+    c.origins = origins;
     Some(c)
+}
+
+/// What Greenline last took in from an editable export opened as a document
+/// of its own (`<markups file>.synced.json`): the export's token, and each
+/// markup as the file had it then, by where it came from (`Carried::origins`)
+/// and under the id it has in the markups file. When the file comes back
+/// changed in another app (Revu), `merge` tells those changes from the ones
+/// made in Greenline since.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+pub struct Synced {
+    pub token: String,
+    pub annots: Vec<SyncedAnnot>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SyncedAnnot {
+    pub origin: [usize; 3],
+    pub annot: Annot,
+}
+
+impl Synced {
+    /// As `c` has its markups, under the ids `ids` (in the same order).
+    pub fn of(c: &Carried, ids: impl IntoIterator<Item = u64>) -> Synced {
+        let annots = c.origins.iter().zip(&c.annots).zip(ids).map(|((o, a), id)| SyncedAnnot { origin: *o, annot: Annot { id, ..a.clone() } }).collect();
+        Synced { token: c.token.clone(), annots }
+    }
+
+    pub fn file_for(markups_file: &Path) -> std::path::PathBuf {
+        markups_file.with_extension("synced.json")
+    }
+
+    pub fn load(markups_file: &Path) -> Option<Synced> {
+        serde_json::from_slice(&std::fs::read(Self::file_for(markups_file)).ok()?).ok()
+    }
+
+    pub fn save(&self, markups_file: &Path) -> anyhow::Result<()> {
+        let f = Self::file_for(markups_file);
+        let tmp = f.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(&tmp, &f)?;
+        Ok(())
+    }
+}
+
+/// What `merge` did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Merged {
+    /// Markups changed in the file and taken in, added there, and deleted there.
+    pub taken: usize,
+    pub added: usize,
+    pub removed: usize,
+    /// Replies added, edited or taken back in the file and taken in.
+    pub replies: usize,
+    /// Markups changed (or deleted) in the file and in Greenline both:
+    /// Greenline's kept (by id; a markup deleted in Greenline has none left).
+    pub kept: Vec<u64>,
+}
+
+impl Merged {
+    pub fn changed(&self) -> bool {
+        self.taken + self.added + self.removed + self.replies > 0
+    }
+}
+
+/// A markup for telling whether it was changed: what an edit changes, not its
+/// id, group (renumbered as read), stamp, thread (merged on its own) or a
+/// measurement's value (relabelled to the units shown).
+fn body(a: &Annot) -> Annot {
+    let mut b = Annot { id: 0, group: None, ..a.clone() };
+    b.info.seen = None;
+    b.info.replies.clear();
+    if let Kind::Measure { value, typed: None, .. } = &mut b.kind {
+        value.clear();
+    }
+    b
+}
+
+/// Whether `a` and `b` are the same markup as far as an edit goes (`body`),
+/// numbers within a hundredth: an export read back after another app saved it
+/// whole gives an untouched markup's points back that close, not exactly.
+fn same(a: &Annot, b: &Annot) -> bool {
+    fn close(x: &serde_json::Value, y: &serde_json::Value) -> bool {
+        use serde_json::Value::*;
+        match (x, y) {
+            (Number(p), Number(q)) => (p.as_f64().unwrap_or(f64::NAN) - q.as_f64().unwrap_or(f64::NAN)).abs() < 0.01 || p == q,
+            (Array(p), Array(q)) => p.len() == q.len() && p.iter().zip(q).all(|(p, q)| close(p, q)),
+            (Object(p), Object(q)) => p.len() == q.len() && p.iter().all(|(k, v)| q.get(k).is_some_and(|w| close(v, w))),
+            _ => x == y,
+        }
+    }
+    let (a, b) = (body(a), body(b));
+    a == b || matches!((serde_json::to_value(&a), serde_json::to_value(&b)), (Ok(x), Ok(y)) if close(&x, &y))
+}
+
+/// `ours`' replies, with what the file did to the thread since `base`: replies
+/// added there, and those edited or taken back there that Greenline left as
+/// they were. How many it took in.
+fn merge_replies(ours: &mut Vec<crate::annot::Reply>, base: &[crate::annot::Reply], theirs: &[crate::annot::Reply]) -> usize {
+    let mut n = 0;
+    for b in base {
+        let Some(at) = ours.iter().position(|o| o.id == b.id && o == b) else { continue };
+        match theirs.iter().find(|t| t.id == b.id) {
+            None => {
+                ours.remove(at);
+                n += 1;
+            }
+            Some(t) if t != b => {
+                ours[at] = t.clone();
+                n += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    let new: Vec<_> = theirs.iter().filter(|t| !base.iter().any(|b| b.id == t.id) && !ours.iter().any(|o| o.id == t.id)).cloned().collect();
+    n += new.len();
+    ours.extend(new);
+    if n > 0 {
+        ours.sort_by_key(|r| r.at);
+    }
+    n
+}
+
+/// Takes into `ours` (the markups file's markups) what was changed in the
+/// editable export `c` since Greenline last took it in (`synced`): a markup
+/// changed there and not in Greenline comes in changed, one added there comes
+/// in (under a new id from `next_id`), one deleted there and not changed in
+/// Greenline goes, and replies follow the file where Greenline left them as
+/// they were. Where both changed a markup, Greenline's edit is kept (and named
+/// in `Merged::kept`). None if `c` is another export than the one synced.
+/// Also what's now synced.
+pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut u64) -> Option<(Merged, Synced)> {
+    if c.token != synced.token || c.origins.len() != c.annots.len() {
+        return None;
+    }
+    let base: HashMap<[usize; 3], &Annot> = synced.annots.iter().map(|s| (s.origin, &s.annot)).collect();
+    let mut m = Merged::default();
+    let mut now = Synced { token: c.token.clone(), annots: Vec::new() };
+    let mut groups: HashMap<(u64, usize), u64> = HashMap::new();
+    let mut next_group = ours.iter().filter_map(|a| a.group).chain(synced.annots.iter().filter_map(|s| s.annot.group)).max().unwrap_or(0) + 1;
+    let mut seen = std::collections::HashSet::new();
+    for (o, t) in c.origins.iter().zip(&c.annots) {
+        seen.insert(*o);
+        let Some(b) = base.get(o) else {
+            // Added there (a copy, or a stroke added to a markup).
+            let mut a = t.clone();
+            a.id = *next_id;
+            *next_id += 1;
+            a.group = t.group.map(|g| {
+                *groups.entry((g, t.page)).or_insert_with(|| {
+                    next_group += 1;
+                    next_group - 1
+                })
+            });
+            crate::annot::Info::stamp(&mut a, "", 0, true);
+            now.annots.push(SyncedAnnot { origin: *o, annot: a.clone() });
+            ours.push(a);
+            m.added += 1;
+            continue;
+        };
+        let theirs_changed = !same(t, b);
+        now.annots.push(SyncedAnnot { origin: *o, annot: Annot { id: b.id, ..t.clone() } });
+        let Some(mine) = ours.iter_mut().find(|a| a.id == b.id) else {
+            // Deleted in Greenline: stays deleted.
+            if theirs_changed {
+                m.kept.push(b.id);
+            }
+            continue;
+        };
+        if theirs_changed {
+            if same(mine, b) {
+                let mut a = Annot { id: mine.id, group: mine.group, ..t.clone() };
+                a.info.replies = std::mem::take(&mut mine.info.replies);
+                crate::annot::Info::stamp(&mut a, "", 0, true);
+                *mine = a;
+                m.taken += 1;
+            } else {
+                m.kept.push(mine.id);
+            }
+        }
+        m.replies += merge_replies(&mut mine.info.replies, &b.info.replies, &t.info.replies);
+    }
+    // Deleted there.
+    for s in synced.annots.iter().filter(|s| !seen.contains(&s.origin)) {
+        let Some(at) = ours.iter().position(|a| a.id == s.annot.id) else { continue };
+        if same(&ours[at], &s.annot) && ours[at].info.replies == s.annot.info.replies {
+            ours.remove(at);
+            m.removed += 1;
+        } else {
+            m.kept.push(s.annot.id);
+        }
+    }
+    Some((m, now))
 }
 
 /// Where the annotations of what a document carries are now, and its pages as they are.
@@ -646,4 +848,95 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
         out.insert(p, to);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annot::{Info, Reply, Style};
+
+    fn rect(id: u64, x: f32) -> Annot {
+        Annot { id, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Rect { rect: egui::Rect::from_min_size(egui::pos2(x, 10.0), egui::vec2(50.0, 30.0)) }, wrap_w: None, group: None, style: Style::default(), info: Info::default() }
+    }
+
+    fn reply(id: u64, text: &str) -> Reply {
+        Reply { id, author: "Sean".into(), at: id as i64, text: text.into() }
+    }
+
+    fn carried(annots: Vec<Annot>, origins: Vec<[usize; 3]>) -> Carried {
+        Carried { token: "t".into(), annots, origins, ..Default::default() }
+    }
+
+    /// Exported with three markups, taken in as ids 1-3; then changed in Revu and in Greenline.
+    #[test]
+    fn changes_made_elsewhere_come_in_and_greenlines_win_where_both_changed() {
+        let first = carried(vec![rect(1, 0.0), rect(2, 100.0), rect(3, 200.0), rect(4, 300.0)], vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]]);
+        let synced = Synced::of(&first, [1, 2, 3, 4]);
+        let mut ours = first.annots.clone();
+        // Greenline: 2 moved, 4 deleted, a new markup 5, a reply on 3.
+        ours[1] = rect(2, 110.0);
+        ours.remove(3);
+        ours.push(rect(5, 500.0));
+        ours[2].info.replies.push(reply(7, "mine"));
+        // Revu: 1 moved, 2 moved too, 3 deleted... no: 3 kept with a reply, 4 recoloured, a copy of 1 added.
+        let mut t1 = rect(9, 20.0);
+        t1.info.replies.push(reply(8, "from Revu"));
+        let mut t3 = rect(9, 200.0);
+        t3.info.replies.push(reply(6, "theirs"));
+        let mut t4 = rect(9, 300.0);
+        t4.color = [255, 0, 0];
+        let back = carried(vec![t1, rect(9, 130.0), t3, t4, rect(9, 40.0)], vec![[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0], [0, 1, 0]]);
+        let mut next = 6;
+        let (m, now) = merge(&back, &mut ours, &synced, &mut next).unwrap();
+        let by = |id: u64| ours.iter().find(|a| a.id == id).cloned();
+        // 1: moved there, untouched here: taken, with Revu's reply.
+        assert_eq!(by(1).unwrap().bounds().min.x, rect(0, 20.0).bounds().min.x);
+        assert_eq!(by(1).unwrap().info.replies, vec![reply(8, "from Revu")]);
+        // 2: moved in both: Greenline's kept.
+        assert_eq!(by(2).unwrap().bounds().min.x, rect(0, 110.0).bounds().min.x);
+        // 3: both replies, oldest first.
+        assert_eq!(by(3).unwrap().info.replies, vec![reply(6, "theirs"), reply(7, "mine")]);
+        // 4: deleted here, recoloured there: stays deleted.
+        assert!(by(4).is_none());
+        // 5 is Greenline's own; the copy made in Revu comes in as 6.
+        assert!(by(5).is_some());
+        assert_eq!(by(6).unwrap().bounds().min.x, rect(0, 40.0).bounds().min.x);
+        assert_eq!(next, 7);
+        assert_eq!(m, Merged { taken: 1, added: 1, removed: 0, replies: 2, kept: vec![2, 4] });
+        // Opened again with nothing changed anywhere: nothing more.
+        let before = ours.clone();
+        let (again, _) = merge(&back, &mut ours, &now, &mut next).unwrap();
+        assert!(!again.changed() && again.kept.is_empty(), "{again:?}");
+        assert_eq!(ours, before);
+    }
+
+    #[test]
+    fn markups_deleted_elsewhere_go_unless_changed_here() {
+        let first = carried(vec![rect(1, 0.0), rect(2, 100.0)], vec![[0, 0, 0], [1, 0, 0]]);
+        let synced = Synced::of(&first, [1, 2]);
+        let mut ours = first.annots.clone();
+        ours[1].info.comment = "check this".into();
+        let back = carried(vec![], vec![]);
+        let (m, _) = merge(&back, &mut ours, &synced, &mut 3).unwrap();
+        assert_eq!(ours.iter().map(|a| a.id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!((m.removed, m.kept), (1, vec![2]));
+        // Another export saved over it: left alone.
+        let other = Carried { token: "u".into(), ..back };
+        assert!(merge(&other, &mut ours, &synced, &mut 3).is_none());
+    }
+
+    #[test]
+    fn replies_taken_back_or_edited_elsewhere_follow_unless_edited_here() {
+        let mut a = rect(1, 0.0);
+        a.info.replies = vec![reply(1, "a"), reply(2, "b"), reply(3, "c")];
+        let first = carried(vec![a.clone()], vec![[0, 0, 0]]);
+        let synced = Synced::of(&first, [1]);
+        let mut ours = vec![a.clone()];
+        ours[0].info.replies[1].text = "b, edited here".into();
+        let mut t = a;
+        t.info.replies = vec![reply(1, "a, edited there"), reply(2, "b, edited there")];
+        let back = carried(vec![t], vec![[0, 0, 0]]);
+        merge(&back, &mut ours, &synced, &mut 2).unwrap();
+        assert_eq!(ours[0].info.replies, vec![reply(1, "a, edited there"), reply(2, "b, edited here")]);
+    }
 }
