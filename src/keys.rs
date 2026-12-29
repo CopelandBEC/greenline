@@ -151,6 +151,10 @@ pub fn kept(c: Chord) -> Option<&'static str> {
         Key::A | Key::B | Key::I | Key::U | Key::W | Key::Num0 if c.ctrl && !c.alt && !c.shift => "select all, bold, italic, underline, close tab and fit width",
         Key::T if c.ctrl && c.shift => "the tool panel",
         Key::G | Key::Z | Key::F3 if bare && !c.shift => "go to page, zoom to selection and find next",
+        Key::F3 if bare => "find previous",
+        Key::Space => "Space (pan)",
+        Key::Questionmark if bare => "? (help)",
+        Key::E | Key::Z if c.ctrl && c.shift && !c.alt => "export to a place you pick, and redo",
         _ => return None,
     })
 }

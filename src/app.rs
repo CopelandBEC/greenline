@@ -1011,6 +1011,11 @@ pub struct App {
     /// A command whose new key is being pressed (Settings ▸ Keyboard shortcuts).
     capturing: Option<Action>,
     keys_query: String,
+    /// Whether Settings' keys were shown last frame (a key is pressed for one only while they are).
+    keys_shown: bool,
+    /// Keys whose press a changed key or a key being given took: their release is dropped too
+    /// (V's, say, would paste a picture).
+    swallowed: HashSet<Key>,
 
     /// Screen text scale correction so Liberation Sans matches Helvetica widths,
     /// and its baseline offset as a fraction of the font size.
@@ -1265,6 +1270,8 @@ impl App {
             count_tool: None,
             capturing: None,
             keys_query: String::new(),
+            keys_shown: false,
+            swallowed: HashSet::new(),
             text_k: None,
             saver: sidecar::Saver::spawn(|| {}),
             parked_seq: 0,
@@ -2887,7 +2894,7 @@ impl App {
         }
         // Ticked when all are locked; ticking a partly locked selection locks the rest.
         let mut lock = locked;
-        if ui.checkbox(&mut lock, "Locked (Ctrl+L)").on_hover_text("A locked markup can be selected but not moved, changed or deleted").changed() {
+        if ui.checkbox(&mut lock, format!("Locked{}", self.keyed("Ctrl+L"))).on_hover_text("A locked markup can be selected but not moved, changed or deleted").changed() {
             self.commit_info();
             self.toggle_lock();
         }
@@ -8649,6 +8656,14 @@ impl App {
         crate::keys::shown(&self.prefs.keys, default).unwrap_or_else(|| default.to_string())
     }
 
+    /// `live`, as a menu item puts it after its name ("" for no key).
+    fn keyed(&self, default: &str) -> String {
+        match self.live(default) {
+            k if k.is_empty() => String::new(),
+            k => format!("   ({k})"),
+        }
+    }
+
     /// A command's key now ("" for none).
     fn action_key(&self, a: Action) -> String {
         crate::keys::chord(&self.prefs.keys, a).map(|c| c.text()).unwrap_or_default()
@@ -8666,23 +8681,33 @@ impl App {
     /// a command no longer has does nothing (unless given to another), before
     /// Greenline's own keys are read.
     fn remap_keys(&mut self, ctx: &egui::Context) {
-        if self.prefs.keys.is_empty() {
+        // The overview, a measurement being clicked out and a page number being
+        // typed read their own keys (Delete there takes pages, or a point).
+        if self.prefs.keys.is_empty() || self.overview || self.building.is_some() || self.goto.is_some() {
             return;
         }
         let keys = &self.prefs.keys;
         let changed: Vec<Action> = Action::ALL.into_iter().filter(|a| keys.contains_key(&crate::keys::id(*a))).collect();
         let mut run = Vec::new();
+        let mut taken = HashSet::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
                 let c = crate::keys::Chord::of(*key, *modifiers);
                 if let Some(a) = changed.iter().find(|a| crate::keys::chord(keys, **a) == Some(c)) {
                     run.push(*a);
+                    taken.insert(*key);
                     return false;
                 }
-                !changed.iter().any(|a| crate::keys::default_chord(*a) == Some(c))
+                let old = changed.iter().any(|a| crate::keys::default_chord(*a) == Some(c));
+                if old {
+                    taken.insert(*key);
+                }
+                !old
             });
+            Self::drop_releases(&mut i.events, &mut taken);
         });
+        self.swallowed.extend(taken);
         for a in run {
             if self.action_enabled(a) {
                 self.run_action(a);
@@ -8694,7 +8719,8 @@ impl App {
     /// itself is refused, and a command that had it is left without one.
     fn set_key(&mut self, a: Action, c: Option<crate::keys::Chord>) {
         use crate::keys;
-        if let Some(why) = c.and_then(keys::kept) {
+        // (A command's own key, though kept, can be put back.)
+        if let Some(why) = c.filter(|c| Some(*c) != keys::default_chord(a)).and_then(keys::kept) {
             self.toast(format!("{} is kept for {why}: pick another key", c.map(|c| c.text()).unwrap_or_default()));
             return;
         }
@@ -8724,25 +8750,55 @@ impl App {
         }
     }
 
-    /// The new key for the command being given one: the next key pressed, with
-    /// its modifiers (Esc leaves it as it was). Takes every key meanwhile,
-    /// before anything else sees it (from `raw_input_hook`).
-    fn capture_key(&mut self, events: &mut Vec<egui::Event>) {
-        let Some(a) = self.capturing else { return };
-        let mut got = None;
+    /// Drops the releases among `events` of keys in `taken` (whose presses
+    /// were taken), leaving in `taken` those still to come up.
+    fn drop_releases(events: &mut Vec<egui::Event>, taken: &mut HashSet<Key>) {
         events.retain(|e| match e {
-            egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                got = got.or(Some(crate::keys::Chord::of(*key, *modifiers)));
+            egui::Event::Key { key, pressed: false, .. } if taken.contains(key) => {
+                taken.remove(key);
                 false
             }
-            egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+            _ => true,
+        });
+    }
+
+    /// Before anything sees a frame's keys (`raw_input_hook`): the releases of
+    /// keys whose presses were taken are dropped, and a key being pressed for a
+    /// command is taken: the next one, with its modifiers (Esc leaves it as it
+    /// was). Settings' keys no longer shown, nothing is being pressed for.
+    fn capture_key(&mut self, events: &mut Vec<egui::Event>) {
+        let mut swallowed = std::mem::take(&mut self.swallowed);
+        Self::drop_releases(events, &mut swallowed);
+        self.swallowed = swallowed;
+        if !std::mem::take(&mut self.keys_shown) {
+            self.capturing = None;
+        }
+        let Some(a) = self.capturing else { return };
+        let mut got = None;
+        let mut clipboard = false;
+        events.retain(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                if got.is_none() {
+                    got = Some(crate::keys::Chord::of(*key, *modifiers));
+                }
+                false
+            }
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                clipboard = true;
+                false
+            }
+            egui::Event::Key { .. } | egui::Event::Text(_) => false,
             _ => true,
         });
         if let Some(c) = got {
             self.capturing = None;
+            self.swallowed.insert(c.key);
+            Self::drop_releases(events, &mut self.swallowed);
             if c != crate::keys::Chord::of(Key::Escape, egui::Modifiers::NONE) {
                 self.set_key(a, Some(c));
             }
+        } else if clipboard {
+            self.toast("That key is kept for copy, cut and paste: pick another".into());
         }
     }
 
@@ -9904,7 +9960,7 @@ impl App {
             }
             ui.add_enabled_ui(self.path.is_some(), |ui| {
                 ui.menu_button("Export ⏷", |ui| {
-                    if ui.button("Flattened PDF   (Ctrl+E)").on_hover_text("Markups burned in → <name>_markup.pdf").clicked() {
+                    if ui.button(format!("Flattened PDF{}", self.keyed("Ctrl+E"))).on_hover_text("Markups burned in → <name>_markup.pdf").clicked() {
                         self.export(ExportMode::Flatten, false);
                         ui.close();
                     }
@@ -9912,7 +9968,7 @@ impl App {
                         self.export(ExportMode::Flatten, true);
                         ui.close();
                     }
-                    if ui.button("Editable PDF   (Ctrl+Alt+E)").on_hover_text("Each markup a movable comment in Bluebeam/Acrobat → <name>_markup_editable.pdf").clicked() {
+                    if ui.button(format!("Editable PDF{}", self.keyed("Ctrl+Alt+E"))).on_hover_text("Each markup a movable comment in Bluebeam/Acrobat → <name>_markup_editable.pdf").clicked() {
                         self.export(ExportMode::Editable, false);
                         ui.close();
                     }
@@ -9934,11 +9990,11 @@ impl App {
             ui.separator();
             // Panels in one menu, so the bar stays a single row on normal windows.
             ui.menu_button("Panels ⏷", |ui| {
-                if ui.selectable_label(self.show_sidebar, "Pages   (S)").on_hover_text("Thumbnail sidebar").clicked() {
+                if ui.selectable_label(self.show_sidebar, format!("Pages{}", self.keyed("S"))).on_hover_text("Thumbnail sidebar").clicked() {
                     self.show_sidebar = !self.show_sidebar;
                     ui.close();
                 }
-                if ui.selectable_label(self.overview, "Overview   (O)").on_hover_text("All pages at a glance").clicked() && !self.pages.is_empty() {
+                if ui.selectable_label(self.overview, format!("Overview{}", self.keyed("O"))).on_hover_text("All pages at a glance").clicked() && !self.pages.is_empty() {
                     self.toggle_overview();
                     ui.close();
                 }
@@ -9946,16 +10002,16 @@ impl App {
                     self.toggle_split();
                     ui.close();
                 }
-                if ui.selectable_label(self.show_markups, "Markups   (M)").on_hover_text("List of markups").clicked() {
+                if ui.selectable_label(self.show_markups, format!("Markups{}", self.keyed("M"))).on_hover_text("List of markups").clicked() {
                     self.toggle_right_panel(false);
                     ui.close();
                 }
-                if ui.selectable_label(self.show_stamps, "Stamps   (I)").on_hover_text("Seals, signatures and dates").clicked() {
+                if ui.selectable_label(self.show_stamps, format!("Stamps{}", self.keyed("I"))).on_hover_text("Seals, signatures and dates").clicked() {
                     self.toggle_right_panel(true);
                     ui.close();
                 }
                 let n = self.props.count();
-                let review = if n > 0 { format!("Review   (Y)  ·  {n}") } else { "Review   (Y)".to_string() };
+                let review = if n > 0 { format!("Review{}  ·  {n}", self.keyed("Y")) } else { format!("Review{}", self.keyed("Y")) };
                 if ui.selectable_label(self.show_review, review).on_hover_text("Markups proposed by agents, to accept or reject").clicked() {
                     self.show_review = !self.show_review;
                     ui.close();
@@ -9971,7 +10027,7 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Find a command…   (Ctrl+K)").on_hover_text("Type what you want to do: every tool and action, with its shortcut").clicked() {
+                if ui.button(format!("Find a command…{}", self.keyed("Ctrl+K"))).on_hover_text("Type what you want to do: every tool and action, with its shortcut").clicked() {
                     self.palette = Some(Palette::default());
                     ui.close();
                 }
@@ -10002,7 +10058,7 @@ impl App {
                     }
                 }
                 ui.separator();
-                if ui.selectable_label(self.tool == Tool::Erase, "Erase   (Shift+E)").on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
+                if ui.selectable_label(self.tool == Tool::Erase, format!("Erase{}", self.keyed("Shift+E"))).on_hover_text("Erase part of the sheet and its flattened markups (not the other markups): drag a box, or click out an outline").clicked() {
                     self.set_tool(Tool::Erase);
                     ui.close();
                 }
@@ -10019,7 +10075,7 @@ impl App {
                     self.ask = Some(Pick::Picture);
                     ui.close();
                 }
-                if ui.selectable_label(self.scale_win.open, "Scale   (U)").on_hover_text("Set the drawing scale for measuring").clicked() {
+                if ui.selectable_label(self.scale_win.open, format!("Scale{}", self.keyed("U"))).on_hover_text("Set the drawing scale for measuring").clicked() {
                     self.scale_win.open = !self.scale_win.open;
                     ui.close();
                 }
@@ -10371,7 +10427,7 @@ impl App {
         ui.horizontal(|ui| {
             // The help button holds the right edge; the path truncates before it.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("?").on_hover_text("Help and settings (F1)").clicked() {
+                if ui.button("?").on_hover_text(format!("Help and settings{}", self.keyed("F1"))).clicked() {
                     self.show_help = !self.show_help;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -10380,11 +10436,11 @@ impl App {
                         ui.separator();
                         ui.add_enabled_ui(!self.overview, |ui| {
                             ui.menu_button(format!("{:.0}% ⏷", self.zoom * 100.0), |ui| {
-                                if ui.button("Fit width   (W)").clicked() {
+                                if ui.button(format!("Fit width{}", self.keyed("W"))).clicked() {
                                     self.fit_width();
                                     ui.close();
                                 }
-                                if ui.button("Fit page   (F)").clicked() {
+                                if ui.button(format!("Fit page{}", self.keyed("F"))).clicked() {
                                     self.fit_page();
                                     ui.close();
                                 }
@@ -10392,7 +10448,7 @@ impl App {
                                     self.set_zoom(1.0, self.canvas.center());
                                     ui.close();
                                 }
-                                if ui.add_enabled(!self.selected.is_empty(), egui::Button::new("Zoom to selection   (Z)")).clicked() {
+                                if ui.add_enabled(!self.selected.is_empty(), egui::Button::new(format!("Zoom to selection{}", self.keyed("Z")))).clicked() {
                                     self.zoom_to_selection();
                                     ui.close();
                                 }
@@ -10410,7 +10466,7 @@ impl App {
                         ui.separator();
                         let page = self.current_page();
                         let scale = self.scales.iter().find(|s| s.page == page && s.region.is_none()).map_or("No scale".to_string(), |s| s.label.clone());
-                        if ui.link(scale).on_hover_text("Drawing scale for measuring (U)").clicked() {
+                        if ui.link(scale).on_hover_text(format!("Drawing scale for measuring{}", self.keyed("U"))).clicked() {
                             self.scale_win.open = true;
                         }
                         ui.separator();
@@ -12459,8 +12515,12 @@ impl App {
     fn keys_ui(&mut self, ui: &mut Ui) {
         use crate::keys;
         ui.label("Click a command's key, then press the one you'd like (Esc keeps it as it was). A key another command had is taken from it.");
+        self.keys_shown = true;
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("🔍 Find a command or key").desired_width(220.0));
+            let search = ui.add(egui::TextEdit::singleline(&mut self.keys_query).hint_text("🔍 Find a command or key").desired_width(220.0));
+            if search.gained_focus() || search.has_focus() {
+                self.capturing = None;
+            }
             let changed = self.prefs.keys.len();
             if changed > 0 && ui.button("Put all back").on_hover_text(format!("{changed} changed")).clicked() {
                 self.prefs.keys.clear();
@@ -13773,6 +13833,7 @@ mod tests {
         assert!(locked(&app), "its own key");
         // Given another key, pressed in Settings.
         app.capturing = Some(Action::Lock);
+        app.keys_shown = true;
         press(&mut app, "Ctrl+Shift+L");
         assert!(app.capturing.is_none() && locked(&app), "the key pressed to give it isn't run");
         assert_eq!(app.action_key(Action::Lock), "Ctrl+Shift+L");
@@ -13790,6 +13851,7 @@ mod tests {
         app.set_key(Action::Lock, Chord::parse("Ctrl+C"));
         assert_eq!(app.action_key(Action::Lock), "K");
         app.capturing = Some(Action::Lock);
+        app.keys_shown = true;
         press(&mut app, "Esc");
         assert_eq!(app.action_key(Action::Lock), "K");
         // Put back: its own key again, and the cloud's K back with it.
@@ -13803,6 +13865,38 @@ mod tests {
         assert_eq!(back.keys, app.prefs.keys);
         let odd: sidecar::Prefs = serde_json::from_str(r#"{"keys": {"Lock": "Ctrl+C", "Nothing": "K", "Notify": "Hyper+Q", "Snap": ""}}"#).unwrap();
         assert_eq!(odd.keys.len(), 1, "only a command it knows, given a key it can take: {:?}", odd.keys);
+        app.prefs.keys.clear();
+        // Every command's own key can be put back, kept ones too (Alt+Enter).
+        for a in Action::ALL {
+            let own = crate::keys::default_chord(a);
+            app.set_key(a, None);
+            app.set_key(a, own);
+            assert_eq!(crate::keys::chord(&app.prefs.keys, a), own, "{a:?}");
+            assert!(app.prefs.keys.is_empty(), "{a:?}: {:?}", app.prefs.keys);
+        }
+        // A key pressed for a command while Settings isn't showing: nothing's being given one.
+        app.capturing = Some(Action::Lock);
+        app.keys_shown = false;
+        let mut events = vec![egui::Event::Key { key: Key::K, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        app.capture_key(&mut events);
+        assert!(app.capturing.is_none() && events.len() == 1 && app.prefs.keys.is_empty(), "K goes on to pick the cloud tool");
+        // V's press taken (Select given another key): its release, a frame later, pastes nothing.
+        app.set_key(Action::Select, Chord::parse("Shift+F9"));
+        let v = |pressed: bool| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let mut events = vec![v(true)];
+        app.capture_key(&mut events);
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        let mut events = vec![v(false)];
+        app.capture_key(&mut events);
+        assert!(events.is_empty(), "its release is dropped");
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.pictures_in_flight, 0, "no picture pasted");
+        // In the overview, keys are the overview's own: a changed Delete key deletes no markup there.
+        app.set_key(Action::Delete, Chord::parse("Ctrl+Shift+M"));
+        app.selected = vec![a];
+        app.overview = true;
+        press(&mut app, "Ctrl+Shift+M");
+        assert!(app.find(a).is_some());
     }
 
     #[test]
