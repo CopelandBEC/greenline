@@ -39,7 +39,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Ctrl+K"], "Find a command: type a few letters, press Enter"),
             row(&["Ctrl+Shift+T"], "Tool panel: buttons for the tools and actions you pick (Panels ⏷ ▸ Customize tool panel…). Drag its grip to any edge, or leave it floating"),
             row(&["Ctrl+Z", "Ctrl+Y"], "Undo / redo (Ctrl+Shift+Z redoes too)"),
-            row(&["F1"], "This help"),
+            row(&["F1"], "This help. Its Settings page changes any command's key (Keyboard shortcuts): click the key, press the new one"),
         ],
     },
     Section {
@@ -214,18 +214,19 @@ pub fn nav(ui: &mut Ui, page: &mut Page, query: &mut String) {
 /// The page shown, or what matches `query` (whichever page is chosen; its
 /// link to Settings shows them, the search cleared). Returns whether the app
 /// should draw Settings below.
-pub fn page(ui: &mut Ui, page: &mut Page, query: &mut String) -> bool {
+/// `keys`: the keys changed in Settings (`Prefs::keys`), shown in place of those they replaced.
+pub fn page(ui: &mut Ui, page: &mut Page, query: &mut String, keys: &std::collections::BTreeMap<String, String>) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         match page.section() {
-            Some(s) => section(ui, s, &s.intro.iter().copied().collect::<Vec<_>>(), &s.rows.iter().collect::<Vec<_>>()),
+            Some(s) => section(ui, s, &s.intro.iter().copied().collect::<Vec<_>>(), &s.rows.iter().collect::<Vec<_>>(), keys),
             None => return true,
         }
         return false;
     }
     let found = search(&q);
     for (s, paragraphs, rows) in &found {
-        section(ui, s, paragraphs, rows);
+        section(ui, s, paragraphs, rows, keys);
         ui.add_space(10.0);
     }
     let any = !found.is_empty();
@@ -268,7 +269,7 @@ fn heading(ui: &mut Ui, title: &str) {
 
 /// A topic: its title, and the paragraphs and keys shown (all of them, or
 /// those a search found).
-fn section(ui: &mut Ui, s: &Section, paragraphs: &[&str], rows: &[&Row]) {
+fn section(ui: &mut Ui, s: &Section, paragraphs: &[&str], rows: &[&Row], keys: &std::collections::BTreeMap<String, String>) {
     heading(ui, s.title);
     let width = ui.available_width().min(620.0);
     for p in paragraphs {
@@ -297,7 +298,13 @@ fn section(ui: &mut Ui, s: &Section, paragraphs: &[&str], rows: &[&Row]) {
                         if i > 0 {
                             ui.weak("/");
                         }
-                        chip(ui, k);
+                        match crate::keys::shown(keys, k) {
+                            Some(now) if now.is_empty() => {
+                                ui.weak("(no key)");
+                            }
+                            Some(now) => chip(ui, &now),
+                            None => chip(ui, k),
+                        }
                     }
                 });
                 ui.vertical(|ui| {

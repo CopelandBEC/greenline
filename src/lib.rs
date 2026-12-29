@@ -11,6 +11,7 @@ pub mod fonts;
 pub mod forms;
 pub mod help;
 pub mod instance;
+pub mod keys;
 pub mod mcp;
 pub mod measure;
 pub mod notify;

@@ -98,6 +98,19 @@ fn lenient_defaults<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ToolDe
     Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
 }
 
+fn lenient_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, String>, D::Error> {
+    let v: serde_json::Value = Deserialize::deserialize(d)?;
+    let known: Vec<String> = crate::quickbar::Action::ALL.into_iter().map(crate::keys::id).collect();
+    Ok(v.as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                .filter(|(k, v)| known.contains(k) && (v.is_empty() || crate::keys::Chord::parse(v).is_some_and(|c| crate::keys::kept(c).is_none())))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Window preferences that persist across launches.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -134,6 +147,11 @@ pub struct Prefs {
     /// Each tool's look as set from a markup (Set as default), kept from one launch to the next.
     #[serde(deserialize_with = "lenient_defaults")]
     pub tool_defaults: Vec<ToolDefault>,
+    /// Keys changed in Settings (`keys`): a command's name (as `keys::id`
+    /// writes it) to its key ("" for none). Read leniently: a key it can't read
+    /// leaves that command as it comes.
+    #[serde(deserialize_with = "lenient_keys")]
+    pub keys: std::collections::BTreeMap<String, String>,
     /// Misspelled words underlined while typing a note.
     pub spellcheck: bool,
     /// Measuring and line tools catch the drawing's line ends and the
@@ -227,6 +245,7 @@ impl Default for Prefs {
             template_dir: None,
             team_dir: None,
             tool_defaults: Vec::new(),
+            keys: Default::default(),
             split_sync: SplitSync::Off,
             props_pinned: false,
             list_sort: Default::default(),
