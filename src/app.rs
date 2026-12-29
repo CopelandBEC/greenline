@@ -8677,27 +8677,38 @@ impl App {
         }
     }
 
-    /// Keys changed in Settings: a key given to a command runs it, and a key
-    /// a command no longer has does nothing (unless given to another), before
-    /// Greenline's own keys are read.
+    /// Keys changed in Settings, before Greenline's own keys are read: a key
+    /// given to a command runs it, and a key a command no longer has does
+    /// nothing (unless given to another). In the overview, while a measurement
+    /// is clicked out or a page number typed, which read their own keys, a key
+    /// given to a command stands in for its own key instead, doing what that key
+    /// does there (a changed Delete takes pages in the overview, not markups).
     fn remap_keys(&mut self, ctx: &egui::Context) {
-        // The overview, a measurement being clicked out and a page number being
-        // typed read their own keys (Delete there takes pages, or a point).
-        if self.prefs.keys.is_empty() || self.overview || self.building.is_some() || self.goto.is_some() {
+        if self.prefs.keys.is_empty() {
             return;
         }
+        let stand_in = self.overview || self.building.is_some() || self.goto.is_some();
         let keys = &self.prefs.keys;
         let changed: Vec<Action> = Action::ALL.into_iter().filter(|a| keys.contains_key(&crate::keys::id(*a))).collect();
         let mut run = Vec::new();
         let mut taken = HashSet::new();
+        let mut held = None;
         ctx.input_mut(|i| {
-            i.events.retain(|e| {
+            i.events.retain_mut(|e| {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
                 let c = crate::keys::Chord::of(*key, *modifiers);
                 if let Some(a) = changed.iter().find(|a| crate::keys::chord(keys, **a) == Some(c)) {
-                    run.push(*a);
                     taken.insert(*key);
-                    return false;
+                    if !stand_in {
+                        run.push(*a);
+                        return false;
+                    }
+                    let Some(own) = crate::keys::default_chord(*a) else { return false };
+                    let m = egui::Modifiers { alt: own.alt, ctrl: own.ctrl, shift: own.shift, mac_cmd: false, command: own.ctrl };
+                    *key = own.key;
+                    *modifiers = m;
+                    held = Some(m);
+                    return true;
                 }
                 let old = changed.iter().any(|a| crate::keys::default_chord(*a) == Some(c));
                 if old {
@@ -8705,6 +8716,10 @@ impl App {
                 }
                 !old
             });
+            // Greenline reads a key's modifiers from the frame's (`i.modifiers`): the stand-in's, this frame.
+            if let Some(m) = held {
+                i.modifiers = m;
+            }
             Self::drop_releases(&mut i.events, &mut taken);
         });
         self.swallowed.extend(taken);
@@ -8770,6 +8785,11 @@ impl App {
         let mut swallowed = std::mem::take(&mut self.swallowed);
         Self::drop_releases(events, &mut swallowed);
         self.swallowed = swallowed;
+        // Keys let go while the window is away may never say so: none is waited for after.
+        // (A press can't tell a key pressed again from one held: both come as presses.)
+        if events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
+            self.swallowed.clear();
+        }
         if !std::mem::take(&mut self.keys_shown) {
             self.capturing = None;
         }
@@ -8779,7 +8799,7 @@ impl App {
         events.retain(|e| match e {
             egui::Event::Key { key, pressed: true, modifiers, .. } => {
                 if got.is_none() {
-                    got = Some(crate::keys::Chord::of(*key, *modifiers));
+                    got = Some((crate::keys::Chord::of(*key, *modifiers), *key));
                 }
                 false
             }
@@ -8790,9 +8810,9 @@ impl App {
             egui::Event::Key { .. } | egui::Event::Text(_) => false,
             _ => true,
         });
-        if let Some(c) = got {
+        if let Some((c, raw)) = got {
             self.capturing = None;
-            self.swallowed.insert(c.key);
+            self.swallowed.insert(raw);
             Self::drop_releases(events, &mut self.swallowed);
             if c != crate::keys::Chord::of(Key::Escape, egui::Modifiers::NONE) {
                 self.set_key(a, Some(c));
@@ -13897,6 +13917,26 @@ mod tests {
         app.overview = true;
         press(&mut app, "Ctrl+Shift+M");
         assert!(app.find(a).is_some());
+        // There a changed key stands in for its command's own: the overview's own key closes it, the old one doesn't.
+        app.overview = false;
+        app.set_key(Action::Overview, Chord::parse("Shift+F9"));
+        press(&mut app, "Shift+F9");
+        assert!(app.overview, "opened");
+        press(&mut app, "O");
+        assert!(app.overview, "the old key does nothing there");
+        press(&mut app, "Shift+F9");
+        assert!(!app.overview, "and closed again by its new one");
+        // A key freed in the overview does nothing there: Ctrl+D, given to turning pages, copies no markup.
+        app.set_key(Action::RotateClockwise, Chord::parse("Ctrl+D"));
+        app.overview = true;
+        let n = app.annots.len();
+        press(&mut app, "Ctrl+D");
+        assert_eq!(app.annots.len(), n);
+        // A key whose release was lost while the window was away isn't waited for after.
+        app.swallowed.insert(Key::V);
+        let mut events = vec![egui::Event::WindowFocused(false)];
+        app.capture_key(&mut events);
+        assert!(app.swallowed.is_empty());
     }
 
     #[test]
