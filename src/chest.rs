@@ -565,7 +565,8 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             });
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
             match weighed.filter(|(t, (c, fill))| pictured(t) && total + c <= MAX_TEAM_COST && filling + fill <= MAX_TEAM_FILL_WORK) {
-                Some((t, (c, fill))) => match Some(make(&name, &t.markups)).filter(sane).map(|made| counted_as(made, &t, f)) {
+                // Marks a file says its markups were (made again, they'd be numbered back): none.
+                Some((t, (c, fill))) => match Some(make(&name, &t.markups.iter().cloned().map(|mut a| { a.info.count = None; a }).collect::<Vec<_>>())).filter(sane).map(|made| counted_as(made, &t, f)) {
                     Some(t) => {
                         total += c;
                         filling += fill;

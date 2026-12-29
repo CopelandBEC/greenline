@@ -121,6 +121,27 @@ pub struct Count {
 }
 
 impl Count {
+    /// A mark id not given before (time and a running number, hashed).
+    pub fn fresh_mark() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let k = NEXT.fetch_add(1, Ordering::Relaxed);
+        crate::sidecar::fnv(format!("{now}\u{0}{k}\u{0}{}", std::process::id()).as_bytes()) | 1
+    }
+
+    /// Gives the marks among `copies` (copies just made) marks of their own,
+    /// one per mark copied, the markups of each placing kept together.
+    pub fn refresh_marks<'a>(copies: impl IntoIterator<Item = &'a mut Annot>) {
+        let mut fresh: HashMap<(String, u64, usize), u64> = HashMap::new();
+        for a in copies {
+            let page = a.page;
+            if let Some(c) = a.info.count.as_mut() {
+                c.mark = *fresh.entry((c.tool.clone(), c.mark, page)).or_insert_with(Count::fresh_mark);
+            }
+        }
+    }
+
     /// Mark `n`'s subject, with a sequence: the saved one's `{n}` filled in, or
     /// the label after it (alone, if it had none); without, the saved one.
     pub fn subject_for(&self, n: u32) -> String {

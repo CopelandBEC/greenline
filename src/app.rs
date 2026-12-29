@@ -5784,9 +5784,10 @@ impl App {
         self.snapshot();
         self.selected.clear();
         let mut groups = HashMap::new();
-        let mut marks: HashMap<(String, u64), u64> = HashMap::new();
         let mut next_group = self.next_group();
         let last = self.pages.len().saturating_sub(1);
+        let mut fresh_marks = Vec::new();
+        let here: HashSet<(String, u64)> = self.annots.iter().filter_map(|a| a.info.count.as_ref().map(|c| (c.tool.clone(), c.mark))).collect();
         for (a, moved) in src.into_iter().zip(moved) {
             let id = self.next_id;
             self.next_id += 1;
@@ -5800,10 +5801,6 @@ impl App {
             let info = if moved { a.info.clone() } else { a.info.copied() };
             let mut b = Annot { id, group, info, ..a };
             b.style.locked = false;
-            // A copy of a mark is a mark of its own (one per mark copied), numbered as it was until renumbered.
-            if let (Some(c), false) = (b.info.count.as_mut(), moved) {
-                c.mark = *marks.entry((c.tool.clone(), c.mark)).or_insert(id);
-            }
             if moved {
                 // As it was, under its new id.
                 annot::Info::stamp(&mut b, "", 0, true);
@@ -5811,9 +5808,19 @@ impl App {
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
             b.translate_whole(d);
+            // A copy of a mark is a mark of its own (numbered as it was until
+            // renumbered); one moved by a cut stays the mark it was, unless that's
+            // still here (pasted again, or back after an undo).
+            let fresh = !moved || b.info.count.as_ref().is_some_and(|c| here.contains(&(c.tool.clone(), c.mark)));
+            if fresh {
+                fresh_marks.push(self.annots.len());
+            }
             self.annots.push(b);
             self.selected.push(id);
         }
+        let start = fresh_marks.first().copied().unwrap_or(self.annots.len());
+        let copies: Vec<&mut Annot> = self.annots[start..].iter_mut().enumerate().filter(|(k, _)| fresh_marks.contains(&(start + k))).map(|(_, a)| a).collect();
+        annot::Count::refresh_marks(copies);
         self.changed();
     }
 
@@ -8454,8 +8461,7 @@ impl App {
                 // deletes and counts as one.
                 let n = self.next_mark(&t.id, set, page);
                 let one = placed.len() > 1;
-                // Named by the id its first markup gets (`add_copies_as` gives a copy's the same way).
-                let mark = self.next_id;
+                let mark = annot::Count::fresh_mark();
                 for a in &mut placed {
                     annot::Count::mark(a, &t.id, &t.name, mark, set, n);
                     if one {
@@ -8551,6 +8557,7 @@ impl App {
         }
         for &p in &pages {
             let d = stamps::corner_offset(bounds, self.pages[src_page], self.pages[p]);
+            let from = self.annots.len();
             for a in &src {
                 let mut b = Annot { id: self.next_id, page: p, group: grouped.then_some(g), info: a.info.copied(), ..a.clone() };
                 b.style.locked = false;
@@ -8558,6 +8565,7 @@ impl App {
                 b.translate(d);
                 self.annots.push(b);
             }
+            annot::Count::refresh_marks(&mut self.annots[from..]);
             g += 1;
         }
         self.changed();
@@ -11919,8 +11927,8 @@ impl App {
                 }
             }
         }
-        // Reading order: rows down the page (a mark joins the row its middle
-        // falls within), left to right along each.
+        // Reading order: rows down the page (a mark joins the row whose first
+        // mark its middle falls beside), left to right along each.
         let mut order: Vec<usize> = (0..marks.len()).collect();
         order.sort_by(|&a, &b| (&marks[a].tool, marks[a].page).cmp(&(&marks[b].tool, marks[b].page)).then(marks[a].at.min.y.total_cmp(&marks[b].at.min.y)));
         let mut row_of = vec![0usize; marks.len()];
@@ -11929,12 +11937,11 @@ impl App {
         let mut last: Option<(&String, usize)> = None;
         for &k in &order {
             let m = &marks[k];
+            // Measured against the row's first (topmost) mark, so a tall one can't draw a column in.
             if last != Some((&m.tool, m.page)) || m.at.center().y > reach {
                 row += 1;
                 reach = m.at.max.y;
                 last = Some((&m.tool, m.page));
-            } else {
-                reach = reach.max(m.at.max.y);
             }
             row_of[k] = row;
         }
@@ -13625,6 +13632,22 @@ mod tests {
         assert!(app.annots.iter().any(|a| a.text() == "Moved here"));
         app.undo();
         assert_eq!(mark(&app, 1, pos2(200.0, 200.0)).0, vec![3, 3], "one undo step");
+        // Copies are marks of their own: pasted, copied to a page, or pasted back after cutting and undoing.
+        let before = app.count_of(&t.id, 0).1;
+        app.selected = app.annots.iter().filter(|a| a.page == 0).map(|a| a.id).take(2).collect();
+        let lead_page = app.lead().unwrap().page;
+        app.copy_selection_to(&[1]);
+        app.copy_selection_to(&[1]);
+        assert_eq!(app.count_of(&t.id, 0).1, before + 2, "copied to a page twice: two more (page {lead_page})");
+        let ctx = egui::Context::default();
+        app.selected = app.annots.iter().filter(|a| a.page == 0).map(|a| a.id).take(2).collect();
+        let n0 = app.count_of(&t.id, 0).1;
+        app.copy_selection(&ctx, true);
+        assert_eq!(app.count_of(&t.id, 0).1, n0 - 1, "cut");
+        app.undo();
+        let text = app.clip.as_ref().unwrap().0.clone();
+        app.paste(text, None);
+        assert_eq!(app.count_of(&t.id, 0).1, n0 + 1, "back after an undo, and pasted: two marks");
         // Each page on its own.
         let mut per = t.clone();
         per.count = Some(annot::CountSet { per_page: true, start: 10, ..Default::default() });

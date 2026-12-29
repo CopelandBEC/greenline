@@ -60,7 +60,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Shift+I"], "Insert a photo or sketch (PNG or JPEG). One dropped on a sheet is placed there"),
             row(&["I"], "Tools & stamps: tools you've saved (right-click markups, Save as tool; Ctrl+K finds them by name), seals and signatures"),
             row(&["Q"], "Match format: select a markup, press Q, then click or box other markups to give them its look"),
-            row(&["Ctrl+K"], "Count: right-click a tool ▸ Count to number each mark it places (a note's {n} too); the status bar totals them. Renumber puts them in reading order"),
+            row(&["Ctrl+K"], "Count: right-click a tool ▸ Count… to number each mark it places (a note's {n} too); the status bar totals them. Renumber puts them in reading order"),
         ],
     },
     Section {
