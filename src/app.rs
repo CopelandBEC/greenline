@@ -704,11 +704,14 @@ struct NewDoc {
     template: Option<PathBuf>,
     /// The folders `templates` was read from (read again when they change).
     scanned: Option<Vec<PathBuf>>,
+    /// Templates being read, on a thread of their own (a shared folder on a
+    /// network drive can take seconds to list, which mustn't hold the window).
+    scanning: Option<std::sync::mpsc::Receiver<Vec<crate::templates::Template>>>,
 }
 
 impl Default for NewDoc {
     fn default() -> Self {
-        Self { size: 0, landscape: false, pages: 1, from_template: false, templates: Vec::new(), template: None, scanned: None }
+        Self { size: 0, landscape: false, pages: 1, from_template: false, templates: Vec::new(), template: None, scanned: None, scanning: None }
     }
 }
 
@@ -3804,9 +3807,26 @@ impl App {
         dirs.extend(self.prefs.template_dir.clone().filter(|d| !dirs.contains(d)));
         dirs.push(crate::templates::own_dir());
         if nd.from_template && nd.scanned.as_ref() != Some(&dirs) {
-            nd.templates = crate::templates::list(&dirs);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (scan, repaint) = (dirs.clone(), ctx.clone());
+            let _ = std::thread::Builder::new().name("templates".into()).spawn(move || {
+                let _ = tx.send(crate::templates::list(&scan));
+                repaint.request_repaint();
+            });
+            nd.scanning = Some(rx);
             nd.scanned = Some(dirs);
         }
+        if let Some(rx) = &nd.scanning {
+            match rx.try_recv() {
+                Ok(t) => {
+                    nd.templates = t;
+                    nd.scanning = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => nd.scanning = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let scanning = nd.scanning.is_some();
         let mut open = true;
         let mut create = None;
         let mut create_from = None;
@@ -3820,7 +3840,12 @@ impl App {
             });
             ui.separator();
             if nd.from_template {
-                if nd.templates.is_empty() {
+                if scanning && nd.templates.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Looking for templates…");
+                    });
+                } else if nd.templates.is_empty() {
                     ui.weak("No templates yet. Choose the team folder (its Templates folder holds the firm's PDFs), or add PDFs of your own.");
                 } else {
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
