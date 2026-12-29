@@ -2061,7 +2061,7 @@ impl App {
         // (shown, not saved, when another window has it: their stamps aren't drawn).
         let mut merged = None;
         if let Some(c) = carried {
-            let (dirty, note) = sync_carried(c, sync, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted, &mut self.synced);
+            let (dirty, note) = sync_carried(c, sync, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted, &mut self.synced, self.prefs.units);
             self.dirty |= dirty && !self.read_only;
             merged = note;
         }
@@ -2079,10 +2079,10 @@ impl App {
             return;
         }
         let said = if n > 0 { format!("{name}: {} pages, restored {n} markup{}", self.pages.len(), if n == 1 { "" } else { "s" }) } else { format!("{name}: {} pages", self.pages.len()) };
-        if let Some(note) = merged {
-            self.toast(format!("{name}: {note}"));
-            return;
-        }
+        let said = match merged {
+            Some(note) => format!("{name}: {note}"),
+            None => said,
+        };
         let fields = self.form.iter().filter(|f| !f.read_only).map(|f| &f.name).collect::<HashSet<_>>().len();
         if fields > 0 {
             // Clicks fill it in (a drawing tool would put a markup there).
@@ -3218,7 +3218,7 @@ impl App {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
                         if let Some(c) = carried {
-                            let (dirty, note) = sync_carried(c, self.syncing.remove(&generation), &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted, &mut p.synced);
+                            let (dirty, note) = sync_carried(c, self.syncing.remove(&generation), &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted, &mut p.synced, self.prefs.units);
                             p.dirty |= dirty && !p.read_only;
                             if let Some(note) = note {
                                 let name = p.path.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -13897,12 +13897,15 @@ fn note_of(a: &Annot) -> &str {
 /// has, taken from it before) what was changed in the file since merged into
 /// them (`carry::merge`); either way what was taken goes in `synced`, saved
 /// with the markups. Whether to save, and what to say of a merge.
-fn sync_carried(c: carry::Carried, sync: Option<bool>, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String], synced: &mut Option<carry::Synced>) -> (bool, Option<String>) {
+#[allow(clippy::too_many_arguments)]
+fn sync_carried(c: carry::Carried, sync: Option<bool>, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String], synced: &mut Option<carry::Synced>, units: measure::Units) -> (bool, Option<String>) {
     match (sync, synced.as_ref()) {
         (Some(true), Some(base)) => {
             let Some((m, now)) = carry::merge(&c, annots, base, next_id) else { return (false, None) };
             let moved = now != *base;
             *synced = Some(now);
+            // What came in measured to its scale as exported: to the document's now.
+            measure::relabel(annots, scales, units);
             (m.changed() || moved, merged_note(&m, annots))
         }
         (Some(true), None) => (false, None),
@@ -13921,6 +13924,9 @@ fn sync_carried(c: carry::Carried, sync: Option<bool>, annots: &mut Vec<Annot>, 
 /// What a merge of changes made to an export elsewhere took in, and the edits
 /// of Greenline's it kept over changes there (Greenline's win), for the status bar.
 fn merged_note(m: &carry::Merged, annots: &[Annot]) -> Option<String> {
+    if m.pages_moved {
+        return Some("pages were added, removed or moved in this file elsewhere, so changes made to its markups there weren't taken in".into());
+    }
     if !m.changed() && m.kept.is_empty() {
         return None;
     }
@@ -18559,21 +18565,51 @@ mod tests {
         let rect = |id: u64, x: f32| Annot { id, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Rect { rect: Rect::from_min_size(pos2(x, 0.0), vec2(10.0, 10.0)) }, wrap_w: None, group: None, style: Default::default(), info: Default::default() };
         let c = |annots: Vec<Annot>, origins: Vec<[usize; 3]>| carry::Carried { token: "t".into(), annots, origins, edits_read: true, ..Default::default() };
         let (mut annots, mut scales, mut next, mut synced) = (Vec::new(), Vec::new(), 1, None);
-        let (took, _) = sync_carried(c(vec![rect(1, 0.0), rect(2, 50.0)], vec![[0, 0, 0], [1, 0, 0]]), None, &mut annots, &mut scales, &mut next, &[], &mut synced);
+        let (took, _) = sync_carried(c(vec![rect(1, 0.0), rect(2, 50.0)], vec![[0, 0, 0], [1, 0, 0]]), None, &mut annots, &mut scales, &mut next, &[], &mut synced, measure::Units::Imperial);
         assert!(took && synced.is_some());
         // Here: the second moved. There: a copy of the first, the second moved too.
         annots[1] = rect(2, 60.0);
         let back = c(vec![rect(9, 0.0), rect(9, 20.0), rect(9, 70.0)], vec![[0, 0, 0], [0, 1, 0], [1, 0, 0]]);
-        let (dirty, note) = sync_carried(back.clone(), Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced);
+        let (dirty, note) = sync_carried(back.clone(), Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced, measure::Units::Imperial);
         assert!(dirty);
         assert!(note.unwrap().contains("kept your edits"));
         assert_eq!(annots.len(), 3);
         // The copy deleted here; opened again (as saved together): stays gone, nothing said.
         annots.retain(|a| a.id != 3);
-        let (dirty, note) = sync_carried(back, Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced);
+        let (dirty, note) = sync_carried(back, Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced, measure::Units::Imperial);
         assert!(!dirty && note.is_none(), "{note:?}");
         assert_eq!(annots.len(), 2);
         assert_eq!(annots[1], rect(2, 60.0));
+    }
+
+    /// A measurement changed in Revu comes in measured to the document's
+    /// scale now, not the one it was exported with; and what was taken in is
+    /// saved with the markups and kept with the tab.
+    #[test]
+    fn a_merged_measurement_reads_the_scale_now_and_the_snapshot_saves() {
+        let m = |id: u64, color: Rgb, value: &str| Annot { id, page: 0, color, width: 2.0, kind: Kind::Measure { pts: vec![pos2(0.0, 0.0), pos2(72.0, 0.0)], area: false, name: String::new(), value: value.into(), typed: None, size: 10.0 }, wrap_w: None, group: None, style: Default::default(), info: Default::default() };
+        let c = |annots: Vec<Annot>| carry::Carried { token: "t".into(), origins: vec![[0, 0, 0]], annots, edits_read: true, ..Default::default() };
+        let (mut annots, mut next, mut synced) = (Vec::new(), 1, None);
+        let mut scales = Vec::new();
+        sync_carried(c(vec![m(1, [0, 0, 0], "4'-0\"")]), None, &mut annots, &mut scales, &mut next, &[], &mut synced, measure::Units::Imperial);
+        // The scale here now: 1" = 1'-0" (an inch on paper, a foot).
+        scales = vec![Scale::from_ratio(0, None, 12.0, "1\" = 1'-0\"")];
+        measure::relabel(&mut annots, &scales, measure::Units::Imperial);
+        let here = annots[0].label().to_string();
+        assert_ne!(here, "4'-0\"");
+        sync_carried(c(vec![m(9, [255, 0, 0], "4'-0\"")]), Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced, measure::Units::Imperial);
+        assert_eq!(annots[0].color, [255, 0, 0]);
+        assert_eq!(annots[0].label(), here);
+        // Saved with the markups, and carried with the tab.
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.markups_file = Some(PathBuf::from("/tmp/a.json"));
+        app.synced = synced.clone();
+        assert_eq!(app.sidecar_now().map(|(_, s)| s.synced), Some(synced.clone()));
+        let mut parked = Parked::default();
+        app.swap_doc(&mut parked);
+        assert_eq!(parked.synced, synced);
+        assert!(app.synced.is_none());
     }
 
     #[test]

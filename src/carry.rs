@@ -586,6 +586,10 @@ pub struct Merged {
     /// Markups changed (or deleted) in the file and in Greenline both:
     /// Greenline's kept (by id; a markup deleted in Greenline has none left).
     pub kept: Vec<u64>,
+    /// Markups on other pages there than when taken in: pages were put in,
+    /// taken out or moved there, so nothing was taken in (the markups made
+    /// here since, and the scales, would be left on the wrong sheets).
+    pub pages_moved: bool,
 }
 
 impl Merged {
@@ -674,6 +678,9 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
     let most = ours.iter().map(|a| a.id).chain(synced.annots.iter().map(|s| s.annot.id)).max().unwrap_or(0);
     *next_id = (*next_id).max(most + 1);
     let matched = pair(c, synced);
+    if matched.iter().enumerate().any(|(ti, bi)| bi.is_some_and(|bi| synced.annots[bi].annot.page != c.annots[ti].page)) {
+        return Some((Merged { pages_moved: true, ..Default::default() }, synced.clone()));
+    }
     let mut m = Merged::default();
     let mut now = Synced { token: c.token.clone(), annots: Vec::new() };
     let mut groups: HashMap<(u64, usize), u64> = HashMap::new();
@@ -716,10 +723,6 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
             } else if !same(mine, t) {
                 // (Changed the same way in both: nothing to keep over.)
                 m.kept.push(mine.id);
-                // Its sheet moved there (one put before it, say): it goes along.
-                if t.page != b.page && mine.page == b.page {
-                    mine.page = t.page;
-                }
             }
         }
         m.replies += merge_replies(&mut mine.info.replies, &b.info.replies, &t.info.replies);
@@ -757,7 +760,7 @@ fn pair(c: &Carried, synced: &Synced) -> Vec<Option<usize>> {
             let d = if same(t, b) {
                 0.0
             } else if same(t, &Annot { page: t.page, ..b.clone() }) {
-                // As it was, on another page now (pages put in or taken out there).
+                // As it was, on another page now (pages put in or taken out there: `Merged::pages_moved`).
                 0.5
             } else if t.page != b.page {
                 continue;
@@ -948,7 +951,7 @@ mod tests {
         assert!(by(5).is_some());
         assert_eq!(by(6).unwrap().bounds().min.x, rect(0, 40.0).bounds().min.x);
         assert_eq!(next, 7);
-        assert_eq!(m, Merged { taken: 1, added: 1, removed: 0, replies: 2, kept: vec![2, 4] });
+        assert_eq!(m, Merged { taken: 1, added: 1, removed: 0, replies: 2, kept: vec![2, 4], pages_moved: false });
         // Opened again with nothing changed anywhere: nothing more.
         let before = ours.clone();
         let (again, _) = merge(&back, &mut ours, &now, &mut next).unwrap();
@@ -980,21 +983,24 @@ mod tests {
         assert_eq!(ours, before);
     }
 
-    /// A sheet put in before theirs in Revu: the markups go along to the next
-    /// page, edited here or not, not deleted and added again.
+    /// A sheet put in before theirs in Revu: nothing is taken in (nor deleted
+    /// and added again), and that's said.
     #[test]
-    fn markups_follow_their_sheet_when_pages_shift_there() {
+    fn nothing_comes_in_when_pages_shift_there() {
         let first = carried(vec![rect(1, 0.0), rect(2, 100.0)], vec![[0, 0, 0], [1, 0, 0]]);
         let synced = Synced::of(&first, [1, 2]);
         let mut ours = first.annots.clone();
         ours[1].info.comment = "mine".into();
-        let shifted: Vec<Annot> = first.annots.iter().map(|a| Annot { page: 1, ..a.clone() }).collect();
+        let mut shifted: Vec<Annot> = first.annots.iter().map(|a| Annot { page: 1, ..a.clone() }).collect();
+        shifted[0].color = [255, 0, 0];
         let back = carried(shifted, vec![[0, 0, 0], [1, 0, 0]]);
-        let (m, _) = merge(&back, &mut ours, &synced, &mut 3).unwrap();
-        assert_eq!(ours.iter().map(|a| (a.id, a.page)).collect::<Vec<_>>(), vec![(1, 1), (2, 1)]);
-        assert_eq!((m.taken, m.added, m.removed), (1, 0, 0));
-        assert_eq!(ours[1].info.comment, "mine");
+        let before = ours.clone();
+        let (m, now) = merge(&back, &mut ours, &synced, &mut 3).unwrap();
+        assert_eq!(m, Merged { pages_moved: true, ..Default::default() });
+        assert_eq!(ours, before);
+        assert_eq!(now, synced);
     }
+
 
     /// An id of a markup deleted here is never given to another (whose thread
     /// would then pick up replies written there to the one deleted).
