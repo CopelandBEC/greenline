@@ -607,8 +607,9 @@ pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range
 }
 
 /// Work an outline may take to cut into triangles for the screen
-/// (`triangulate_within`), about a few hundred milliseconds at most.
-pub const SCREEN_TRIANGLES: f64 = 30_000_000.0;
+/// (`triangulate_within`), a few hundred milliseconds at most, once (the
+/// triangles are remembered): enough for a filled cloud over a big sheet.
+pub const SCREEN_TRIANGLES: f64 = 100_000_000.0;
 
 fn tri_cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
     (b - a).x * (c - b).y - (b - a).y * (c - b).x

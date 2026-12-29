@@ -236,6 +236,8 @@ const MAX_TEAM_CLIPPING: f64 = 500_000_000.0;
 /// (`annot::triangulate_within`, done in `weigh`), in a tool and in all the team's.
 const MAX_FILL_WORK: f64 = 40_000_000.0;
 const MAX_TEAM_FILL_WORK: f64 = 200_000_000.0;
+/// That work spent weighing the team's tools, kept or not, before the rest are left unread.
+const MAX_TEAM_TRIANGLING: f64 = 500_000_000.0;
 /// Estimated work spent weighing a team folder's tools, kept or not, before the rest are left unread.
 const MAX_TEAM_WEIGHING: f64 = 3.0 * MAX_TEAM_COST;
 
@@ -356,22 +358,24 @@ fn points_in(prims: &[crate::annot::Prim]) -> f64 {
 /// file can't make this take long), `None` if any wanted more. Run after
 /// `tool_cost` has held back costly hatches, which this doesn't limit.
 pub fn measured(t: &Saved) -> Option<f64> {
-    weigh(t, MAX_CLIPPING).0.map(|(points, _)| points)
+    weigh(t, MAX_CLIPPING, MAX_FILL_WORK).0.map(|(points, _)| points)
 }
 
 /// `measured`, with the work of cutting its fills and hatch tints into
 /// triangles (within `MAX_FILL_WORK`), its hatches clipped within `clip` units of work (and at most
-/// `MAX_CLIPPING`); and the clipping work done, kept or not.
-pub fn weigh(t: &Saved, clip: f64) -> (Option<(f64, f64)>, f64) {
+/// `MAX_CLIPPING`), its fills within `fill` (and at most `MAX_FILL_WORK`);
+/// and the clipping and triangulating work done, kept or not.
+pub fn weigh(t: &Saved, clip: f64, fill: f64) -> (Option<(f64, f64)>, f64, f64) {
     let mut fills = 0.0;
     let mut used = 0.0;
     let mut clipped = 0.0;
     let clip = clip.min(MAX_CLIPPING);
+    let fill = fill.min(MAX_FILL_WORK);
     for a in &t.markups {
         let ((prims, more), work, cut) = crate::patterns::clipping_within(clip - clipped, || crate::patterns::within(MAX_COST - used, || a.prims()));
         clipped += work;
         if cut {
-            return (None, clipped);
+            return (None, clipped, fills);
         }
         used += points_in(&prims);
         // A fill is cut into triangles on screen.
@@ -384,21 +388,21 @@ pub fn weigh(t: &Saved, clip: f64) -> (Option<(f64, f64)>, f64) {
             }
         }
         if more || used > MAX_COST || prims.iter().filter_map(filled).any(|n| n.len() > MAX_FILLED_OUTLINE) {
-            return (None, clipped);
+            return (None, clipped, fills);
         }
         // Cut into triangles here as the screen would (from the outline's first
         // point, as `cached_triangles` does), within what's left of the budget.
         for pts in prims.iter().filter_map(filled) {
             let o = pts.first().copied().unwrap_or(Pos2::ZERO);
             let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
-            let (tris, work) = crate::annot::triangulate_within(&rel, MAX_FILL_WORK - fills);
+            let (tris, work) = crate::annot::triangulate_within(&rel, fill - fills);
             fills += work;
-            if tris.is_none() && fills > MAX_FILL_WORK {
-                return (None, clipped);
+            if tris.is_none() && fills > fill {
+                return (None, clipped, fills);
             }
         }
     }
-    (Some((used, fills)), clipped)
+    (Some((used, fills)), clipped, fills)
 }
 
 /// About how much drawing a whole tool takes (`cost`), if it may be drawn at all.
@@ -449,6 +453,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut filling = 0.0;
     let mut weighing = 0.0;
     let mut clipped = 0.0;
+    let mut triangled = 0.0;
     let mut pixels: u64 = 0;
     let mut refused: BTreeSet<String> = BTreeSet::new();
     // Pictures counted already: one seal carried by many sets counts once.
@@ -527,13 +532,14 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             if let Some(e) = estimate {
                 weighing += e;
             }
-            if weighing > MAX_TEAM_WEIGHING || clipped >= MAX_TEAM_CLIPPING {
+            if weighing > MAX_TEAM_WEIGHING || clipped >= MAX_TEAM_CLIPPING || triangled >= MAX_TEAM_TRIANGLING {
                 problems.push(format!("{}: the team's tools take too long to read; the rest are left out", f.display()));
                 break;
             }
             let weighed = read.filter(|_| estimate.is_some()).and_then(|t| {
-                let (w, work) = weigh(&t, MAX_TEAM_CLIPPING - clipped);
+                let (w, work, tri) = weigh(&t, MAX_TEAM_CLIPPING - clipped, MAX_TEAM_TRIANGLING - triangled);
                 clipped += work;
+                triangled += tri;
                 w.map(|c| (t, c))
             });
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
@@ -835,6 +841,23 @@ mod tests {
         let (sets, problems) = team_sets(&[set.clone()]);
         assert!(!sets.is_empty() && sets[0].tools.len() < 100 && !problems.is_empty(), "{problems:?}");
         assert!(sets[0].tools.iter().map(|t| measured(t).unwrap()).sum::<f64>() <= MAX_TEAM_COST);
+        // Tools each refused for the work of filling them: that work still counts for the team.
+        let arc = |r: f32| (0..350).map(move |i| {
+            let t = (i as f32 / 349.0) * 300f32.to_radians();
+            serde_json::json!({"x": 400.0 + r * t.cos(), "y": 400.0 + r * t.sin()})
+        });
+        let mut pts: Vec<serde_json::Value> = arc(350.0).chain(arc(349.998).collect::<Vec<_>>().into_iter().rev()).collect();
+        pts.rotate_left(1);
+        let mut w = v.clone();
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Poly": {"pts": pts, "closed": true}});
+        w["tools"][1]["markups"][0]["style"] = serde_json::json!({"fill": {"color": [1, 1, 1], "alpha": 100}});
+        let one = w["tools"][1].clone();
+        w["tools"] = serde_json::json!(vec![one; 200]);
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert!(sets.is_empty() && problems.iter().any(|p| p.contains("take too long")), "{problems:?}");
+        assert!(started.elapsed().as_secs_f32() < 5.0, "{:?}", started.elapsed());
         std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
         // A negative dash or a far offset: not as a line type file has it.
         let mut w = v.clone();
@@ -908,11 +931,11 @@ mod tests {
             pattern: std::sync::Arc::new(crate::patterns::Hatch { name: "v".into(), tile: vec2(50.0, 1.0), line_width: 0.1, lines: (0..80).map(|k| [pos2(k as f32 / 80.0, 0.0), pos2(k as f32 / 80.0, 1.0)]).collect(), dots: vec![] }),
             scale: 1.0,
         });
-        let (_, work) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, MAX_CLIPPING);
+        let (_, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, MAX_CLIPPING, MAX_FILL_WORK);
         assert!(work > 0.0 && work <= MAX_CLIPPING, "a flat zigzag: {work}");
         // (Another shape: the first is remembered, which costs nothing to draw again.)
         flat.kind = Kind::Poly { pts: (0..1990).map(|i| pos2(i as f32 * 401.0 / 1990.0, (i % 2) as f32)).collect(), closed: true };
-        let (short, work) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, 1000.0);
+        let (short, work, _) = weigh(&Saved { name: "f".into(), markups: vec![flat.clone()] }, 1000.0, MAX_FILL_WORK);
         assert!(short.is_none() && work <= 1000.0, "cut short within what was left");
         flat.kind = Kind::Cloud { rect: Rect::from_min_max(pos2(7900.0, 60.0), pos2(0.0, 0.0)) };
         flat.style.hatch = hatch((20.0, 1.0));

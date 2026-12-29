@@ -12567,24 +12567,40 @@ type Triangles = std::rc::Rc<Vec<[usize; 3]>>;
 
 /// `triangulate` remembered by outline, so a filled cloud or polygon isn't
 /// re-triangulated every frame (the triangles don't change with pan or zoom).
+/// Remembered by shape, wherever it sits (points within a hundredth of a
+/// point of it, measured from its first point, as moving a markup rounds its
+/// points a little differently), so moving one or placing a tool doesn't cut
+/// it into triangles again.
 fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     use std::cell::RefCell;
+    type Shapes = HashMap<usize, Vec<(Vec<Pos2>, Option<Triangles>)>>;
     thread_local! {
-        static CACHE: RefCell<HashMap<u64, Option<Triangles>>> = RefCell::new(HashMap::new());
+        static CACHE: RefCell<Shapes> = RefCell::new(HashMap::new());
     }
-    // Remembered by shape, wherever it sits, so moving a markup (or a tool
-    // being placed) doesn't cut it into triangles again.
+    const PER_COUNT: usize = 32;
     let o = pts.first().copied().unwrap_or(Pos2::ZERO);
-    let pts: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
-    let pts = &pts[..];
-    let bytes: Vec<u8> = pts.iter().flat_map(|p| [p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()]).flatten().collect();
-    let key = sidecar::fnv(&bytes);
+    let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() > 2000 {
+        let same = |a: &[Pos2]| a.iter().zip(&rel).all(|(a, b)| (a.x - b.x).abs() <= 0.01 && (a.y - b.y).abs() <= 0.01);
+        if c.values().map(Vec::len).sum::<usize>() > 2000 {
             c.clear();
         }
-        c.entry(key).or_insert_with(|| triangulate(pts).map(std::rc::Rc::new)).clone()
+        let shapes = c.entry(rel.len()).or_default();
+        let found = shapes.iter().position(|(a, _)| same(a));
+        if let Some(k) = found {
+            // Kept last, as the one most recently used.
+            let hit = shapes.remove(k);
+            let tris = hit.1.clone();
+            shapes.push(hit);
+            return tris;
+        }
+        let tris = triangulate(&rel).map(std::rc::Rc::new);
+        if shapes.len() >= PER_COUNT {
+            shapes.remove(0);
+        }
+        shapes.push((rel, tris.clone()));
+        tris
     })
 }
 
@@ -16264,6 +16280,10 @@ mod tests {
         let area: f32 = tris.iter().map(|[a, b, c]| cross(pts[*a], pts[*b], pts[*c]).abs() / 2.0).sum();
         assert!((area as f64 - measure::area_pt2(&pts)).abs() < 1.0, "{area}");
         assert!(std::rc::Rc::ptr_eq(&tris, &cached_triangles(&pts).unwrap()), "second call is cached");
+        for d in [vec2(0.37, 811.13), vec2(1234.567, 0.01), vec2(-3.3, 77.7)] {
+            let moved: Vec<Pos2> = pts.iter().map(|p| *p + d).collect();
+            assert!(std::rc::Rc::ptr_eq(&tris, &cached_triangles(&moved).unwrap()), "moved by {d:?}");
+        }
     }
 
     #[test]
