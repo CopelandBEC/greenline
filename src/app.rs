@@ -12488,8 +12488,11 @@ impl App {
                 let key = (sidecar::fnv(note.as_bytes()) ^ sidecar::fnv(details.as_bytes()).rotate_left(1) ^ width.to_bits() as u64, *kind);
                 if let Some(&(k, h)) = heights.get(id) {
                     let probe = Rect::from_min_size(ui.cursor().min + vec2(0.0, skipped), vec2(width, h));
-                    if k == key && !ui.is_rect_visible(probe) {
+                    // (Not the row with keyboard focus: kept, so the focus stays on it.)
+                    if k == key && !ui.is_rect_visible(probe) && ui.memory(|m| m.focused()) != Some(ui.next_auto_id()) {
                         skipped += h + gap;
+                        // Its id used as laying it out would, so the rows after keep theirs.
+                        ui.skip_ahead_auto_ids(1);
                         continue;
                     }
                 }
@@ -12543,7 +12546,8 @@ impl App {
                 }
             }
             if skipped > 0.0 {
-                ui.add_space(skipped);
+                // (No gap after the last.)
+                ui.add_space(skipped - gap);
             }
             if items.is_empty() {
                 ui.weak(if self.annots.is_empty() { "No markups yet." } else { "No markups match the filter." });
