@@ -547,6 +547,54 @@ pub fn within<R>(points: f64, f: impl FnOnce() -> R) -> (R, bool) {
     (r, more)
 }
 
+thread_local! {
+    /// Clipping work hatches may still do on this thread (`clipping_within`): edges looked at, filed and tested.
+    static CLIP_LEFT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static CLIP_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with hatch clipping held to `units` of work (edges filed, looked
+/// at and tested; about a nanosecond each); returns what `f` gave, the work
+/// done, and whether a hatch was cut short (it's then left unfinished, and not
+/// remembered). A team tool's hatches are measured so before they are drawn without a limit.
+pub fn clipping_within<R>(units: f64, f: impl FnOnce() -> R) -> (R, f64, bool) {
+    struct Restore(Option<f64>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLIP_LEFT.with(|b| b.set(self.0));
+            CLIP_OVER.with(|w| w.set(self.1));
+        }
+    }
+    let units = units.max(0.0);
+    let _restore = Restore(CLIP_LEFT.with(|b| b.replace(Some(units))), CLIP_OVER.with(|w| w.replace(false)));
+    let r = f();
+    let left = CLIP_LEFT.with(|b| b.get()).unwrap_or(units);
+    (r, units - left, CLIP_OVER.with(|w| w.get()))
+}
+
+/// Takes `n` units of clipping work from the budget, if there is one; false
+/// (and from then on) once it hasn't that many.
+fn clip_spend(n: f64) -> bool {
+    if CLIP_OVER.with(|w| w.get()) {
+        return false;
+    }
+    CLIP_LEFT.with(|b| match b.get() {
+        None => true,
+        Some(left) if n <= left => {
+            b.set(Some(left - n));
+            true
+        }
+        Some(_) => {
+            CLIP_OVER.with(|w| w.set(true));
+            false
+        }
+    })
+}
+
+fn clip_over() -> bool {
+    CLIP_OVER.with(|w| w.get())
+}
+
 /// Takes `need` points from the budget, if there is one; false if it hasn't that many.
 fn spend(need: f64) -> bool {
     BUDGET.with(|b| match b.get() {
@@ -660,6 +708,10 @@ pub fn cached_hatch(outline: &[Pos2], h: &Hatch, scale: f32) -> (Arc<HatchSegs>,
             return e.0.clone();
         }
         let segs = Arc::new(hatch_segments(&rel, h, scale));
+        // Cut short by a budget: not the hatch, so not remembered as it.
+        if clip_over() {
+            return segs;
+        }
         let size: usize = segs.iter().map(|(_, s)| s.len()).sum();
         // Keep about 4 million segments: drop the least recently used beyond that.
         let mut total: usize = map.values().map(|e| e.1).sum::<usize>() + size;
@@ -696,12 +748,23 @@ pub fn hatch_segments(outline: &[Pos2], h: &Hatch, scale: f32) -> HatchSegs {
     if too_dense(bounds, h, scale) {
         return Vec::new();
     }
+    // Filing the edges by band takes room and time of its own: counted first.
+    let bands = ((bounds.height() / tile.y.max(1.0)).ceil() as usize).clamp(1, 4096);
+    let band = bounds.height().max(1e-3) / bands as f32;
+    let row = |y: f32| (((y - bounds.min.y) / band).floor().max(0.0) as usize).min(bands - 1);
+    let filings: f64 = (0..outline.len()).map(|i| (row(outline[i].y.max(outline[(i + 1) % outline.len()].y)) - row(outline[i].y.min(outline[(i + 1) % outline.len()].y)) + 1) as f64).sum();
+    if !clip_spend(filings) {
+        return Vec::new();
+    }
     let edges = Edges::new(outline, bounds, tile.y);
     let (nx, ny) = ((bounds.width() / tile.x).ceil() as i32, (bounds.height() / tile.y).ceil() as i32);
     for iy in -1..=ny {
         for ix in -1..=nx {
             let o = bounds.min + vec2(ix as f32 * tile.x, iy as f32 * tile.y);
             let map = |p: Pos2| o + vec2(p.x * tile.x, p.y * tile.y);
+            if clip_over() {
+                return Vec::new();
+            }
             for [a, b] in &h.lines {
                 clip_segment(map(*a), map(*b), &edges, bounds, &mut groups[0].1);
             }
@@ -709,7 +772,7 @@ pub fn hatch_segments(outline: &[Pos2], h: &Hatch, scale: f32) -> HatchSegs {
                 // Dots grow and shrink with the pattern; line weights stay put.
                 let d = &(d * scale);
                 let p = map(*p);
-                if bounds.contains(p) && edges.inside(p) {
+                if bounds.contains(p) && clip_spend(edges.rows[edges.row(p.y)].len() as f64 + 1.0) && edges.inside(p) {
                     let i = match groups.iter().position(|(w, _)| w == d) {
                         Some(i) => i,
                         None => {
@@ -782,6 +845,10 @@ fn clip_segment(a: Pos2, b: Pos2, edges: &Edges, bounds: Rect, out: &mut Vec<[Po
         return;
     }
     let d = b - a;
+    let looked: usize = edges.rows[edges.row(sb.min.y)..=edges.row(sb.max.y)].iter().map(|r| r.len()).sum();
+    if !clip_spend(looked as f64 + 1.0) {
+        return;
+    }
     let mut ts = vec![0.0f32, 1.0];
     for &(p, q) in edges.near(sb.min.y, sb.max.y) {
         if p.x.max(q.x) < sb.min.x || p.x.min(q.x) > sb.max.x || p.y.max(q.y) < sb.min.y || p.y.min(q.y) > sb.max.y {
@@ -805,6 +872,9 @@ fn clip_segment(a: Pos2, b: Pos2, edges: &Edges, bounds: Rect, out: &mut Vec<[Po
             continue;
         }
         let mid = a + d * ((w[0] + w[1]) / 2.0);
+        if !clip_spend(edges.rows[edges.row(mid.y)].len() as f64 + 1.0) {
+            return;
+        }
         if edges.inside(mid) {
             out.push([a + d * w[0], a + d * w[1]]);
         }
@@ -887,6 +957,20 @@ mod tests {
         assert_eq!(h.dots[0].0, pos2(0.25, 0.25));
         assert!(h.dots[0].1 > 1.0);
         assert!(parse_bhx(BLX).is_err());
+    }
+
+    #[test]
+    fn a_clipping_budget_cuts_hatching_short_and_isnt_remembered() {
+        let sq = [pos2(0.0, 0.0), pos2(300.0, 0.0), pos2(300.0, 300.0), pos2(0.0, 300.0)];
+        let h = &builtin_hatches()[1];
+        let full = hatch_segments(&sq, h, 1.0);
+        let ((), used, over) = clipping_within(1e12, || {});
+        assert_eq!((used, over), (0.0, false));
+        let (segs, used, over) = clipping_within(1e12, || hatch_segments(&sq, h, 1.0));
+        assert!(!over && used > 0.0 && segs == full);
+        let (segs, _, over) = clipping_within(50.0, || cached_hatch(&sq, h, 1.0).0);
+        assert!(over && segs.is_empty());
+        assert_eq!(*cached_hatch(&sq, h, 1.0).0, full, "the cut-short one wasn't remembered");
     }
 
     #[test]
