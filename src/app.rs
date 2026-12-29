@@ -7619,23 +7619,34 @@ impl App {
                 best = Some((d, q));
             }
         };
-        for a in self.annots.iter().filter(|a| a.page == page && !a.style.erase && Some(a.id) != skip) {
+        // Erased areas (and their place in the stack): what's under them doesn't catch.
+        let erased: Vec<(usize, &[Pos2])> = self.annots.iter().enumerate().filter(|(_, a)| a.page == page && a.style.erase).filter_map(|(i, a)| match &a.kind {
+            Kind::Poly { pts, .. } => Some((i, &pts[..])),
+            _ => None,
+        }).collect();
+        let shown_over = |q: Pos2, from: usize| !erased.iter().any(|(i, e)| *i >= from && annot::inside(e, q));
+        let shown = |q: Pos2| shown_over(q, 0);
+        for (i, a) in self.annots.iter().enumerate().filter(|(_, a)| a.page == page && !a.style.erase && Some(a.id) != skip) {
             for q in a.snap_points() {
-                consider(q);
+                // A flattened markup goes into the sheet, under erasures made after it.
+                if !a.style.flat || shown_over(q, i) {
+                    consider(q);
+                }
             }
         }
-        // The points already clicked out (not the last, where the next segment starts).
-        for &q in building.iter().rev().skip(1) {
-            consider(q);
+        // A length's points already clicked out, clear of the one it runs from (a
+        // double-click to finish there mustn't catch it). Outlines catch only their
+        // first point, closing them: another would touch the outline itself.
+        if self.tool == Tool::Length {
+            if let Some(&last) = building.last() {
+                for &q in building.iter().rev().skip(1).filter(|q| (**q - last).length() > 2.0 * tol) {
+                    consider(q);
+                }
+            }
         }
         // Only the drawn lines near the pointer count (a quick test on each first),
         // and not where they're erased.
         let near_p = |s: &[Pos2; 2]| s[0].x.min(s[1].x) - tol <= p.x && p.x <= s[0].x.max(s[1].x) + tol && s[0].y.min(s[1].y) - tol <= p.y && p.y <= s[0].y.max(s[1].y) + tol;
-        let erased: Vec<&[Pos2]> = self.annots.iter().filter(|a| a.page == page && a.style.erase).filter_map(|a| match &a.kind {
-            Kind::Poly { pts, .. } => Some(&pts[..]),
-            _ => None,
-        }).collect();
-        let shown = |q: Pos2| !erased.iter().any(|e| annot::inside(e, q));
         for s in segs.iter().flat_map(|v| v.iter()).filter(|s| near_p(s)) {
             for q in [s[0], s[1]] {
                 if shown(q) {
@@ -15781,6 +15792,30 @@ mod tests {
         app.click(pos2(400.0, 300.0), false, PLAIN);
         assert_eq!(app.snap(0, pos2(303.0, 302.0)), (pos2(300.0, 300.0), true));
         assert_eq!(app.snap(0, pos2(403.0, 302.0)), (pos2(403.0, 302.0), false));
+        // A double-click to finish beside the last point doesn't catch the one before.
+        app.click(pos2(405.0, 302.0), false, PLAIN);
+        app.click(pos2(405.0, 302.0), true, PLAIN);
+        assert!(app.building.is_none());
+        let pts = measures(&app).last().unwrap().0.clone();
+        assert!(pts.iter().filter(|q| **q == pos2(400.0, 300.0)).count() <= 1, "{pts:?}");
+        // A flattened line under an erasure made after it is hidden there; one made after it isn't.
+        app.annots.clear();
+        app.page_segs.clear();
+        app.set_tool(Tool::Line);
+        let flat = |app: &mut App, y: f32| {
+            app.prefs.snap = false;
+            drag(app, pos2(500.0, y), pos2(500.0, y + 100.0), PLAIN);
+            app.prefs.snap = true;
+            app.annots.last_mut().unwrap().style.flat = true;
+        };
+        flat(&mut app, 400.0);
+        app.add_erase(0, vec![pos2(480.0, 380.0), pos2(520.0, 380.0), pos2(520.0, 420.0), pos2(480.0, 380.0 + 40.0)]);
+        app.set_tool(Tool::Length);
+        assert_eq!(app.snap(0, pos2(502.0, 402.0)).1, false);
+        app.set_tool(Tool::Line);
+        flat(&mut app, 401.0);
+        app.set_tool(Tool::Length);
+        assert_eq!(app.snap(0, pos2(502.0, 402.0)), (pos2(500.0, 401.0), true));
     }
 
     #[test]
