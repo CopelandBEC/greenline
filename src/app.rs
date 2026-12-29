@@ -7624,11 +7624,24 @@ impl App {
                 consider(q);
             }
         }
-        // Only the drawn lines near the pointer count (a quick test on each first).
+        // The points already clicked out (not the last, where the next segment starts).
+        for &q in building.iter().rev().skip(1) {
+            consider(q);
+        }
+        // Only the drawn lines near the pointer count (a quick test on each first),
+        // and not where they're erased.
         let near_p = |s: &[Pos2; 2]| s[0].x.min(s[1].x) - tol <= p.x && p.x <= s[0].x.max(s[1].x) + tol && s[0].y.min(s[1].y) - tol <= p.y && p.y <= s[0].y.max(s[1].y) + tol;
+        let erased: Vec<&[Pos2]> = self.annots.iter().filter(|a| a.page == page && a.style.erase).filter_map(|a| match &a.kind {
+            Kind::Poly { pts, .. } => Some(&pts[..]),
+            _ => None,
+        }).collect();
+        let shown = |q: Pos2| !erased.iter().any(|e| annot::inside(e, q));
         for s in segs.iter().flat_map(|v| v.iter()).filter(|s| near_p(s)) {
-            consider(s[0]);
-            consider(s[1]);
+            for q in [s[0], s[1]] {
+                if shown(q) {
+                    consider(q);
+                }
+            }
         }
         let sheet = Rect::from_min_size(Pos2::ZERO, self.pages.get(page).copied().unwrap_or(Vec2::INFINITY));
         if let Some((_, q)) = best {
@@ -7640,7 +7653,7 @@ impl App {
         for s in segs.iter().flat_map(|v| v.iter()).filter(|s| near_p(s)) {
             let q = annot::nearest_on(s[0], s[1], p);
             let d = (q - p).length();
-            if d <= near && on.is_none_or(|(b, _)| d < b) {
+            if d <= near && on.is_none_or(|(b, _)| d < b) && shown(q) {
                 on = Some((d, q));
             }
         }
@@ -15749,6 +15762,25 @@ mod tests {
         app.adjust_wheel(&ctx, &mut raw);
         assert!(matches!(raw.events[0], egui::Event::MouseWheel { phase: egui::TouchPhase::End, .. }), "{:?}", raw.events);
         assert_eq!(raw.events.len(), 2);
+    }
+
+    #[test]
+    fn snap_skips_erased_lines_and_catches_points_already_clicked() {
+        let mut app = app();
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(100.0, 100.0), pos2(100.0, 300.0)]]));
+        app.set_tool(Tool::Length);
+        assert_eq!(app.snap(0, pos2(103.0, 98.0)), (pos2(100.0, 100.0), true));
+        assert_eq!(app.snap(0, pos2(102.0, 200.0)), (pos2(100.0, 200.0), true));
+        // Erased where its top end and middle are: neither catches; its bottom end still does.
+        app.add_erase(0, vec![pos2(80.0, 80.0), pos2(120.0, 80.0), pos2(120.0, 250.0), pos2(80.0, 250.0)]);
+        assert_eq!(app.snap(0, pos2(103.0, 98.0)), (pos2(103.0, 98.0), false));
+        assert_eq!(app.snap(0, pos2(102.0, 200.0)), (pos2(102.0, 200.0), false));
+        assert_eq!(app.snap(0, pos2(102.0, 297.0)), (pos2(100.0, 300.0), true));
+        // A length catches its own earlier points, not the one it runs from.
+        app.click(pos2(300.0, 300.0), false, PLAIN);
+        app.click(pos2(400.0, 300.0), false, PLAIN);
+        assert_eq!(app.snap(0, pos2(303.0, 302.0)), (pos2(300.0, 300.0), true));
+        assert_eq!(app.snap(0, pos2(403.0, 302.0)), (pos2(403.0, 302.0), false));
     }
 
     #[test]
