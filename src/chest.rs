@@ -258,7 +258,16 @@ pub fn cost(a: &Annot) -> Option<f64> {
             return None;
         }
         let unit = if lt.scale_with_width { a.width.max(0.0) } else { 1.0 } as f64;
+        // Paths walked on their own (a callout's leaders): each draws its parts at least once.
+        let paths = match &a.kind {
+            Kind::Callout { leaders, .. } => leaders.len() + 2,
+            _ => 1,
+        } as f64;
         for l in &lt.lines {
+            // As Bluebeam's files have them: lengths not below zero, offsets near the line.
+            if l.offset.abs() > 100.0 || l.comps.iter().any(|c| matches!(c, crate::patterns::Comp::Dash(x) | crate::patterns::Comp::Space(x) if *x < 0.0)) {
+                return None;
+            }
             let mut period = 0.0;
             let mut each = 0.0;
             for c in &l.comps {
@@ -267,18 +276,21 @@ pub fn cost(a: &Annot) -> Option<f64> {
                     crate::patterns::Comp::Dot => {}
                     crate::patterns::Comp::Symbol { left, right, stretch, paths, .. } => {
                         period += ((left + right) * stretch).abs() as f64 * unit;
-                        each += paths.iter().map(|p| p.len()).sum::<usize>() as f64;
+                        each += paths.iter().map(|p| p.len().max(1)).sum::<usize>().max(1) as f64;
                     }
                 }
             }
             // As `patterns::walk` draws it: plain when too fine, at most 20,000 repeats a path.
             let repeats = if period < 0.5 * (a.width as f64).max(0.2) { 1.0 } else { (run / period).min(20_000.0 * (points.max(1) as f64)) };
-            work += repeats * (l.comps.len() as f64 + each);
+            work += (repeats + paths) * (l.comps.len() as f64 + each);
         }
     }
     if let Some(h) = &a.style.hatch {
         let tile = h.pattern.tile * h.scale.max(0.01);
-        if !(tile.x > 0.0 && tile.y > 0.0) || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
+        // Its strokes near their tile (they may run over its edge a little), as Bluebeam's are.
+        let near = |p: &Pos2| p.x.abs() <= 4.0 && p.y.abs() <= 4.0;
+        let wild = h.pattern.lines.iter().flatten().any(|p| !near(p)) || h.pattern.dots.iter().any(|(p, d)| !near(p) || d.abs() > 100.0);
+        if wild || !(tile.x > 0.0 && tile.y > 0.0) || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
             return None;
         }
         let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
@@ -334,6 +346,8 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut total = 0.0;
     let mut pixels: u64 = 0;
     let mut refused: BTreeSet<String> = BTreeSet::new();
+    // Pictures counted already: one seal carried by many sets counts once.
+    let mut counted: BTreeSet<String> = BTreeSet::new();
     for f in files {
         // A plain file of a sensible size (not a pipe, nor something huge left there).
         match std::fs::metadata(f) {
@@ -360,6 +374,9 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
         }
         let many = images.len() > MAX_PICTURES;
         for (name, data) in &images {
+            if counted.contains(name) {
+                continue;
+            }
             let stored = crate::stamps::path(name).filter(|p| p.exists());
             let kept = if many {
                 Err(anyhow::anyhow!("too many pictures in the file"))
@@ -374,11 +391,17 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
                     }),
                 }
             };
-            if let Err(e) = kept {
-                if !many {
-                    problems.push(format!("{}: picture {name}: {e}", f.display()));
+            match kept {
+                Ok(()) => {
+                    counted.insert(name.clone());
+                    refused.remove(name);
                 }
-                refused.insert(name.clone());
+                Err(e) => {
+                    if !many {
+                        problems.push(format!("{}: picture {name}: {e}", f.display()));
+                    }
+                    refused.insert(name.clone());
+                }
             }
         }
         // Each tool checked as written, then made again as one's own are saved
@@ -663,6 +686,12 @@ mod tests {
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         let (sets, problems) = team_sets(&[set.clone()]);
         assert_eq!(sets[0].tools.len(), 1, "{problems:?}");
+        // An ordinary one is kept: a 600 × 800 area at an 8-point tile.
+        w["tools"][1]["markups"][0]["kind"]["Rect"]["rect"]["max"] = serde_json::json!({"x": 600.0, "y": 800.0});
+        w["tools"][1]["markups"][0]["style"]["hatch"]["pattern"]["tile"] = serde_json::json!({"x": 8.0, "y": 8.0});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert_eq!(sets[0].tools.len(), 2, "{problems:?}");
         w["tools"][1]["markups"][0]["style"] = serde_json::json!({"line": {"name": "x", "scale_with_width": false, "lines": [{"offset": 0.0, "comps": [{"Dash": 1.0}, "Dot", "Dot", "Dot"]}]}});
         w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Line": {"a": {"x": 0.0, "y": 0.0}, "b": {"x": 20000.0, "y": 0.0}}});
         let mut lines = vec![];
@@ -672,6 +701,9 @@ mod tests {
         w["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!(lines);
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "too many pattern lines");
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!(lines[..2]);
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2, "two are fine");
         // Each tool within its own budget, but not all of them together.
         let mut w = v.clone();
         w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Cloud": {"rect": {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 19000.0, "y": 19000.0}}}});
@@ -682,6 +714,20 @@ mod tests {
         let (sets, problems) = team_sets(&[set.clone()]);
         assert!(!sets.is_empty() && sets[0].tools.len() < 100 && !problems.is_empty(), "{problems:?}");
         assert!(sets[0].tools.iter().map(|t| tool_cost(t).unwrap()).sum::<f64>() <= MAX_TEAM_COST);
+        std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
+        // A negative dash or a far offset: not as a line type file has it.
+        let mut w = v.clone();
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Rect": {"rect": {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 20.0, "y": 10.0}}}});
+        w["tools"][1]["markups"][0]["style"] = serde_json::json!({"line": {"name": "x", "scale_with_width": false, "lines": [{"offset": 0.0, "comps": [{"Dash": -1.0}, {"Space": 2.0}]}]}});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "negative dash");
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 5000.0, "comps": [{"Dash": 1.0}]});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "far offset");
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 2.0, "comps": [{"Dash": 4.0}, {"Space": 2.0}]});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert_eq!(sets[0].tools.len(), 2, "an ordinary dashed line: {problems:?}");
         std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
         // Same name in two folders: told apart by folder.
         std::fs::create_dir_all(dir.join("sub")).unwrap();
