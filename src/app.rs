@@ -3474,8 +3474,8 @@ impl App {
                 egui::Event::PointerMoved(p) => self.pointer_at = Some(*p),
                 egui::Event::PointerGone => {
                     self.pointer_at = None;
-                    // A touchpad gesture goes on off the window (egui holds it till its End):
-                    // kept, so a wheel notch after an End that never came still ends it.
+                    // A touchpad gesture goes on off the window: kept, so a wheel notch soon
+                    // after an End that never came still ends it in egui.
                     self.wheel_turn = self.wheel_turn.filter(|t| t.gesture);
                 }
                 egui::Event::MouseWheel { delta, modifiers, phase, unit, .. } => {
