@@ -6940,17 +6940,7 @@ impl App {
         });
         self.shift = mods.shift;
         self.hover = hover.filter(|_| resp.hovered());
-        // Snapping tools catch the drawing's lines: the page under the pointer has them read.
-        if self.snapping() {
-            if let Some(pg) = self.hover.and_then(|h| self.page_at(h)) {
-                let key = (self.generation, pg);
-                if !self.page_segs.contains_key(&key) && self.segs_asked.insert(key) {
-                    if let Some(w) = &self.worker {
-                        w.send(Req::Segments { generation: self.generation, page: pg });
-                    }
-                }
-            }
-        }
+        self.ask_segments();
         // The highlighter follows text: the page under it has its characters read.
         if self.tool == Tool::Highlight {
             if let Some(pg) = self.hover.and_then(|h| self.page_at(h)) {
@@ -7167,6 +7157,11 @@ impl App {
         };
         let p = page.map(|pg| self.screen_to_page(pg, screen)).unwrap_or_default();
         let snapped = page.map(|pg| self.snap(pg, p).0).unwrap_or(p);
+        // A point dragged by its handle snaps too (Shift: kept straight instead).
+        let p = match self.snap_handle() {
+            Some((pg, id)) if !self.shift => self.snap_near(pg, p, Some(id)).0,
+            _ => p,
+        };
         let min_step = 1.0 / self.zoom;
         match &mut self.drag {
             Drag::Pan => self.offset -= delta / self.zoom,
@@ -7556,6 +7551,48 @@ impl App {
         if !self.snapping() {
             return (p, false);
         }
+        self.snap_near(page, p, None)
+    }
+
+    /// Has the drawing's lines read where snapping will want them.
+    fn ask_segments(&mut self) {
+        // Snapping tools: the page under the pointer. With Select, a sole selected
+        // markup's page, for its points dragged by a handle.
+        let page = if self.snapping() {
+            self.hover.and_then(|h| self.page_at(h))
+        } else if self.prefs.snap && self.tool == Tool::Select {
+            self.sole().filter(|a| !a.style.locked && Self::handles(a).iter().any(|(h, _)| Self::snaps(*h))).map(|a| a.page)
+        } else {
+            None
+        };
+        let Some(pg) = page else { return };
+        let key = (self.generation, pg);
+        if !self.page_segs.contains_key(&key) && self.segs_asked.insert(key) {
+            if let Some(w) = &self.worker {
+                w.send(Req::Segments { generation: self.generation, page: pg });
+            }
+        }
+    }
+
+    /// Whether a point dragged by handle `h` snaps: a line's or arrow's end, a
+    /// measurement's or outline's point (not a callout's tip, placed as clicked).
+    fn snaps(h: Handle) -> bool {
+        matches!(h, Handle::A | Handle::B | Handle::Vertex(_))
+    }
+
+    /// The markup (page and id) whose point is being dragged by its handle, when
+    /// that point snaps (F8).
+    fn snap_handle(&self) -> Option<(usize, u64)> {
+        let Drag::Handle { id, handle, .. } = &self.drag else { return None };
+        if !self.prefs.snap || !Self::snaps(*handle) {
+            return None;
+        }
+        self.find(*id).map(|a| (a.page, a.id))
+    }
+
+    /// `snap`, whatever the tool, leaving out markup `skip`'s own points (the
+    /// one being reshaped: its point under the pointer would catch itself).
+    fn snap_near(&self, page: usize, p: Pos2, skip: Option<u64>) -> (Pos2, bool) {
         let tol = HIT_PX / self.zoom;
         // Back on an outline's first point, where a click closes it: there.
         let building = self.building.as_ref().filter(|(pg, _)| *pg == page).map(|(_, pts)| &pts[..]).unwrap_or(&[]);
@@ -7570,7 +7607,7 @@ impl App {
                 best = Some((d, q));
             }
         };
-        for a in self.annots.iter().filter(|a| a.page == page && !a.style.erase) {
+        for a in self.annots.iter().filter(|a| a.page == page && !a.style.erase && Some(a.id) != skip) {
             for q in a.snap_points() {
                 consider(q);
             }
@@ -9871,6 +9908,11 @@ impl App {
             }
             // Where the pointer snaps to: a small square there (worked out once, for the preview too).
             let hover_snap = self.hover.filter(|h| !self.shift && !self.inactive && self.snapping() && self.page_at(*h) == Some(i)).map(|h| self.snap(i, self.screen_to_page(i, h)));
+            // Or a point being dragged by its handle.
+            let hover_snap = hover_snap.or_else(|| {
+                let (pg, id) = self.snap_handle().filter(|(pg, _)| *pg == i && !self.shift && !self.inactive)?;
+                self.hover.map(|h| self.snap_near(pg, self.screen_to_page(pg, h), Some(id)))
+            });
             if let Some((q, hit)) = hover_snap {
                 if hit {
                     let c = self.page_to_screen(i, q);
@@ -15633,6 +15675,53 @@ mod tests {
         // Select doesn't snap.
         app.set_tool(Tool::Select);
         assert_eq!(app.snap(0, pos2(103.0, 98.0)), (pos2(103.0, 98.0), false));
+    }
+
+    #[test]
+    fn a_handle_dragged_snaps_but_not_to_its_own_markup() {
+        let mut app = app();
+        let r = rect(&mut app, 300.0, 300.0);
+        let corner = app.find(r).unwrap().snap_points()[0];
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(100.0, 400.0), pos2(200.0, 400.0)]]));
+        app.prefs.snap = false;
+        app.set_tool(Tool::Line);
+        drag(&mut app, pos2(50.0, 50.0), pos2(150.0, 50.0), PLAIN);
+        app.prefs.snap = true;
+        let id = app.annots.last().unwrap().id;
+        let end = |app: &App| match app.find(id).unwrap().kind {
+            Kind::Line { a, b } => (a, b),
+            _ => unreachable!(),
+        };
+        // With Select in hand: its end dragged near the rectangle's corner catches it.
+        app.set_tool(Tool::Select);
+        app.click(app.page_to_screen(0, pos2(100.0, 50.0)), false, PLAIN);
+        // The drawing's lines are asked for on its page, for a drag to come.
+        app.page_segs.clear();
+        app.ask_segments();
+        assert!(app.segs_asked.contains(&(app.generation, 0)));
+        app.page_segs.insert((app.generation, 0), Arc::new(vec![[pos2(100.0, 400.0), pos2(200.0, 400.0)]]));
+        let hdrag = |app: &mut App, from: Pos2, to: Pos2, mods: Mods| {
+            let (from, to) = (app.page_to_screen(0, from), app.page_to_screen(0, to));
+            drag(app, from, to, mods)
+        };
+        hdrag(&mut app, pos2(150.0, 50.0), corner + vec2(3.0, -2.0), PLAIN);
+        assert_eq!(end(&app).1, corner);
+        // And the drawing's line end; Shift keeps it straight instead.
+        hdrag(&mut app, corner, pos2(198.0, 403.0), PLAIN);
+        assert_eq!(end(&app).1, pos2(200.0, 400.0));
+        app.shift = true;
+        hdrag(&mut app, pos2(200.0, 400.0), pos2(103.0, 398.0), Mods { shift: true, ..PLAIN });
+        app.shift = false;
+        assert_ne!(end(&app).1, pos2(100.0, 400.0), "Shift: not snapped");
+        // Its own other end doesn't hold it back: a short drag beside it moves freely.
+        let (a, _) = end(&app);
+        let b = end(&app).1;
+        hdrag(&mut app, b, a + vec2(4.0, 3.0), PLAIN);
+        assert_eq!(end(&app).1, a + vec2(4.0, 3.0));
+        // F8 off: as dragged.
+        app.toggle_snap();
+        hdrag(&mut app, a + vec2(4.0, 3.0), corner + vec2(3.0, -2.0), PLAIN);
+        assert_eq!(end(&app).1, corner + vec2(3.0, -2.0));
     }
 
     #[test]
