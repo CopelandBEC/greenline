@@ -2381,9 +2381,12 @@ impl App {
                         return;
                     }
                     match crate::chest::write_set(&path, &self.chest.tools) {
-                        Ok(missing) => {
+                        Ok((missing, too_big)) => {
                             let n = self.chest.tools.len();
-                            let lost = if missing > 0 { format!(" ({missing} picture(s) they use couldn't be read and were left out)") } else { String::new() };
+                            let mut lost = if missing > 0 { format!(" ({missing} picture(s) they use couldn't be read and were left out)") } else { String::new() };
+                            if let Some(why) = too_big {
+                                lost.push_str(&format!(". The team folder won't take all of it: {why}"));
+                            }
                             self.toast(format!("Saved {n} tool{} to {}{lost}. Put it in the team folder's Tools folder to share it", if n == 1 { "" } else { "s" }, path.display()));
                         }
                         Err(e) => self.toast(format!("Could not save the tools: {e}")),

@@ -127,13 +127,19 @@ pub fn images_of(tools: &[Saved]) -> BTreeSet<String> {
 }
 
 /// Writes `tools` as a set to share (put in the team folder's `Tools/`),
-/// with the pictures they use. Returns how many pictures couldn't be read.
-pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<usize> {
+/// with the pictures they use. Returns how many pictures couldn't be read,
+/// and why the team folder won't take it all, if it won't.
+pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<(usize, Option<String>)> {
     let mut images = BTreeMap::new();
     let mut missing = 0;
+    let mut too_big = None;
     for name in images_of(tools) {
         match crate::stamps::path(&name).and_then(|p| std::fs::read(p).ok()) {
             Some(bytes) => {
+                let side = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok()).map_or(0, |(w, h)| w.max(h));
+                if side > MAX_PICTURE_SIDE {
+                    too_big.get_or_insert(format!("a picture is wider than {MAX_PICTURE_SIDE} pixels"));
+                }
                 images.insert(name, hex(&bytes));
             }
             None => missing += 1,
@@ -146,7 +152,17 @@ pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<usize> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    Ok(missing)
+    // As the team folder will read it.
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_SET_BYTES) {
+        too_big = Some(format!("it's over {} MB", MAX_SET_BYTES >> 20));
+    } else if set.images.len() > MAX_PICTURES {
+        too_big = Some(format!("it has more than {MAX_PICTURES} pictures"));
+    } else if tools.len() > MAX_TOOLS {
+        too_big = Some(format!("only its first {MAX_TOOLS} tools will be listed"));
+    } else if let Some(t) = tools.iter().find(|t| !serde_json::to_value(t).is_ok_and(|v| sane_json(&v)) || !sane(t)) {
+        too_big.get_or_insert(format!("\"{}\" is too large to share", t.name));
+    }
+    Ok((missing, too_big))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -161,34 +177,57 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     s.chunks(2).map(|c| std::str::from_utf8(c).ok().and_then(|c| u8::from_str_radix(c, 16).ok())).collect()
 }
 
-/// The largest team set file read, and the most markups in one of its tools.
-const MAX_SET_BYTES: u64 = 64 << 20;
-const MAX_MARKUPS: usize = 2000;
-/// The farthest any coordinate or length in a team tool may reach (points: a sheet is a few thousand).
+/// Limits on what a team set may hold, so a damaged or hostile file in the
+/// shared folder can't stall or crash anyone's Greenline: checked on the
+/// file's own JSON, before anything is made of it.
+const MAX_SET_BYTES: u64 = 16 << 20;
+const MAX_TOOLS: usize = 500;
+const MAX_MARKUPS: usize = 200;
+/// Points, leaders, dash parts and the like, in any one list.
+const MAX_LIST: usize = 2000;
+/// Numbers in one tool, all told (a rough measure of the work to draw it).
+const MAX_NUMBERS: usize = 50_000;
+const MAX_TEXT: usize = 4000;
+/// Hatched markups in one tool (each can be many thousands of strokes).
+const MAX_HATCHED: usize = 4;
+/// The farthest any coordinate or length may reach (points: a sheet is a few thousand).
 const MAX_COORD: f64 = 20_000.0;
-/// The largest side of a picture a team set may carry.
-const MAX_PICTURE_SIDE: u32 = 6000;
+const MAX_WIDTH: f32 = 200.0;
+/// The largest side of a picture a team set may carry, and how many.
+const MAX_PICTURE_SIDE: u32 = 4096;
+const MAX_PICTURES: usize = 50;
 
-/// Whether a tool from someone else's file is safe to draw: every number in
-/// it finite and within reach, line widths and text sizes not vanishingly
-/// small, and not too many markups.
-pub fn sane(t: &Saved) -> bool {
-    fn within(v: &serde_json::Value) -> bool {
+/// Whether a tool as written in someone else's file is safe to read and
+/// draw: every number finite and within reach, lists and texts not too long.
+pub fn sane_json(v: &serde_json::Value) -> bool {
+    fn go(v: &serde_json::Value, numbers: &mut usize) -> bool {
         match v {
-            serde_json::Value::Number(n) => n.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= MAX_COORD),
-            serde_json::Value::Array(a) => a.iter().all(within),
-            serde_json::Value::Object(o) => o.values().all(within),
+            serde_json::Value::Number(n) => {
+                *numbers += 1;
+                *numbers <= MAX_NUMBERS && n.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= MAX_COORD)
+            }
+            serde_json::Value::String(s) => s.len() <= MAX_TEXT,
+            serde_json::Value::Array(a) => a.len() <= MAX_LIST && a.iter().all(|x| go(x, numbers)),
+            serde_json::Value::Object(o) => o.len() <= 64 && o.values().all(|x| go(x, numbers)),
             _ => true,
         }
     }
-    let small = |a: &Annot| {
-        a.width < 0.0
-            || match &a.kind {
-                Kind::Callout { size, .. } | Kind::Text { size, .. } | Kind::Measure { size, .. } => *size < 1.0,
-                _ => false,
+    let markups = v.get("markups").and_then(|m| m.as_array()).map_or(0, |m| m.len());
+    (1..=MAX_MARKUPS).contains(&markups) && go(v, &mut 0)
+}
+
+/// What `sane_json` can't tell from numbers alone, once read: line widths and
+/// text sizes in range, and not too many hatches.
+pub fn sane(t: &Saved) -> bool {
+    let ok = |a: &Annot| {
+        (0.0..=MAX_WIDTH).contains(&a.width)
+            && match &a.kind {
+                Kind::Callout { size, .. } | Kind::Text { size, .. } | Kind::Measure { size, .. } => (1.0..=crate::annot::TEXT_SIZE_MAX).contains(size),
+                _ => true,
             }
     };
-    !t.markups.is_empty() && t.markups.len() <= MAX_MARKUPS && !t.markups.iter().any(small) && serde_json::to_value(&t.markups).is_ok_and(|v| within(&v))
+    let hatched = t.markups.iter().filter(|a| a.style.hatch.is_some()).count();
+    !t.markups.is_empty() && t.markups.len() <= MAX_MARKUPS && hatched <= MAX_HATCHED && t.markups.iter().all(ok) && t.bounds().is_finite()
 }
 
 /// A tool set from the team folder: listed by its file's name, read only.
@@ -216,16 +255,23 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
                 continue;
             }
         }
-        let c = Chest::load_from(f);
-        if let Some(why) = &c.unread {
-            problems.push(why.clone());
+        let raw: serde_json::Value = match std::fs::read(f).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+            Ok(v) => v,
+            Err(e) => {
+                problems.push(format!("{}: {e}", f.display()));
+                continue;
+            }
+        };
+        let images = raw.get("images").and_then(|i| i.as_object()).cloned().unwrap_or_default();
+        if images.len() > MAX_PICTURES {
+            problems.push(format!("{}: more than {MAX_PICTURES} pictures; none taken", f.display()));
         }
-        for (name, data) in &c.images {
+        for (name, data) in images.iter().take(if images.len() > MAX_PICTURES { 0 } else { MAX_PICTURES }) {
             // Already in the store under that name (it's named by its contents): nothing to do.
             if crate::stamps::path(name).is_some_and(|p| p.exists()) {
                 continue;
             }
-            let kept = unhex(data).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| {
+            let kept = data.as_str().and_then(unhex).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| {
                 let (w, h) = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format()?.into_dimensions()?;
                 if w.max(h) > MAX_PICTURE_SIDE {
                     anyhow::bail!("{w}×{h} pixels is too large");
@@ -236,14 +282,19 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
                 problems.push(format!("{}: picture {name}: {e}", f.display()));
             }
         }
-        // As one's own are saved: no erased areas, nothing flattened or locked, only subject and comment.
+        // Each tool checked as written, then made again as one's own are saved
+        // (no erased areas, nothing flattened or locked, only subject and comment), then checked as made.
+        let listed = raw.get("tools").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+        if listed.len() > MAX_TOOLS {
+            problems.push(format!("{}: only the first {MAX_TOOLS} tools are listed", f.display()));
+        }
         let mut tools = Vec::new();
-        for t in &c.tools {
-            let t = make(&t.name, &t.markups);
-            if sane(&t) {
-                tools.push(t);
-            } else {
-                problems.push(format!("{}: tool \"{}\" left out (empty, or out of reach)", f.display(), t.name));
+        for v in listed.iter().take(MAX_TOOLS) {
+            let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("").chars().take(200).collect::<String>();
+            let made = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok().map(|t| make(&name, &t.markups)) } else { None };
+            match made.filter(sane) {
+                Some(t) => tools.push(t),
+                None => problems.push(format!("{}: tool \"{name}\" left out (unreadable, or too large to draw)", f.display())),
             }
         }
         if !tools.is_empty() {
@@ -448,7 +499,7 @@ mod tests {
         let mut t = make("Seal", &[rect(0.0, 0.0, None)]);
         t.markups[0].kind = Kind::Image { rect: Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), image: "00000000deadbeef.png".into(), name: "Seal".into() };
         let set = dir.join("Envelope.json");
-        assert_eq!(write_set(&set, &[t.clone(), make("Box", &[rect(0.0, 0.0, None)])]).unwrap(), 1);
+        assert_eq!(write_set(&set, &[t.clone(), make("Box", &[rect(0.0, 0.0, None)])]).unwrap(), (1, None));
         let (sets, problems) = team_sets(&[set.clone()]);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(sets.len(), 1);
@@ -468,6 +519,25 @@ mod tests {
         let (sets, problems) = team_sets(&[set.clone()]);
         assert_eq!(sets[0].tools.len(), 1);
         assert!(problems[0].contains("\"Box\" left out"), "{problems:?}");
+        // Nor a cloud far out (drawn, it would never finish), as a number or past what f32 holds, nor a giant note.
+        for (field, value) in [("max", serde_json::json!({"x": 1e30, "y": 5.0})), ("max", serde_json::json!({"x": 1e39, "y": 5.0}))] {
+            let mut w = v.clone();
+            w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Cloud": {"rect": {"min": {"x": 0.0, "y": 0.0}, field: value}}});
+            std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+            let (sets, problems) = team_sets(&[set.clone()]);
+            assert_eq!((sets[0].tools.len(), problems.len()), (1, 1));
+        }
+        let mut w = v.clone();
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Text": {"pos": {"x": 0.0, "y": 0.0}, "box_w": 100.0, "text": "Big", "size": 20000.0}});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1);
+        w["tools"][1]["markups"][0]["kind"]["Text"]["size"] = serde_json::json!(12.0);
+        w["tools"][1]["markups"][0]["kind"]["Text"]["text"] = serde_json::json!("x".repeat(5000));
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1);
+        w["tools"][1]["markups"][0]["kind"]["Text"]["text"] = serde_json::json!("Fine");
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2);
         // Hand-made with an erased area: placed without it.
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
         v["tools"][1]["markups"][0]["kind"]["Rect"]["rect"]["max"]["x"] = serde_json::json!(20.0);
