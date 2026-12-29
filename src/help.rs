@@ -37,7 +37,7 @@ pub const SECTIONS: &[Section] = &[
             row(&["Ctrl+O"], "Open a PDF"),
             row(&["Ctrl+N"], "New document: blank pages, or a copy of a template (yours, or the team folder's)"),
             row(&["Ctrl+K"], "Find a command: type a few letters, press Enter"),
-            row(&["Ctrl+Shift+T"], "Tool panel: buttons for the tools and actions you pick (Panels ⏷ ▸ Customize tool panel…). Drag its grip to any edge, or leave it floating"),
+            row(&["Ctrl+Shift+T"], "Tool panel: buttons you pick, lines where you like (Panels ⏷ ▸ Customize tool panel…; or the team's). Drag its grip to an edge, or leave it floating"),
             row(&["Ctrl+Z", "Ctrl+Y"], "Undo / redo (Ctrl+Shift+Z redoes too)"),
             row(&["F1"], "This help. Its Settings page changes any command's key (Keyboard shortcuts): click the key, press the new one"),
         ],

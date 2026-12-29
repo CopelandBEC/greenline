@@ -6,7 +6,11 @@
 //! - `Stamps/`: PNG or JPEG seals, listed in the Stamps pane under Team,
 //! - `words.txt`: words the spell check takes, one a line,
 //! - `staff.txt`: who can be tagged in a reply (`@`), one a line: `Name <email>`,
-//!   `Name, email` or just a name.
+//!   `Name, email` or just a name,
+//! - `Tools/`: tool sets shared from the Stamps pane,
+//! - `panel.json`: the team's tool panel (its buttons and lines, as the tool
+//!   panel's Share… writes it), taken by whoever turns the panel on with no
+//!   buttons yet or picks it, and followed until they change their own.
 //!
 //! Names are matched without regard to case. Nothing in it is ever written by
 //! Greenline: it's read as it is, and a stamp placed from it is copied into
@@ -21,6 +25,35 @@ pub const STAMPS: &str = "Stamps";
 pub const WORDS: &str = "words.txt";
 pub const STAFF: &str = "staff.txt";
 pub const TOOLS: &str = "Tools";
+pub const PANEL: &str = "panel.json";
+
+/// The team's tool panel (`panel.json`), if it has one: `Err` says why it can't be read.
+pub fn panel(team: Option<&Path>) -> Option<Result<crate::quickbar::Panel, String>> {
+    let path = child(team?, PANEL)?;
+    let read = || -> Result<crate::quickbar::Panel, String> {
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("not a plain file".into());
+        }
+        let len = meta.len();
+        // A panel is a few hundred bytes: anything much bigger isn't one.
+        if len > 256 * 1024 {
+            return Err("too big to be a tool panel".into());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let mut p: crate::quickbar::Panel = serde_json::from_slice(&bytes).map_err(|e| e.to_string().chars().take(200).collect::<String>())?;
+        // Lines only before buttons it has (as Customize keeps them).
+        let buttons = p.buttons.clone();
+        if let Some(l) = p.lines.as_mut() {
+            l.retain(|a| buttons.contains(a));
+        }
+        if p.buttons.is_empty() {
+            return Err("it has no buttons this version knows".into());
+        }
+        Ok(p)
+    };
+    Some(read().map_err(|e| format!("{PANEL}: {e}")))
+}
 
 /// Someone on the staff list, to tag in a reply and write to.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,10 +202,11 @@ pub fn summary(team: &Path) -> String {
     let n = |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
     let words = words(Some(team)).len();
     let staff = staff(Some(team)).len();
+    let panel = if panel(Some(team)).is_some_and(|p| p.is_ok()) { ", a tool panel" } else { "" };
     // (Counted as they're listed.)
     let templates = template_dirs(Some(team), None);
     format!(
-        "{}, {}, {}, {}, {}, {} on the staff list",
+        "{}, {}, {}, {}, {}, {} on the staff list{panel}",
         n(count(PATTERNS, &["blx", "bhx"]), "pattern file", "pattern files"),
         n(crate::templates::list(&templates).len(), "template", "templates"),
         n(stamp_files(Some(team)).len(), "stamp", "stamps"),
@@ -215,6 +249,18 @@ mod tests {
         // Saved as Windows-1252, curly apostrophe and all; or as UTF-16.
         assert_eq!(text(b"Owner\x92s rep"), "Owner's rep");
         assert_eq!(text(b"\xFF\xFEW\0R\0B\0"), "WRB");
+        // The team's tool panel.
+        assert!(panel(Some(&dir)).is_none());
+        std::fs::write(dir.join("Panel.JSON"), r#"{"buttons":["select","pen","undo"],"lines":["undo"]}"#).unwrap();
+        let p = panel(Some(&dir)).unwrap().unwrap();
+        assert_eq!(p.buttons.len(), 3);
+        assert!(summary(&dir).ends_with("on the staff list, a tool panel"), "{}", summary(&dir));
+        std::fs::write(dir.join("Panel.JSON"), r#"{"buttons":["select","pen"],"lines":["undo","pen",null]}"#).unwrap();
+        assert_eq!(panel(Some(&dir)).unwrap().unwrap().lines, Some(vec![crate::quickbar::Action::Pen]), "lines only before its buttons");
+        std::fs::write(dir.join("Panel.JSON"), r#"{"buttons":["select"],"lines":null}"#).unwrap();
+        assert_eq!(panel(Some(&dir)).unwrap().unwrap().lines, None);
+        std::fs::write(dir.join("Panel.JSON"), r#"{"buttons":["teleport"]}"#).unwrap();
+        assert!(panel(Some(&dir)).unwrap().is_err(), "nothing this version knows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

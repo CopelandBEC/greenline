@@ -372,6 +372,48 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Action>, D:
     Ok(out)
 }
 
+/// `lenient`, for a list that may be left out (`None`: lines where the kind of button changes).
+pub fn lenient_some<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Action>>, D::Error> {
+    let v: Option<Vec<serde_json::Value>> = Deserialize::deserialize(d)?;
+    Ok(v.map(|v| {
+        let mut out = Vec::new();
+        for a in v.into_iter().filter_map(|x| serde_json::from_value::<Action>(x).ok()) {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    }))
+}
+
+/// A tool panel as a team shares it (`panel.json` in the team folder) and
+/// Share… writes it: its buttons in order, and the buttons a line comes
+/// before (left out: wherever the kind of button changes).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Panel {
+    #[serde(default, deserialize_with = "lenient")]
+    pub buttons: Vec<Action>,
+    #[serde(default, deserialize_with = "lenient_some", skip_serializing_if = "Option::is_none")]
+    pub lines: Option<Vec<Action>>,
+}
+
+/// Whether a line goes before `bar[i]`: before each button in `lines` if
+/// they're set, else wherever the kind of button changes.
+pub fn line_before(bar: &[Action], lines: Option<&[Action]>, i: usize) -> bool {
+    if i == 0 || i >= bar.len() {
+        return false;
+    }
+    match lines {
+        Some(l) => l.contains(&bar[i]),
+        None => bar[i - 1].part() != bar[i].part(),
+    }
+}
+
+/// The buttons in `bar` a line comes before, as `line_before` has them.
+pub fn lines_of(bar: &[Action], lines: Option<&[Action]>) -> Vec<Action> {
+    (1..bar.len()).filter(|i| line_before(bar, lines, *i)).map(|i| bar[i]).collect()
+}
+
 /// Where the tool panel sits: along an edge of the window, or floating.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -535,6 +577,20 @@ pub const STARTER: [Action; 18] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_go_where_placed_or_between_kinds() {
+        let bar = [Action::Select, Action::Pen, Action::Undo, Action::Redo];
+        assert_eq!(lines_of(&bar, None), vec![Action::Undo], "between tools and actions");
+        assert_eq!(lines_of(&bar, Some(&[Action::Pen, Action::Select])), vec![Action::Pen], "never before the first");
+        assert!(lines_of(&bar, Some(&[])).is_empty());
+        // A shared panel: unknown buttons skipped; lines left out mean by kind.
+        let p: Panel = serde_json::from_str(r#"{"buttons":["pen","warp","undo"],"lines":["undo","warp"]}"#).unwrap();
+        assert_eq!(p, Panel { buttons: vec![Action::Pen, Action::Undo], lines: Some(vec![Action::Undo]) });
+        let p: Panel = serde_json::from_str(r#"{"buttons":["pen"]}"#).unwrap();
+        assert_eq!(p.lines, None);
+        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"buttons":["pen"]}"#);
+    }
 
     #[test]
     fn every_action_is_listed_once_and_saves_by_name() {
