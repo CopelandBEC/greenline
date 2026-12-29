@@ -1305,7 +1305,7 @@ fn write_export(mut doc: PdfDocument, layout: Option<&Layout>, out: &Path, annot
                 Ok(crate::carry::PageAt { rotate: crate::carry::rotate_degrees(page.rotation()?), size: [sizes[pi as usize].x, sizes[pi as usize].y], look, to_user })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT, replies: true };
+        let c = crate::carry::Carried { token, annots: carried.iter().map(|&i| annots[i].clone()).collect(), scales: scales.to_vec(), pages, parts: true, format: crate::native::FORMAT, replies: true, origins: Vec::new(), edits_read: false };
         crate::carry::attach(&mut doc, &c)?;
     }
 
@@ -2189,6 +2189,49 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An export opened in Greenline (its markups taken in), then edited in
+    /// "Revu" and in Greenline both, and opened again: Revu's edit to a markup
+    /// left alone in Greenline comes in, the rest is told apart from the
+    /// numbers Revu writes back whole (`carry::merge`).
+    #[test]
+    fn revu_edits_merge_into_markups_taken_before() {
+        let _guard = PDFIUM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let pdfium = test_pdfium();
+        let dir = std::env::temp_dir().join(format!("greenline-test-revu-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = |n: &str| dir.join(n);
+        let mut doc = pdfium.create_new_pdf().unwrap();
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::new_custom(PdfPoints::new(400.0), PdfPoints::new(600.0))).unwrap();
+        doc.save_to_file(&f("src.pdf")).unwrap();
+        drop(doc);
+        let r = |x: f32, y: f32| egui::Rect::from_min_size(pos2(x, y), egui::vec2(100.0, 60.0));
+        let annots = vec![annot(0, Kind::Rect { rect: r(20.0, 20.0) }), annot(0, Kind::Cloud { rect: r(20.0, 200.0) }), annot(0, Kind::Text { pos: pos2(40.0, 400.0), box_w: 200.0, text: "Seal joints".into(), size: 12.0 })];
+        export(pdfium, &f("src.pdf"), None, &f("editable.pdf"), &annots, &HashMap::new(), ExportMode::Editable, "test", &[]).unwrap();
+        let carried = |p: &Path| crate::pages::carried(pdfium, &crate::pages::Held::open(p).unwrap()).expect("carried markups");
+        let first = carried(&f("editable.pdf"));
+        let synced = crate::carry::Synced::of(&first, first.annots.iter().map(|a| a.id));
+        let mut ours = first.annots.clone();
+        // Greenline: the cloud's comment.
+        ours[1].info.comment = "Check".into();
+        // "Revu": the rectangle recoloured (it was red), saved whole.
+        let mut lo = lopdf::Document::load(f("editable.pdf")).unwrap();
+        let page = lo.get_pages()[&1];
+        let ids: Vec<lopdf::ObjectId> = lo.get_dictionary(page).unwrap().get(b"Annots").unwrap().as_array().unwrap().iter().map(|o| o.as_reference().unwrap()).collect();
+        let rect = ids.into_iter().find(|id| lopdf::decode_text_string(lo.get_dictionary(*id).unwrap().get(b"NM").unwrap()).unwrap().ends_with(":0")).unwrap();
+        lo.get_object_mut(rect).unwrap().as_dict_mut().unwrap().set("C", vec![lopdf::Object::Real(0.0), lopdf::Object::Real(1.0), lopdf::Object::Real(0.0)]);
+        lo.save(f("editable.pdf")).unwrap();
+        let back = carried(&f("editable.pdf"));
+        let mut next = 10;
+        let (m, now) = crate::carry::merge(&back, &mut ours, &synced, &mut next).unwrap();
+        assert_eq!(m, crate::carry::Merged { taken: 1, ..Default::default() });
+        assert_eq!(ours[0].color, [0, 255, 0]);
+        assert_eq!(ours[1].info.comment, "Check");
+        // Opened again unchanged: nothing.
+        let (again, _) = crate::carry::merge(&back, &mut ours, &now, &mut next).unwrap();
+        assert_eq!(again, crate::carry::Merged::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Markups whose annotations were edited in Revu come back edited: words,
     /// formatting, size, color, box, a callout's tip and leaders, a line's
     /// points and ends, a shape's rectangle, fill, width, dashes and clouding,
@@ -2529,7 +2572,7 @@ pub(crate) mod tests {
         let mut images = Images { src: &empty, scaled: HashMap::new(), opaque: HashMap::new() };
         emit_prims(&mut doc, stamp.objects_mut(), &m, callout.prims(), &mut fonts, &mut images).unwrap();
         drop(page);
-        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0, replies: false }).unwrap();
+        let mut json = serde_json::to_value(crate::carry::Carried { token: "old".into(), annots: vec![callout.clone()], scales: vec![], pages: vec![], parts: false, format: 0, replies: false, origins: Vec::new(), edits_read: false }).unwrap();
         json.as_object_mut().unwrap().remove("parts");
         doc.attachments_mut().create_attachment_from_bytes(crate::carry::MARKUPS, &serde_json::to_vec(&json).unwrap()).unwrap();
         doc.save_to_file(&f("old.part")).unwrap();
