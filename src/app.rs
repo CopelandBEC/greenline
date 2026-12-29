@@ -11398,9 +11398,13 @@ impl App {
                 let kept = std::fs::copy(&file, file.with_extension("json.before-remove"));
                 let t = self.chest.tools.remove(i);
                 self.renaming_tool = None;
-                self.save_chest();
-                let note = if kept.is_ok() { " (the list as it was is kept as tools.json.before-remove in the data folder)" } else { "" };
-                self.toast(format!("Removed the tool \"{}\"; markups already placed stay{note}", t.name));
+                match self.chest.save() {
+                    Ok(()) => {
+                        let note = if kept.is_ok() { " (the list as it was is kept as tools.json.before-remove in the data folder)" } else { "" };
+                        self.toast(format!("Removed the tool \"{}\"; markups already placed stay{note}", t.name));
+                    }
+                    Err(e) => self.toast(format!("Could not save the tools: {e}")),
+                }
             }
             if let Some((a, b)) = moved {
                 self.chest.tools.swap(a, b);
@@ -11566,9 +11570,12 @@ impl App {
             let len = buf.chars().count();
             let edit_id = ui.id().with(("tool-name", i));
             let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf).id(edit_id));
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            // Enter or Esc ends the name here, and does nothing else (open the selected note, say).
+            let enter = edit.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            let esc = edit.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+            if esc {
                 self.renaming_tool = None;
-            } else if edit.lost_focus() {
+            } else if edit.lost_focus() || enter {
                 let name = buf.trim().to_string();
                 self.renaming_tool = None;
                 if !name.is_empty() && name != t.name {
@@ -13223,6 +13230,34 @@ mod tests {
         assert_eq!(app.renaming_tool.as_ref().map(|r| r.0), Some(0));
         assert!(app.show_stamps);
         assert_eq!(crate::chest::Chest::load_from(&dir.join("tools.json")).tools, app.chest.tools);
+        // Its name typed over the one it was given; Enter ends it, and goes no further.
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let key = |k: Key| egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut left = false;
+            ctx.run_ui(input, |ui| {
+                app.stamp_panel(ui);
+                left = ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+            })
+            .textures_delta
+            .clear();
+            left
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Flashing".into())]);
+        assert!(!frame(&mut app, vec![key(Key::Enter)]), "Enter is the name box's");
+        assert_eq!(app.chest.tools[0].name, "Flashing");
+        assert!(app.renaming_tool.is_none());
+        frame(&mut app, vec![]);
+        app.renaming_tool = Some((0, "Flashing".into()));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Nope".into())]);
+        let left = frame(&mut app, vec![key(Key::Escape)]);
+        assert!(!left, "Esc is the name box's");
+        assert_eq!(app.chest.tools[0].name, "Flashing", "Esc keeps the name");
 
         let before = app.annots.len();
         app.set_tool(Tool::Rect);
