@@ -5491,7 +5491,14 @@ impl App {
             self.toast("Select the markups to save as a tool first".into());
             return;
         };
-        let src: Vec<Annot> = self.annots.iter().filter(|a| a.page == page && self.selected.contains(&a.id)).cloned().collect();
+        let chosen: Vec<&Annot> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).collect();
+        let elsewhere = chosen.iter().filter(|a| a.page != page).count();
+        let erased = chosen.iter().filter(|a| a.page == page && !crate::chest::keeps(a)).count();
+        let src: Vec<Annot> = chosen.into_iter().filter(|a| a.page == page && crate::chest::keeps(a)).cloned().collect();
+        if src.is_empty() {
+            self.toast("An erased area can't be a tool: it was cut to fit its own sheet".into());
+            return;
+        }
         let name = crate::chest::default_name(&src);
         self.chest.tools.push(crate::chest::make(&name, &src));
         let i = self.chest.tools.len() - 1;
@@ -5500,11 +5507,19 @@ impl App {
             self.toast(format!("Could not save the tool: {e}"));
             return;
         }
-        if !self.show_stamps {
-            self.toggle_right_panel(true);
-        }
+        // Where its name is typed: the Stamps pane, over the review and markup panes.
+        self.show_review = false;
+        self.show_markups = false;
+        self.show_stamps = true;
         self.renaming_tool = Some((i, name));
-        self.toast(format!("Saved as a tool ({} markup{}): name it in the Stamps pane, then click it there or find it with Ctrl+K to place it", src.len(), if src.len() == 1 { "" } else { "s" }));
+        let mut left = String::new();
+        if elsewhere > 0 {
+            left.push_str(&format!(" {elsewhere} on other pages left out."));
+        }
+        if erased > 0 {
+            left.push_str(&format!(" Erased areas left out ({erased})."));
+        }
+        self.toast(format!("Saved as a tool ({} markup{}): type its name, Enter. Click it in the Stamps pane or find it with Ctrl+K to place it.{left}", src.len(), if src.len() == 1 { "" } else { "s" }));
     }
 
     fn save_chest(&mut self) {
@@ -8331,9 +8346,10 @@ impl App {
             Place::Date => "the date".into(),
             Place::Tool(t) => format!("\"{}\"", t.name),
         };
+        let size = if matches!(place, Place::Tool(_)) { "" } else { " (drag to size it)" };
         self.placing = Some(place);
         self.selected.clear();
-        self.toast(format!("Click on the sheet to place {what} (drag to size it) · Esc cancels"));
+        self.toast(format!("Click on the sheet to place {what}{size} · Esc cancels"));
     }
 
     /// The markup `place` puts down for a press at `start` released at `end`:
@@ -11377,10 +11393,14 @@ impl App {
                 }
             }
             if let Some(i) = gone {
+                // The file as it was, kept aside, so a removal can be taken back by hand.
+                let file = self.chest.path.clone().unwrap_or_else(crate::chest::file);
+                let kept = std::fs::copy(&file, file.with_extension("json.before-remove"));
                 let t = self.chest.tools.remove(i);
                 self.renaming_tool = None;
                 self.save_chest();
-                self.toast(format!("Removed the tool \"{}\"; markups already placed stay", t.name));
+                let note = if kept.is_ok() { " (the list as it was is kept as tools.json.before-remove in the data folder)" } else { "" };
+                self.toast(format!("Removed the tool \"{}\"; markups already placed stay{note}", t.name));
             }
             if let Some((a, b)) = moved {
                 self.chest.tools.swap(a, b);
@@ -11538,13 +11558,17 @@ impl App {
             let k = self.text_k.unwrap_or((1.0, 0.8));
             let painter = ui.painter().with_clip_rect(slot);
             for a in &t.markups {
-                paint_prims(&painter, origin, z, &a.prims(), k, 1.0, &self.textures);
+                paint_prims(&painter, origin, z, &a.geom().prims, k, 1.0, &self.textures);
             }
         }
         let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
         if let Some((_, buf)) = self.renaming_tool.as_mut().filter(|(r, _)| *r == i) {
-            let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf));
-            if edit.lost_focus() {
+            let len = buf.chars().count();
+            let edit_id = ui.id().with(("tool-name", i));
+            let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf).id(edit_id));
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.renaming_tool = None;
+            } else if edit.lost_focus() {
                 let name = buf.trim().to_string();
                 self.renaming_tool = None;
                 if !name.is_empty() && name != t.name {
@@ -11552,7 +11576,17 @@ impl App {
                     self.save_chest();
                 }
             } else if !edit.has_focus() {
+                // Shown, focused and selected whole, so typing replaces the name it was given.
                 edit.request_focus();
+                edit.scroll_to_me(None);
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit_id) {
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                    state.store(ui.ctx(), edit_id);
+                } else {
+                    let mut state = egui::text_edit::TextEditState::default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(len))));
+                    state.store(ui.ctx(), edit_id);
+                }
             }
         } else {
             let color = ui.visuals().text_color();
@@ -13180,7 +13214,9 @@ mod tests {
         app.group_selected();
         app.selected = vec![other, a, b];
         app.find_mut(a).unwrap().style.locked = true;
+        app.show_review = true;
         app.save_tool();
+        assert!(!app.show_review, "the name box shows");
         assert_eq!(app.chest.tools.len(), 1);
         let t = app.chest.tools[0].clone();
         assert_eq!(t.markups.len(), 2, "only the lead's page");

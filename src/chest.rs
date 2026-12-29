@@ -77,7 +77,12 @@ impl Chest {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(bytes) = std::fs::read(path) else { return Self::default() };
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            // Held by another program, say: saving over it then keeps it first.
+            Err(e) => return Chest { tools: Vec::new(), unread: Some(format!("{}: {e}", path.display())), path: None },
+        };
         let all = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("tools").and_then(|t| t.as_array()).map(|t| t.len()));
         match serde_json::from_slice::<Chest>(&bytes) {
             Ok(mut c) => {
@@ -101,8 +106,8 @@ impl Chest {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        if self.unread.is_some() && path.exists() {
-            std::fs::copy(path, path.with_extension("json.bak"))?;
+        if self.unread.is_some() {
+            keep_copy(path)?;
         }
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
@@ -112,9 +117,31 @@ impl Chest {
     }
 }
 
+/// Copies the file aside as `tools.json.bak`, or beside an earlier copy
+/// (`tools.json.<seconds>.bak`) rather than over it.
+pub fn keep_copy(path: &Path) -> anyhow::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut bak = path.with_extension("json.bak");
+    if bak.exists() {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        bak = path.with_extension(format!("json.{secs}.bak"));
+    }
+    std::fs::copy(path, bak)?;
+    Ok(())
+}
+
+/// Whether a markup can go in a tool: not an erased area (clipped to the
+/// sheet it was drawn on, it would white out whatever it landed on).
+pub fn keeps(a: &Annot) -> bool {
+    !a.style.erase
+}
+
 /// `src` made into a tool: on page 0 at the origin, ids from 1, groups kept
 /// together (renumbered), unlocked, with only their subject and comment.
 pub fn make(name: &str, src: &[Annot]) -> Saved {
+    let src: Vec<&Annot> = src.iter().filter(|a| keeps(a)).collect();
     let bb = src.iter().map(|a| a.bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING);
     let d = if bb.is_finite() { -bb.min.to_vec2() } else { Vec2::ZERO };
     let mut groups = HashMap::new();
@@ -124,11 +151,13 @@ pub fn make(name: &str, src: &[Annot]) -> Saved {
         .map(|(i, a)| {
             let n = groups.len() as u64 + 1;
             let group = a.group.map(|g| *groups.entry(g).or_insert(n));
-            let mut b = Annot { id: i as u64 + 1, page: 0, group, info: a.info.copied(), ..a.clone() };
+            let mut b = Annot { id: i as u64 + 1, page: 0, group, info: a.info.copied(), ..(*a).clone() };
             b.style.locked = false;
-            // A measurement's value is read again from the scale where it's placed.
-            if let Kind::Measure { name, value, .. } = &mut b.kind {
-                name.clear();
+            // Placed as markups, to be picked; a break line without its erased area is a line.
+            b.style.flat = false;
+            b.style.breakline = false;
+            // A measurement's value is read again from the scale where it's placed (a typed one is its own).
+            if let Kind::Measure { value, typed: None, .. } = &mut b.kind {
                 value.clear();
             }
             b.translate_whole(d);
@@ -140,11 +169,13 @@ pub fn make(name: &str, src: &[Annot]) -> Saved {
 
 /// A name to start from: its subject, or the words of a note, or its kind.
 pub fn default_name(src: &[Annot]) -> String {
-    let Some(a) = src.first() else { return "Tool".into() };
-    let subject = a.info.subject.trim();
-    let base = if !subject.is_empty() {
+    let src: Vec<&Annot> = src.iter().filter(|a| keeps(a)).collect();
+    let Some(&first) = src.first() else { return "Tool".into() };
+    let subject = src.iter().map(|a| a.info.subject.trim()).find(|s| !s.is_empty());
+    let noted = src.iter().find(|a| !a.text().trim().is_empty());
+    let base = if let Some(subject) = subject {
         subject.to_string()
-    } else if !a.text().trim().is_empty() {
+    } else if let Some(a) = noted {
         let line = a.text().trim().lines().next().unwrap_or("").trim();
         let mut s: String = line.chars().take(40).collect();
         if line.chars().count() > 40 {
@@ -152,7 +183,7 @@ pub fn default_name(src: &[Annot]) -> String {
         }
         s
     } else {
-        a.revu_subject().to_string()
+        first.revu_subject().to_string()
     };
     if src.len() > 1 {
         format!("{base} + {}", src.len() - 1)
@@ -202,6 +233,19 @@ mod tests {
         assert_eq!(t.markups[0].info.subject, "Typical");
         assert!(t.markups[0].info.author.is_empty());
         assert_eq!(default_name(&[rect(0.0, 0.0, None), rect(0.0, 0.0, None)]), "Rectangle + 1");
+        // The note's words name it, whichever was drawn first; an erased area is left out.
+        let mut note = rect(0.0, 0.0, None);
+        note.kind = Kind::Text { pos: Pos2::ZERO, box_w: 80.0, text: "Seal joint\nboth sides".into(), size: 12.0 };
+        let mut erased = rect(0.0, 0.0, None);
+        erased.style.erase = true;
+        assert_eq!(default_name(&[rect(0.0, 0.0, None), note.clone(), erased.clone()]), "Seal joint + 1");
+        assert_eq!(make("x", &[note, erased]).markups.len(), 1);
+        let mut m = rect(0.0, 0.0, None);
+        m.style.flat = true;
+        m.kind = Kind::Measure { pts: vec![Pos2::ZERO, pos2(10.0, 0.0)], area: false, name: "Parapet".into(), value: "10'".into(), typed: None, size: 10.0 };
+        let made = make("m", &[m]);
+        assert!(matches!(&made.markups[0].kind, Kind::Measure { name, value, .. } if name == "Parapet" && value.is_empty()));
+        assert!(!made.markups[0].style.flat);
 
         // Centered where clicked, and pushed back onto the sheet near its edge.
         let p = t.placed(2, pos2(300.0, 300.0), vec2(612.0, 792.0));
@@ -236,6 +280,11 @@ mod tests {
         c.save_to(&path).unwrap();
         assert!(std::fs::read_to_string(path.with_extension("json.bak")).unwrap().contains("Hologram"));
         assert!(c.unread.is_none());
+        // A later copy goes beside it, not over it.
+        std::fs::write(&path, b"[]").unwrap();
+        keep_copy(&path).unwrap();
+        assert!(std::fs::read_to_string(path.with_extension("json.bak")).unwrap().contains("Hologram"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".bak")).count(), 2);
 
         // Not JSON at all: nothing loads, and it's kept too.
         std::fs::write(&path, b"{oops").unwrap();
