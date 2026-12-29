@@ -240,7 +240,9 @@ pub fn cost(a: &Annot) -> Option<f64> {
             let tips = leaders.iter().map(|t| (*t - *pos).length() as f64).sum::<f64>();
             let tall = (text.lines().count().max(1) as f32 + text.len() as f32 * size / box_w.max(1.0)) * size;
             let r = Rect::from_min_size(*pos, egui::vec2(*box_w, tall));
-            (ring(&r) + ((*anchor - *pos).length() as f64) + tips, leaders.len() + text.len() + 4, r)
+            // Leaders leave from a knee anywhere along the box: each may run its whole size more.
+            let slack = (leaders.len() + 1) as f64 * (*box_w as f64 + tall as f64 + 4.0 * *size as f64);
+            (ring(&r) + ((*anchor - *pos).length() as f64) + tips + slack, leaders.len() + text.len() + 4, r)
         }
         Kind::Text { pos, box_w, text, size } => {
             let tall = (text.lines().count().max(1) as f32 + text.len() as f32 * size / box_w.max(1.0)) * size;
@@ -737,6 +739,20 @@ mod tests {
         w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 5000.0, "comps": [{"Dash": 1.0}]});
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "far offset");
+        // Many leaders to the box's corner from a wide box: drawn from their knees, weighed so.
+        let mut wide = w.clone();
+        let tips: Vec<serde_json::Value> = (0..300).map(|_| serde_json::json!({"x": 0.0, "y": 0.0})).collect();
+        wide["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Callout": {"anchor": {"x": 10000.0, "y": 20000.0}, "pos": {"x": 0.0, "y": 0.0}, "box_w": 20000.0, "text": "x", "size": 12.0, "leaders": tips}});
+        wide["tools"][1]["markups"][0]["width"] = serde_json::json!(0.2);
+        wide["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!([{"offset": 0.0, "comps": [{"Dash": 0.3}, {"Space": 0.3}]}]);
+        std::fs::write(&set, serde_json::to_vec(&wide).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "a fan of dashed leaders");
+        wide["tools"][1]["markups"][0]["kind"]["Callout"]["leaders"] = serde_json::json!([{"x": 50.0, "y": 80.0}]);
+        wide["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(120.0);
+        wide["tools"][1]["markups"][0]["kind"]["Callout"]["anchor"] = serde_json::json!({"x": 30.0, "y": 90.0});
+        wide["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!([{"offset": 0.0, "comps": [{"Dash": 4.0}, {"Space": 2.0}]}]);
+        std::fs::write(&set, serde_json::to_vec(&wide).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2, "an ordinary dashed callout");
         // A tiny shape whose dashes run far to its side: weighed by the offset path, not its own.
         let mut lines = vec![];
         for k in 0..8 {
