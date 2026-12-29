@@ -235,6 +235,11 @@ pub fn cost(a: &Annot) -> Option<f64> {
     let ring = |r: &Rect| 2.0 * (r.width().abs() + r.height().abs()) as f64;
     let span = |pts: &[Pos2]| pts.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
     // How far its lines run, how many points it has, and the box it takes.
+    // A box that's no width (or none at all) isn't one Greenline makes.
+    let boxed = matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
+    if boxed && (!matches!(a.kind, Kind::Callout { box_w, .. } | Kind::Text { box_w, .. } if box_w > 0.0) || a.style.box_h.is_some_and(|h| h < 0.0)) {
+        return None;
+    }
     let (run, points, area) = match &a.kind {
         Kind::Callout { anchor, pos, box_w, text, size, leaders } => {
             let tips = leaders.iter().map(|t| (*t - *pos).length() as f64).sum::<f64>();
@@ -305,7 +310,37 @@ pub fn cost(a: &Annot) -> Option<f64> {
         let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
         work += (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
     }
-    work.is_finite().then_some(work)
+    (work.is_finite() && work >= 0.0).then_some(work)
+}
+
+/// Points a markup's prims hold (a hatch's segments two each).
+fn points_in(prims: &[crate::annot::Prim]) -> f64 {
+    use crate::annot::Prim;
+    prims
+        .iter()
+        .map(|p| match p {
+            Prim::Stroke { pts, .. } | Prim::Fill { pts, .. } => pts.len() as f64,
+            Prim::Text { text, .. } => text.len() as f64 / 4.0 + 1.0,
+            Prim::Image { .. } => 4.0,
+            Prim::Segments { segs, .. } => 2.0 * segs.len() as f64,
+        })
+        .sum()
+}
+
+/// How much drawing a team tool really takes, in points: each markup drawn
+/// with its line-type patterns held to what's left of `MAX_COST` (so a
+/// file can't make this take long), `None` if any wanted more. Run after
+/// `tool_cost` has held back costly hatches, which this doesn't limit.
+pub fn measured(t: &Saved) -> Option<f64> {
+    let mut used = 0.0;
+    for a in &t.markups {
+        let (prims, more) = crate::patterns::within(MAX_COST - used, || a.prims());
+        used += points_in(&prims);
+        if more || used > MAX_COST {
+            return None;
+        }
+    }
+    Some(used)
 }
 
 /// About how much drawing a whole tool takes (`cost`), if it may be drawn at all.
@@ -424,7 +459,8 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("").chars().take(200).collect::<String>();
             // Weighed before anything of it is drawn (`make` works out its bounds).
             let read = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok() } else { None };
-            let weighed = read.and_then(|t| tool_cost(&t).map(|c| (t, c)));
+            // Estimated first (hatches, whose drawing isn't held back), then drawn under a limit and counted.
+            let weighed = read.filter(|t| tool_cost(t).is_some()).and_then(|t| measured(&t).map(|c| (t, c)));
             let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
             match weighed.filter(|(t, c)| pictured(t) && total + c <= MAX_TEAM_COST) {
                 Some((t, c)) => match Some(make(&name, &t.markups)).filter(sane) {
@@ -722,7 +758,7 @@ mod tests {
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         let (sets, problems) = team_sets(&[set.clone()]);
         assert!(!sets.is_empty() && sets[0].tools.len() < 100 && !problems.is_empty(), "{problems:?}");
-        assert!(sets[0].tools.iter().map(|t| tool_cost(t).unwrap()).sum::<f64>() <= MAX_TEAM_COST);
+        assert!(sets[0].tools.iter().map(|t| measured(t).unwrap()).sum::<f64>() <= MAX_TEAM_COST);
         std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
         // A negative dash or a far offset: not as a line type file has it.
         let mut w = v.clone();
@@ -753,6 +789,20 @@ mod tests {
         wide["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!([{"offset": 0.0, "comps": [{"Dash": 4.0}, {"Space": 2.0}]}]);
         std::fs::write(&set, serde_json::to_vec(&wide).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2, "an ordinary dashed callout");
+        // A tall box the estimate doesn't see, outlined in fine dots: measured as drawn, and left out.
+        let mut tall = w.clone();
+        tall["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Callout": {"anchor": {"x": 10.0, "y": 10.0}, "pos": {"x": 0.0, "y": 0.0}, "box_w": 1.0, "text": "x", "size": 12.0, "leaders": []}});
+        tall["tools"][1]["markups"][0]["width"] = serde_json::json!(0.2);
+        tall["tools"][1]["markups"][0]["style"] = serde_json::json!({"box_h": 19000.0, "line": {"name": "x", "scale_with_width": false, "lines": [{"offset": 0.0, "comps": [{"Dash": 1.0}, {"Space": 1.0}, "Dot", "Dot", "Dot"]}, {"offset": 1.0, "comps": [{"Dash": 1.0}, {"Space": 1.0}, "Dot", "Dot", "Dot"]}, {"offset": 2.0, "comps": [{"Dash": 1.0}, {"Space": 1.0}, "Dot", "Dot", "Dot"]}, {"offset": 3.0, "comps": [{"Dash": 1.0}, {"Space": 1.0}, "Dot", "Dot", "Dot"]}]}});
+        let t: Saved = serde_json::from_value(tall["tools"][1].clone()).unwrap();
+        assert!(tool_cost(&t).is_some(), "cheap by the estimate");
+        assert!(measured(&t).is_none(), "costly as drawn");
+        std::fs::write(&set, serde_json::to_vec(&tall).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "a tall dotted box");
+        // A box of no width isn't one.
+        tall["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(-20000.0);
+        let t: Saved = serde_json::from_value(tall["tools"][1].clone()).unwrap();
+        assert!(tool_cost(&t).is_none());
         // A tiny shape whose dashes run far to its side: weighed by the offset path, not its own.
         let mut lines = vec![];
         for k in 0..8 {

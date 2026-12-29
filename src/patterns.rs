@@ -522,6 +522,40 @@ fn sub_path(path: &[Pos2], cum: &[f32], s0: f32, s1: f32) -> Vec<Pos2> {
     v
 }
 
+thread_local! {
+    /// Points pattern drawing may still make on this thread (`within`); `None`: no limit.
+    static BUDGET: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static WANTED_MORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with line-type patterns allowed at most `points` points in all
+/// (past that, a pattern is drawn as a plain line); returns what `f` gave, and
+/// whether a pattern wanted more. A team tool's drawing is measured so, before
+/// it is ever drawn without a limit.
+pub fn within<R>(points: f64, f: impl FnOnce() -> R) -> (R, bool) {
+    let before = BUDGET.with(|b| b.replace(Some(points)));
+    let wanted = WANTED_MORE.with(|w| w.replace(false));
+    let r = f();
+    let more = WANTED_MORE.with(|w| w.replace(wanted));
+    BUDGET.with(|b| b.set(before));
+    (r, more)
+}
+
+/// Takes `need` points from the budget, if there is one; false if it hasn't that many.
+fn spend(need: f64) -> bool {
+    BUDGET.with(|b| match b.get() {
+        None => true,
+        Some(left) if need <= left => {
+            b.set(Some(left - need));
+            true
+        }
+        Some(_) => {
+            WANTED_MORE.with(|w| w.set(true));
+            false
+        }
+    })
+}
+
 fn walk(out: &mut Vec<Prim>, path: &[Pos2], line: &LinePattern, unit: f32, w: f32, color: Rgb) {
     let mut cum = vec![0.0f32];
     for s in path.windows(2) {
@@ -541,6 +575,19 @@ fn walk(out: &mut Vec<Prim>, path: &[Pos2], line: &LinePattern, unit: f32, w: f3
     }
     // Far too many repeats (a huge outline at a tiny width) would stall drawing.
     if total / period > 20_000.0 {
+        out.push(Prim::Stroke { pts: path.to_vec(), closed: false, width: w, color });
+        return;
+    }
+    // At most this many points: each repeat's parts, and each corner once (dashes don't overlap).
+    let per: f64 = line
+        .comps
+        .iter()
+        .map(|c| match c {
+            Comp::Dash(_) | Comp::Space(_) | Comp::Dot => 2.0,
+            Comp::Symbol { paths, .. } => paths.iter().map(|p| p.len().max(1) as f64).sum::<f64>().max(1.0),
+        })
+        .sum();
+    if !spend(((total / period).ceil() as f64 + 1.0) * per + path.len() as f64) {
         out.push(Prim::Stroke { pts: path.to_vec(), closed: false, width: w, color });
         return;
     }
@@ -834,6 +881,21 @@ mod tests {
         assert_eq!(h.dots[0].0, pos2(0.25, 0.25));
         assert!(h.dots[0].1 > 1.0);
         assert!(parse_bhx(BLX).is_err());
+    }
+
+    #[test]
+    fn a_budget_holds_patterns_to_it() {
+        let lt = LineType { name: "d".into(), scale_with_width: false, lines: vec![LinePattern { offset: 0.0, comps: vec![Comp::Dash(1.0), Comp::Space(1.0)] }] };
+        let path = [Pos2::ZERO, Pos2::new(1000.0, 0.0)];
+        let draw = || {
+            let mut out = Vec::new();
+            pattern_prims(&mut out, &path, false, &lt, 0.5, [0, 0, 0]);
+            out.len()
+        };
+        let free = draw();
+        assert_eq!(within(1e9, draw), (free, false));
+        assert_eq!(within(100.0, draw), (1, true), "past the budget: one plain line, and said");
+        assert_eq!(draw(), free, "no budget once out of it");
     }
 
     #[test]
