@@ -131,6 +131,12 @@ pub struct Prefs {
     /// The tool panel's buttons, in order (picked in "Customize tool panel…").
     #[serde(deserialize_with = "crate::quickbar::lenient")]
     pub toolbar: Vec<crate::quickbar::Action>,
+    /// The buttons on the tool panel a line comes before (`None`: wherever the kind of button changes).
+    #[serde(default, deserialize_with = "crate::quickbar::lenient_some", skip_serializing_if = "Option::is_none")]
+    pub toolbar_lines: Option<Vec<crate::quickbar::Action>>,
+    /// The tool panel follows the team folder's (`panel.json`) while it's there, until changed.
+    #[serde(default)]
+    pub toolbar_team: bool,
     /// Whether the tool panel shows (off by default). Unset in prefs from before 2.3,
     /// whose bar showed whenever it had buttons: `App::new` keeps that.
     pub tool_panel: Option<bool>,
@@ -235,6 +241,8 @@ impl Default for Prefs {
             units: Units::Imperial,
             pattern_dir: None,
             toolbar: Vec::new(),
+            toolbar_lines: None,
+            toolbar_team: false,
             tool_panel: None,
             tool_dock: crate::quickbar::Dock::Left,
             tool_names: false,

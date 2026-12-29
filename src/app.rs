@@ -63,6 +63,7 @@ enum Since {
 }
 
 /// The team folder as read in the background (`App::reload_team`).
+#[derive(Default)]
 struct TeamLoad {
     stamps: Vec<stamps::Entry>,
     problems: Vec<String>,
@@ -71,6 +72,7 @@ struct TeamLoad {
     templates: Option<PathBuf>,
     staff: Vec<crate::team::Person>,
     tools: Vec<crate::chest::TeamSet>,
+    panel: Option<Result<crate::quickbar::Panel, String>>,
 }
 
 /// A file dialog to show. Dialogs run on their own thread so the window keeps
@@ -90,6 +92,8 @@ enum Pick {
     TeamDir,
     /// Where to save one's tools as a set to share.
     ShareTools,
+    /// Where to save one's tool panel to share (as the team folder's `panel.json`).
+    SharePanel,
     /// A PDF to keep as a template of one's own.
     AddTemplate,
     /// A photo or sketch to place as a markup.
@@ -897,6 +901,8 @@ pub struct App {
     team_stamps: Vec<stamps::Entry>,
     /// The team folder's tool sets (`Tools/`), read only.
     team_tools: Vec<crate::chest::TeamSet>,
+    /// The team folder's tool panel (`panel.json`), if it has one.
+    team_panel: Option<crate::quickbar::Panel>,
     /// The team folder being read in the background.
     team_rx: Option<mpsc::Receiver<TeamLoad>>,
     /// What the team folder had when last read, for Settings.
@@ -1214,6 +1220,7 @@ impl App {
             patterns_rx: None,
             team_stamps: Vec::new(),
             team_tools: Vec::new(),
+            team_panel: None,
             team_rx: None,
             team_summary: String::new(),
             team_templates: None,
@@ -2298,6 +2305,7 @@ impl App {
             }
             Pick::TeamDir => d,
             Pick::ShareTools => d.add_filter("Greenline tool set", &["json"]).set_file_name("Tools.json"),
+            Pick::SharePanel => d.add_filter("Greenline tool panel", &["json"]).set_file_name(crate::team::PANEL),
             Pick::InsertPages(_) | Pick::AddTemplate => d.add_filter("PDF", &["pdf"]),
             Pick::Extract(src, pages, _) => {
                 let d = d.add_filter("PDF", &["pdf"]).set_file_name(extract_name(src, pages).file_name().unwrap().to_string_lossy());
@@ -2317,7 +2325,7 @@ impl App {
                 Pick::Picture => d.pick_file().into_iter().collect(),
                 Pick::NewDoc(..) | Pick::NewFrom(_) => d.save_file().into_iter().collect(),
                 Pick::TeamDir => d.pick_folder().into_iter().collect(),
-                Pick::ShareTools => d.save_file().into_iter().collect(),
+                Pick::ShareTools | Pick::SharePanel => d.save_file().into_iter().collect(),
                 Pick::InsertPages(_) => d.pick_file().into_iter().collect(),
                 Pick::AddTemplate => d.pick_files().unwrap_or_default(),
             };
@@ -2386,6 +2394,17 @@ impl App {
             Pick::NewFrom(template) => {
                 if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
                     self.create_from(path, real, &template);
+                }
+            }
+            Pick::SharePanel => {
+                if let Some(path) = paths.into_iter().next() {
+                    let (buttons, lines) = self.panel_bar();
+                    let panel = crate::quickbar::Panel { buttons, lines };
+                    let written = serde_json::to_vec_pretty(&panel).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
+                    match written {
+                        Ok(()) => self.toast(format!("Saved the tool panel as {}: put it in the team folder as {} for everyone", path.display(), crate::team::PANEL)),
+                        Err(e) => self.toast(format!("Couldn't save the tool panel: {e}")),
+                    }
                 }
             }
             Pick::ShareTools => {
@@ -2597,9 +2616,10 @@ impl App {
             let templates = dir.as_deref().and_then(|d| crate::team::child(d, crate::team::TEMPLATES));
             let staff = crate::team::staff(dir.as_deref());
             let (tools, tool_problems) = crate::chest::team_sets(&crate::team::tool_files(dir.as_deref()));
+            let panel = crate::team::panel(dir.as_deref());
             let mut problems = problems;
             problems.extend(tool_problems);
-            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates, staff, tools });
+            let _ = tx.send(TeamLoad { stamps, problems, words, summary, templates, staff, tools, panel });
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -2623,6 +2643,16 @@ impl App {
         self.team_templates = t.templates;
         self.staff = t.staff;
         self.team_tools = t.tools;
+        let mut problems = t.problems;
+        self.team_panel = match t.panel {
+            Some(Ok(p)) => Some(p),
+            Some(Err(e)) => {
+                problems.push(e);
+                None
+            }
+            None => None,
+        };
+        let t = TeamLoad { problems, ..TeamLoad::default() };
         if let Some(p) = t.problems.first() {
             let more = t.problems.len() - 1;
             self.toast(format!("Couldn't read from the team folder: {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
@@ -9005,12 +9035,42 @@ impl App {
         self.prefs.tool_panel == Some(true)
     }
 
-    /// Shows or hides the tool panel (turned on with no buttons yet: the suggested set).
+    /// The tool panel's buttons and the ones a line comes before: the team's while
+    /// it's followed and there, else one's own.
+    fn panel_bar(&self) -> (Vec<Action>, Option<Vec<Action>>) {
+        match &self.team_panel {
+            Some(p) if self.prefs.toolbar_team => (p.buttons.clone(), p.lines.clone()),
+            _ => (self.prefs.toolbar.clone(), self.prefs.toolbar_lines.clone()),
+        }
+    }
+
+    /// Takes the team's tool panel, to follow (a copy kept as one's own for when it's gone).
+    fn use_team_panel(&mut self) {
+        let Some(p) = self.team_panel.clone() else { return };
+        self.prefs.toolbar = p.buttons;
+        self.prefs.toolbar_lines = p.lines;
+        self.prefs.toolbar_team = true;
+        self.prefs_dirty = true;
+    }
+
+    /// Shows or hides the tool panel (turned on with no buttons yet: the team's, else the suggested set).
     fn set_tool_panel(&mut self, on: bool) {
         if on && self.prefs.toolbar.is_empty() {
-            self.prefs.toolbar = crate::quickbar::STARTER.to_vec();
+            if self.team_panel.is_some() {
+                self.use_team_panel();
+            } else {
+                self.prefs.toolbar = crate::quickbar::STARTER.to_vec();
+            }
         }
         self.prefs.tool_panel = Some(on);
+        self.prefs_dirty = true;
+    }
+
+    /// Makes these the tool panel's buttons and lines, one's own (no longer the team's).
+    fn set_panel(&mut self, bar: Vec<Action>, lines: Option<Vec<Action>>) {
+        self.prefs.toolbar = bar;
+        self.prefs.toolbar_lines = lines;
+        self.prefs.toolbar_team = false;
         self.prefs_dirty = true;
     }
 
@@ -9025,12 +9085,11 @@ impl App {
         let upright = self.prefs.tool_dock.upright();
         let names = self.prefs.tool_names;
         let buttons = |app: &mut Self, ui: &mut Ui| {
-            let mut last = None;
-            for a in app.prefs.toolbar.clone() {
-                if last.is_some_and(|p| p != a.part()) {
+            let (bar, lines) = app.panel_bar();
+            for (i, &a) in bar.iter().enumerate() {
+                if crate::quickbar::line_before(&bar, lines.as_deref(), i) {
                     ui.separator();
                 }
-                last = Some(a.part());
                 let icon = egui::RichText::new(a.icon()).size(16.0);
                 let on = app.action_on(a);
                 let b = if names {
@@ -9143,7 +9202,7 @@ impl App {
     /// Lays the tool panel out where it docks (called in turn with the other panels,
     /// so it sits outside them on its edge).
     fn tool_panel_at(&mut self, ui: &mut Ui, edge: Dock) {
-        if !self.tool_panel_on() || self.prefs.tool_dock != edge || self.prefs.toolbar.is_empty() {
+        if !self.tool_panel_on() || self.prefs.tool_dock != edge || self.panel_bar().0.is_empty() {
             return;
         }
         let frame = egui::Frame::side_top_panel(ui.style());
@@ -9174,7 +9233,7 @@ impl App {
     /// The floating tool panel, and while the grip is dragged the edges it can dock on.
     fn tool_panel_float(&mut self, ctx: &egui::Context) {
         let window = ctx.content_rect();
-        if self.tool_panel_on() && self.prefs.tool_dock == Dock::Float && !self.prefs.toolbar.is_empty() {
+        if self.tool_panel_on() && self.prefs.tool_dock == Dock::Float && !self.panel_bar().0.is_empty() {
             let [x, y] = *self.prefs.tool_float.get_or_insert([window.min.x + 60.0, window.min.y + 110.0]);
             let width = if self.prefs.tool_names { 150.0 } else { 34.0 };
             egui::Window::new("Tools")
@@ -9258,21 +9317,46 @@ impl App {
                     self.prefs_dirty = true;
                 }
             });
+            if let Some(team) = self.team_panel.clone() {
+                ui.horizontal(|ui| {
+                    if self.prefs.toolbar_team {
+                        ui.weak("Following the team's panel: a change here makes it your own.");
+                    } else if ui.button("Use the team's panel").on_hover_text(format!("{} buttons, from the team folder's {}; followed as the team changes it", team.buttons.len(), crate::team::PANEL)).clicked() {
+                        self.use_team_panel();
+                    }
+                });
+            }
             ui.separator();
-            let mut bar = self.prefs.toolbar.clone();
+            let (was_bar, was_lines) = self.panel_bar();
+            let (mut bar, mut lines) = (was_bar.clone(), was_lines.clone());
             ui.columns(2, |cols| {
                 cols[0].strong("On the panel");
                 if bar.is_empty() {
                     cols[0].weak("Nothing yet: add from the list, or start with a suggested set.");
                 }
-                if cols[0].add_enabled(bar != crate::quickbar::STARTER, egui::Button::new("Use the suggested set").small()).clicked() {
-                    bar = crate::quickbar::STARTER.to_vec();
-                }
+                cols[0].horizontal(|ui| {
+                    if ui.add_enabled(bar != crate::quickbar::STARTER, egui::Button::new("Use the suggested set").small()).clicked() {
+                        bar = crate::quickbar::STARTER.to_vec();
+                        lines = None;
+                    }
+                    if ui.add_enabled(lines.is_some(), egui::Button::new("Lines by kind").small()).on_hover_text("Lines wherever the kind of button changes (tools, markups, pages, view), instead of where you put them").clicked() {
+                        lines = None;
+                    }
+                });
                 egui::ScrollArea::vertical().id_salt("bar-on").max_height(380.0).show(&mut cols[0], |ui| {
                     let mut change: Option<(usize, i32)> = None;
                     let n = bar.len();
+                    let mut line_at = None;
                     for (i, a) in bar.iter().enumerate() {
+                        let line = crate::quickbar::line_before(&bar, lines.as_deref(), i);
+                        if line {
+                            ui.separator();
+                        }
                         ui.horizontal(|ui| {
+                            let tip = if line { "Take away the line before it" } else { "A line before it, to set it apart from those above" };
+                            if ui.add_enabled(i > 0, egui::Button::selectable(line, "—").small()).on_hover_text(tip).clicked() {
+                                line_at = Some(i);
+                            }
                             if ui.add_enabled(i > 0, egui::Button::new("⏶").small()).on_hover_text("Earlier").clicked() {
                                 change = Some((i, -1));
                             }
@@ -9284,6 +9368,17 @@ impl App {
                             }
                             ui.label(format!("{}  {}", a.icon(), self.action_title(*a)));
                         });
+                    }
+                    if let Some(i) = line_at {
+                        // Placed by hand from here on, starting from where they are now.
+                        let mut l = crate::quickbar::lines_of(&bar, lines.as_deref());
+                        match l.iter().position(|x| *x == bar[i]) {
+                            Some(k) => {
+                                l.remove(k);
+                            }
+                            None => l.push(bar[i]),
+                        }
+                        lines = Some(l);
                     }
                     match change {
                         Some((i, 0)) => {
@@ -9314,14 +9409,20 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!bar.is_empty(), egui::Button::new("Clear")).on_hover_text("Take every button off").clicked() {
                     bar.clear();
+                    lines = None;
+                }
+                if ui.add_enabled(!bar.is_empty(), egui::Button::new("Share…")).on_hover_text(format!("Save these buttons and lines as a file: put it in the team folder as {} and it's everyone's starting panel", crate::team::PANEL)).clicked() {
+                    self.ask = Some(Pick::SharePanel);
                 }
                 if ui.button("Done").clicked() {
                     self.customize_bar = false;
                 }
             });
-            if bar != self.prefs.toolbar {
-                self.prefs.toolbar = bar;
-                self.prefs_dirty = true;
+            if let Some(l) = lines.as_mut() {
+                l.retain(|a| bar.contains(a));
+            }
+            if bar != was_bar || lines != was_lines {
+                self.set_panel(bar, lines);
             }
         });
         if !open {
@@ -18351,6 +18452,33 @@ mod tests {
         app.set_tool_panel(false);
         app.set_tool_panel(true);
         assert_eq!(app.prefs.toolbar, vec![Action::Pen]);
+    }
+
+    #[test]
+    fn the_team_panel_is_taken_and_followed_until_changed() {
+        use crate::quickbar::Panel;
+        let mut app = app();
+        let team = Panel { buttons: vec![Action::Select, Action::Cloud, Action::Undo], lines: Some(vec![Action::Undo]) };
+        app.team_panel = Some(team.clone());
+        app.set_tool_panel(true);
+        assert!(app.prefs.toolbar_team);
+        assert_eq!(app.panel_bar(), (team.buttons.clone(), team.lines.clone()), "turned on with no buttons: the team's");
+        // The team changes it: followed.
+        app.team_panel = Some(Panel { buttons: vec![Action::Pen], lines: None });
+        assert_eq!(app.panel_bar().0, vec![Action::Pen]);
+        // The team folder gone: the copy taken stays.
+        app.team_panel = None;
+        assert_eq!(app.panel_bar().0, team.buttons);
+        // Changed by hand: one's own from then on.
+        app.team_panel = Some(team.clone());
+        app.set_panel(vec![Action::Pen, Action::Rect], Some(vec![Action::Rect]));
+        assert!(!app.prefs.toolbar_team);
+        assert_eq!(app.panel_bar(), (vec![Action::Pen, Action::Rect], Some(vec![Action::Rect])));
+        app.use_team_panel();
+        assert_eq!(app.panel_bar().0, team.buttons, "until the team's is picked again");
+        // Saved and read back.
+        let back: sidecar::Prefs = serde_json::from_str(&serde_json::to_string(&app.prefs).unwrap()).unwrap();
+        assert!(back.toolbar_team && back.toolbar_lines == team.lines);
     }
 
     #[test]
