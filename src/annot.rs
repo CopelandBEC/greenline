@@ -102,14 +102,16 @@ impl CountSet {
 }
 
 /// A mark of a count: placed by the tool `tool` (its id; `name` as it was
-/// then), number `n`, counted as the tool said (`set`). `subject` and `text`
-/// are its subject and words as saved (`{n}` where the number goes), to
-/// number again by `Renumber` while they're still as numbered.
+/// then) as mark `mark` (the same in each markup it put down, one placing),
+/// number `n`, counted as the tool said (`set`). `subject` and `text` are its
+/// subject and words as saved (`{n}` where the number goes), to number again
+/// by `Renumber` while they're still as numbered.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Count {
     pub tool: String,
     pub name: String,
+    pub mark: u64,
     pub n: u32,
     pub set: CountSet,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -134,30 +136,81 @@ impl Count {
         }
     }
 
-    /// Numbers `a` (a mark) as mark `n`: its subject and its words' `{n}`,
-    /// each left alone once changed by hand from what it was numbered.
-    pub fn number(a: &mut Annot, n: u32) {
+    /// Numbers `a` (a mark) as mark `n` counted as `set`: its subject and its
+    /// words' `{n}`, each left alone once changed by hand from what it was
+    /// numbered (and its formatting kept on the same words).
+    pub fn number(a: &mut Annot, n: u32, set: &CountSet) {
+        Self::numbered(a, n, set, false);
+    }
+
+    fn numbered(a: &mut Annot, n: u32, set: &CountSet, fresh: bool) {
         let Some(c) = a.info.count.as_mut() else { return };
         let (old_subject, old_label) = (c.subject_for(c.n), c.set.label(c.n));
         c.n = n;
+        c.set = set.clone();
         let (subject, label) = (c.subject_for(n), c.set.label(n));
         let saved = c.text.clone();
-        let fresh = a.info.subject == c.subject;
         if fresh || a.info.subject == old_subject {
             a.info.subject = subject;
         }
-        if let (Some(saved), Some(text)) = (saved, a.text_mut()) {
-            if *text == saved || *text == saved.replace("{n}", &old_label) {
-                *text = saved.replace("{n}", &label);
+        let Some(saved) = saved else { return };
+        let token = if a.text() == saved {
+            "{n}".to_string()
+        } else if !fresh && a.text() == saved.replace("{n}", &old_label) {
+            old_label
+        } else {
+            return;
+        };
+        Self::swap(a, &saved, &token, &label);
+    }
+
+    /// `a`'s words, which are `saved` with `from` for each `{n}`, with `to`
+    /// instead: the words around each keep their formatting, and each `to`
+    /// takes its `from`'s.
+    fn swap(a: &mut Annot, saved: &str, from: &str, to: &str) {
+        let fmts = a.style.fmts(a.text().chars().count());
+        let whole = a.style.whole();
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (i, piece) in saved.split("{n}").enumerate() {
+            if i > 0 {
+                let f = fmts.get(at).or(if at > 0 { fmts.get(at - 1) } else { None }).copied().unwrap_or(whole);
+                out.extend(std::iter::repeat_n(f, to.chars().count()));
+                at += from.chars().count();
             }
+            let k = piece.chars().count();
+            out.extend((at..at + k).map(|j| fmts.get(j).copied().unwrap_or(whole)));
+            at += k;
+        }
+        if let Some(text) = a.text_mut() {
+            *text = saved.replace("{n}", to);
+        }
+        if !a.style.runs.is_empty() {
+            a.style.set_fmts(&out);
         }
     }
 
-    /// Makes `a` (as a tool placed it) mark `n` of the tool `tool` (`id`, `name`).
-    pub fn mark(a: &mut Annot, id: &str, name: &str, set: &CountSet, n: u32) {
+    /// Makes `a` (as a tool placed it) mark `mark`, number `n`, of the tool
+    /// `id` (`name`).
+    pub fn mark(a: &mut Annot, id: &str, name: &str, mark: u64, set: &CountSet, n: u32) {
         let text = a.text().contains("{n}").then(|| a.text().to_string());
-        a.info.count = Some(Count { tool: id.into(), name: name.into(), n, set: set.clone(), subject: a.info.subject.clone(), text });
-        Count::number(a, n);
+        a.info.count = Some(Count { tool: id.into(), name: name.into(), mark, n, set: set.clone(), subject: a.info.subject.clone(), text });
+        Self::numbered(a, n, set, true);
+    }
+
+    /// `a` as its tool saved it: its subject and words with `{n}` again, where
+    /// they're still as numbered.
+    pub fn unnumber(a: &mut Annot) {
+        let Some(c) = a.info.count.take() else { return };
+        if a.info.subject == c.subject_for(c.n) {
+            a.info.subject = c.subject.clone();
+        }
+        if let Some(saved) = &c.text {
+            let label = c.set.label(c.n);
+            if a.text() == saved.replace("{n}", &label) {
+                Self::swap(a, saved, &label, "{n}");
+            }
+        }
     }
 }
 

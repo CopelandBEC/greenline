@@ -631,9 +631,10 @@ pub fn make(name: &str, src: &[Annot]) -> Saved {
         .map(|(i, a)| {
             let n = groups.len() as u64 + 1;
             let group = a.group.map(|g| *groups.entry(g).or_insert(n));
-            // Not a mark of a count it was placed for (the tool's own count is its setting).
-            let info = crate::annot::Info { count: None, ..a.info.copied() };
-            let mut b = Annot { id: i as u64 + 1, page: 0, group, info, ..(*a).clone() };
+            let mut b = Annot { id: i as u64 + 1, page: 0, group, info: a.info.copied(), ..(*a).clone() };
+            // Not a mark of the count it was placed for (a tool's count is its
+            // setting): its subject and words as its tool had them.
+            crate::annot::Count::unnumber(&mut b);
             b.style.locked = false;
             // Placed as markups, to be picked; a break line without its erased area is a line.
             b.style.flat = false;
@@ -655,7 +656,8 @@ fn counted_as(mut made: Saved, read: &Saved, file: &Path) -> Saved {
     let cap = |s: &str| s.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
     made.id = match cap(&read.id) {
         id if !id.is_empty() => id,
-        _ => format!("{:016x}", crate::sidecar::fnv(format!("{}\u{0}{}", file.display(), made.name).as_bytes())),
+        // By the file's name, not where it is (the team folder sits elsewhere on each computer).
+        _ => format!("{:016x}", crate::sidecar::fnv(format!("{}\u{0}{}", file.file_name().unwrap_or_default().to_string_lossy(), made.name).as_bytes())),
     };
     made.count = read.count.as_ref().map(|c| crate::annot::CountSet { prefix: cap(&c.prefix), suffix: cap(&c.suffix), start: c.start.min(999_999), ..c.clone() });
     made
