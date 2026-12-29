@@ -945,9 +945,9 @@ pub struct App {
     palette: Option<Palette>,
     /// A paste asked for from a menu (in place?, where): the clipboard comes as an event.
     paste_req: Option<(bool, Option<Pos2>)>,
-    /// Frames left for the clipboard's answer to `paste_req` (it comes the frame after it's asked
-    /// for, or not at all: an empty clipboard), after which the ask is dropped.
-    paste_asked: u8,
+    /// The frame `paste_req` was asked in: eframe answers two frames later (or not at all: an
+    /// empty clipboard), and an ask not answered a frame after that is dropped.
+    paste_asked: u64,
     /// Pages' characters and their boxes (document generation, page), for highlighting text.
     page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
     /// Pages whose characters are on their way (`Req::Chars`).
@@ -6131,13 +6131,13 @@ impl App {
                 let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::unique("greenline-menu-at")));
                 if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Markups copied (here, or in another tab), or text from another program as a note").clicked() {
                     self.paste_req = Some((false, at));
-                    self.paste_asked = 2;
+                    self.paste_asked = ui.ctx().cumulative_frame_nr();
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.close();
                 }
                 if ui.add(egui::Button::new("Paste in place").shortcut_text("Ctrl+Shift+V")).on_hover_text("The markups copied, where they were copied from").clicked() {
                     self.paste_req = Some((true, at));
-                    self.paste_asked = 2;
+                    self.paste_asked = ui.ctx().cumulative_frame_nr();
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.close();
                 }
@@ -6422,11 +6422,8 @@ impl App {
         self.read_shortcuts(ctx);
         // An ask for the clipboard not answered by now won't be (nothing on it): a picture
         // pasted later with Ctrl+V isn't taken for its answer.
-        if self.paste_asked > 0 {
-            self.paste_asked -= 1;
-            if self.paste_asked == 0 {
-                self.paste_req = None;
-            }
+        if self.paste_req.is_some() && ctx.cumulative_frame_nr() > self.paste_asked + 2 {
+            self.paste_req = None;
         }
         if std::mem::take(&mut self.stood_in) {
             ctx.input_mut(|i| i.modifiers = held);
@@ -6501,7 +6498,7 @@ impl App {
                     // (`Paste`, in place) or a picture alone (`PasteImage`). Its release does nothing.
                     egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt => {
                         self.paste_req = Some((true, None));
-                        self.paste_asked = 2;
+                        self.paste_asked = ctx.cumulative_frame_nr();
                         self.v_key.0 = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     }
@@ -16664,6 +16661,8 @@ mod tests {
         let run = |app: &mut App, events| ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
         run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true)]);
         assert_eq!(app.paste_req, Some((true, None)), "the text asked for");
+        // eframe answers two frames after the ask.
+        run(&mut app, vec![]);
         run(&mut app, vec![egui::Event::Paste(text)]);
         assert_eq!(app.annots.len(), 2);
         let b = app.find(app.selected[0]).unwrap();
@@ -16675,6 +16674,7 @@ mod tests {
         run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true), key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
         assert_eq!(app.pictures_in_flight, 0);
         let text = app.clip.clone().unwrap().0;
+        run(&mut app, vec![]);
         run(&mut app, vec![egui::Event::Paste(text)]);
         assert_eq!(app.annots.len(), n + 1);
         let c = app.find(app.selected[0]).unwrap();
@@ -16683,6 +16683,7 @@ mod tests {
         // Only a picture there: it comes as such, and is placed.
         run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true), key(false)]);
         let img = std::sync::Arc::new(egui::ColorImage::filled([1, 1], Color32::RED));
+        run(&mut app, vec![]);
         run(&mut app, vec![egui::Event::PasteImage(img.clone())]);
         assert_eq!(app.pictures_in_flight, 1);
         assert_eq!(app.paste_req, None);
@@ -16691,6 +16692,9 @@ mod tests {
         assert_eq!(app.pictures_in_flight, 1);
         // An ask with nothing on the clipboard to answer it is dropped: a Ctrl+V's picture later is placed once.
         run(&mut app, vec![key(true), key(false)]);
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        assert!(app.paste_req.is_some(), "still waited for when its answer would come");
         run(&mut app, vec![]);
         assert_eq!(app.paste_req, None);
         run(&mut app, vec![egui::Event::PasteImage(img)]);
