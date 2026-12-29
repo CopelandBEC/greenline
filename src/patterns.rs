@@ -758,6 +758,11 @@ impl Edges {
         (((y - self.top) / self.band).floor().max(0.0) as usize).min(self.rows.len().max(1) - 1)
     }
 
+    /// Edges that may meet the band of heights `y0..=y1` (a few may repeat).
+    fn near(&self, y0: f32, y1: f32) -> impl Iterator<Item = &(Pos2, Pos2)> {
+        self.rows[self.row(y0)..=self.row(y1)].iter().flatten()
+    }
+
     /// Even-odd test, along a ray through `p`'s band only.
     fn inside(&self, p: Pos2) -> bool {
         let mut odd = false;
@@ -770,66 +775,39 @@ impl Edges {
     }
 }
 
-/// Pushes the parts of segment `a`–`b` inside the polygon: in or out at `a`
-/// (one even-odd test), then in and out again at each edge it crosses, so the
-/// work is the edges near it once (not once per piece, which a many-cornered
-/// outline made slow). An edge crosses when its ends lie on opposite sides of
-/// the segment's line, one end counted as on a side even when exactly on the
-/// line (as `inside` does for its ray), so passing through a corner counts once.
+/// Pushes the parts of segment `a`–`b` inside the polygon.
 fn clip_segment(a: Pos2, b: Pos2, edges: &Edges, bounds: Rect, out: &mut Vec<[Pos2; 2]>) {
     let sb = Rect::from_two_pos(a, b);
     if !sb.intersects(bounds) {
         return;
     }
     let d = b - a;
-    let side = |p: Pos2| d.x * (p.y - a.y) - d.y * (p.x - a.x) > 0.0;
-    let (r0, r1) = (edges.row(sb.min.y), edges.row(sb.max.y));
-    let mut ts = Vec::new();
-    for r in r0..=r1 {
-        for &(p, q) in &edges.rows[r] {
-            // Each edge once: in the first of these rows it's filed in.
-            if edges.row(p.y.min(q.y)).max(r0) != r {
-                continue;
-            }
-            if p.x.max(q.x) < sb.min.x || p.x.min(q.x) > sb.max.x || p.y.max(q.y) < sb.min.y || p.y.min(q.y) > sb.max.y {
-                continue;
-            }
-            if side(p) == side(q) {
-                continue;
-            }
-            let e = q - p;
-            let den = d.x * e.y - d.y * e.x;
-            if den.abs() < 1e-12 {
-                continue;
-            }
-            let w = p - a;
-            let t = (w.x * e.y - w.y * e.x) / den;
-            if (0.0..=1.0).contains(&t) {
-                ts.push(t);
-            }
+    let mut ts = vec![0.0f32, 1.0];
+    for &(p, q) in edges.near(sb.min.y, sb.max.y) {
+        if p.x.max(q.x) < sb.min.x || p.x.min(q.x) > sb.max.x || p.y.max(q.y) < sb.min.y || p.y.min(q.y) > sb.max.y {
+            continue;
+        }
+        let e = q - p;
+        let den = d.x * e.y - d.y * e.x;
+        if den.abs() < 1e-9 {
+            continue;
+        }
+        let w = p - a;
+        let t = (w.x * e.y - w.y * e.x) / den;
+        let u = (w.x * d.y - w.y * d.x) / den;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            ts.push(t);
         }
     }
     ts.sort_by(f32::total_cmp);
-    let mut cuts = Vec::with_capacity(ts.len() + 2);
-    cuts.push(0.0f32);
-    cuts.extend(ts);
-    cuts.push(1.0);
-    if d == Vec2::ZERO {
-        // A dot: in or out.
-        if edges.inside(a) {
-            out.push([a, a]);
+    for w in ts.windows(2) {
+        if w[1] - w[0] < 1e-5 {
+            continue;
         }
-        return;
-    }
-    // In or out along the first piece of any length (tested at its middle, so an
-    // end on the outline doesn't decide it), then in and out at each crossing after.
-    let Some(k) = cuts.windows(2).position(|w| w[1] - w[0] >= 1e-5) else { return };
-    let mut inside = edges.inside(a + d * ((cuts[k] + cuts[k + 1]) / 2.0));
-    for w in cuts[k..].windows(2) {
-        if inside && w[1] - w[0] >= 1e-5 {
+        let mid = a + d * ((w[0] + w[1]) / 2.0);
+        if edges.inside(mid) {
             out.push([a + d * w[0], a + d * w[1]]);
         }
-        inside = !inside;
     }
 }
 
@@ -1014,63 +992,6 @@ mod tests {
         assert_eq!(lib.line_types.len(), 3, "identical line types once");
         assert_eq!(lib.hatches[0].0, "Std (shared)", "a different file of the same name is told apart");
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn clipping_by_crossings_matches_testing_each_piece() {
-        // The former way: every piece between crossings tested at its middle.
-        fn by_pieces(a: Pos2, b: Pos2, edges: &Edges, out: &mut Vec<[Pos2; 2]>) {
-            let d = b - a;
-            let mut ts = vec![0.0f32, 1.0];
-            for row in &edges.rows {
-                for &(p, q) in row {
-                    let e = q - p;
-                    let den = d.x * e.y - d.y * e.x;
-                    if den.abs() < 1e-9 {
-                        continue;
-                    }
-                    let w = p - a;
-                    let (t, u) = ((w.x * e.y - w.y * e.x) / den, (w.x * d.y - w.y * d.x) / den);
-                    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-                        ts.push(t);
-                    }
-                }
-            }
-            ts.sort_by(f32::total_cmp);
-            for w in ts.windows(2) {
-                if w[1] - w[0] >= 1e-5 && edges.inside(a + d * ((w[0] + w[1]) / 2.0)) {
-                    out.push([a + d * w[0], a + d * w[1]]);
-                }
-            }
-        }
-        let star: Vec<Pos2> = (0..14).map(|i| {
-            let r = if i % 2 == 0 { 100.0 } else { 37.0 };
-            let t = i as f32 * std::f32::consts::PI / 7.0;
-            pos2(150.0 + r * t.cos(), 150.0 + r * t.sin())
-        }).collect();
-        let comb: Vec<Pos2> = (0..40).map(|i| pos2((i / 2) as f32 * 10.0 + if i % 4 < 2 { 0.0 } else { 5.0 }, if (i + 1) % 4 < 2 { 0.0 } else { 120.0 })).chain([pos2(200.0, 200.0), pos2(0.0, 200.0)]).collect();
-        let cloud = crate::annot::cloud_pts(Rect::from_min_size(pos2(3.0, 7.0), vec2(311.0, 173.0)));
-        let tri = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(0.0, 100.0)];
-        let len = |v: &[[Pos2; 2]]| v.iter().map(|[a, b]| (*b - *a).length()).sum::<f32>();
-        for shape in [star, comb, cloud, tri] {
-            for h in builtin_hatches() {
-                let bounds = shape.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
-                let edges = Edges::new(&shape, bounds, h.tile.y);
-                let (mut new, mut old) = (Vec::new(), Vec::new());
-                for iy in -1..=((bounds.height() / h.tile.y).ceil() as i32) {
-                    for ix in -1..=((bounds.width() / h.tile.x).ceil() as i32) {
-                        let o = bounds.min + vec2(ix as f32 * h.tile.x, iy as f32 * h.tile.y);
-                        for [a, b] in &h.lines {
-                            let (a, b) = (o + vec2(a.x * h.tile.x, a.y * h.tile.y), o + vec2(b.x * h.tile.x, b.y * h.tile.y));
-                            clip_segment(a, b, &edges, bounds, &mut new);
-                            by_pieces(a, b, &edges, &mut old);
-                        }
-                    }
-                }
-                let (n, o) = (len(&new), len(&old));
-                assert!((n - o).abs() <= 1e-3 * o.max(1.0) + 0.5, "{}: {n} against {o}", h.name);
-            }
-        }
     }
 
     #[test]

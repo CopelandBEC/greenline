@@ -227,30 +227,25 @@ const MAX_PATTERN_LINES: usize = 8;
 const MAX_PATTERN_COMPS: usize = 64;
 const MAX_HATCH_PARTS: usize = 256;
 /// Points around a hatched markup's outline, and a filled one's, in a team tool.
-const MAX_HATCHED_OUTLINE: usize = 5000;
+const MAX_HATCHED_OUTLINE: usize = 20_000;
 const MAX_FILLED_OUTLINE: usize = 5000;
-/// Hatch strokes times outline corners (clipping looks at each stroke's nearby edges once).
-const MAX_CLIPPING: f64 = 50_000_000.0;
+/// Clipping work in a hatched markup (`clipping`), and in all the team's tools, kept or not.
+/// (Units over-count: measured, a unit takes at most about 3e-11 s, on a sheet-size cloud.)
+const MAX_CLIPPING: f64 = 2e9;
+const MAX_TEAM_CLIPPING: f64 = 3e10;
 /// Filled outlines' points squared (cutting one into triangles takes about that), in a tool and in all the team's.
 const MAX_FILL_WORK: f64 = 40_000_000.0;
 const MAX_TEAM_FILL_WORK: f64 = 200_000_000.0;
 /// Estimated work spent weighing a team folder's tools, kept or not, before the rest are left unread.
 const MAX_TEAM_WEIGHING: f64 = 3.0 * MAX_TEAM_COST;
 
-/// About how much drawing `a` takes, worked out from its points and look
-/// alone (without drawing it); `None` if its line type or hatch is past what
-/// a team tool may use.
-pub fn cost(a: &Annot) -> Option<f64> {
+/// How far a markup's lines run, how many points it has, and the box it
+/// takes, roughly, from its points alone (without drawing it).
+fn rough(a: &Annot) -> (f64, usize, Rect) {
     let len = |pts: &[Pos2]| pts.windows(2).map(|w| (w[1] - w[0]).length() as f64).sum::<f64>();
     let ring = |r: &Rect| 2.0 * (r.width().abs() + r.height().abs()) as f64;
     let span = |pts: &[Pos2]| pts.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
-    // How far its lines run, how many points it has, and the box it takes.
-    // A box that's no width (or none at all) isn't one Greenline makes.
-    let boxed = matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
-    if boxed && (!matches!(a.kind, Kind::Callout { box_w, .. } | Kind::Text { box_w, .. } if box_w > 0.0) || a.style.box_h.is_some_and(|h| h < 0.0)) {
-        return None;
-    }
-    let (run, points, area) = match &a.kind {
+    match &a.kind {
         Kind::Callout { anchor, pos, box_w, text, size, leaders } => {
             let tips = leaders.iter().map(|t| (*t - *pos).length() as f64).sum::<f64>();
             let tall = (text.lines().count().max(1) as f32 + text.len() as f32 * size / box_w.max(1.0)) * size;
@@ -268,7 +263,20 @@ pub fn cost(a: &Annot) -> Option<f64> {
         Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => (ring(rect), 64, *rect),
         Kind::Arrow { a: p, b } | Kind::Line { a: p, b } => ((*b - *p).length() as f64, 8, span(&[*p, *b])),
         Kind::Pen { pts } | Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => (len(pts) * 1.1 + 1.0, pts.len() * 2, span(pts)),
-    };
+    }
+}
+
+/// About how much drawing `a` takes, worked out from its points and look
+/// alone (without drawing it); `None` if its line type or hatch is past what
+/// a team tool may use.
+pub fn cost(a: &Annot) -> Option<f64> {
+    // How far its lines run, how many points it has, and the box it takes.
+    // A box that's no width (or none at all) isn't one Greenline makes.
+    let boxed = matches!(a.kind, Kind::Callout { .. } | Kind::Text { .. });
+    if boxed && (!matches!(a.kind, Kind::Callout { box_w, .. } | Kind::Text { box_w, .. } if box_w > 0.0) || a.style.box_h.is_some_and(|h| h < 0.0)) {
+        return None;
+    }
+    let (run, points, area) = rough(a);
     let mut work = points as f64 + run / 4.0;
     if let Some(lt) = &a.style.line {
         if lt.lines.len() > MAX_PATTERN_LINES || lt.lines.iter().any(|l| l.comps.len() > MAX_PATTERN_COMPS) {
@@ -325,7 +333,7 @@ pub fn cost(a: &Annot) -> Option<f64> {
         // (A cloud's scallops and a stroke's width reach past its points.)
         let area = area.expand(16.0);
         let strokes = (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
-        if strokes * corners as f64 > MAX_CLIPPING {
+        if clipping(a).is_none_or(|c| c > MAX_CLIPPING) {
             return None;
         }
         work += strokes;
@@ -372,13 +380,55 @@ pub fn measured_with_fills(t: &Saved) -> Option<(f64, f64)> {
     Some((used, fills))
 }
 
-/// Corners of the outline a markup's hatch or fill follows, as drawn.
+/// About the work of clipping a markup's hatch to its outline: each tile
+/// stroke looks at the edges in the bands it spans (strokes may run a few
+/// tiles over their own), then tests each piece between crossings against
+/// its band's edges. `None` without a hatch.
+pub fn clipping(a: &Annot) -> Option<f64> {
+    let h = a.style.hatch.as_ref()?;
+    let tile = h.pattern.tile * h.scale.max(0.01);
+    if !(tile.x > 0.0 && tile.y > 0.0) {
+        return Some(f64::INFINITY);
+    }
+    let ring = outline(a);
+    let area = rough(a).2.expand(16.0);
+    let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
+    let strokes = (area.width() as f64 / tile.x as f64 + 3.0) * (area.height() as f64 / tile.y as f64 + 3.0) * parts;
+    // Edges filed in each band, on average (an edge in every band it spans), as `patterns::Edges` files them.
+    let bands = (area.height() as f64 / tile.y as f64).ceil().clamp(1.0, 4096.0);
+    let band = area.height() as f64 / bands;
+    let filed: f64 = (0..ring.len()).map(|i| ((ring[i].y - ring[(i + 1) % ring.len()].y).abs() as f64 / band.max(1e-3)).min(bands) + 1.0).sum();
+    // (Each filing is kept while clipping: too many is too much memory.)
+    if filed > 5e6 {
+        return Some(f64::INFINITY);
+    }
+    let per_band = filed / bands;
+    // A stroke looks through the bands it spans (its ends within a few tiles), then tests each piece on its band's edges.
+    let span = 9.0f64.min(bands);
+    let looked = per_band * span;
+    Some(strokes * (looked + (looked + 1.0) * per_band))
+}
+
+/// The outline a markup's hatch or fill follows, as drawn (an ellipse's roughly).
+fn outline(a: &Annot) -> Vec<Pos2> {
+    match &a.kind {
+        Kind::Cloud { rect } => crate::annot::cloud_pts(*rect),
+        Kind::Ellipse { rect } => (0..360).map(|i| {
+            let t = i as f32 * std::f32::consts::TAU / 360.0;
+            rect.center() + egui::vec2(rect.width() / 2.0 * t.cos(), rect.height() / 2.0 * t.sin())
+        }).collect(),
+        Kind::Poly { pts, .. } | Kind::Measure { pts, .. } | Kind::Pen { pts } => pts.clone(),
+        _ => {
+            let r = rough(a).2;
+            vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+        }
+    }
+}
+
 fn outline_points(a: &Annot) -> usize {
     match &a.kind {
-        Kind::Cloud { rect } => crate::annot::cloud_pts(*rect).len(),
         Kind::Ellipse { .. } => 360,
-        Kind::Poly { pts, .. } | Kind::Measure { pts, .. } | Kind::Pen { pts } => pts.len(),
-        _ => 4,
+        _ => outline(a).len(),
     }
 }
 
@@ -429,6 +479,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut total = 0.0;
     let mut filling = 0.0;
     let mut weighing = 0.0;
+    let mut clipped = 0.0;
     let mut pixels: u64 = 0;
     let mut refused: BTreeSet<String> = BTreeSet::new();
     // Pictures counted already: one seal carried by many sets counts once.
@@ -501,11 +552,14 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             // Weighed before anything of it is drawn (`make` works out its bounds).
             let read = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok() } else { None };
             // Estimated first (hatches, whose drawing isn't held back), then drawn under a limit and counted.
+            // At most 4 hatched markups (as `sane` holds), checked before any is clipped.
+            let read = read.filter(|t| t.markups.iter().filter(|a| a.style.hatch.is_some()).count() <= MAX_HATCHED);
             let estimate = read.as_ref().and_then(tool_cost);
-            if let Some(e) = estimate {
+            if let (Some(e), Some(t)) = (estimate, &read) {
                 weighing += e;
+                clipped += t.markups.iter().filter_map(clipping).sum::<f64>();
             }
-            if weighing > MAX_TEAM_WEIGHING {
+            if weighing > MAX_TEAM_WEIGHING || clipped > MAX_TEAM_CLIPPING {
                 problems.push(format!("{}: the team's tools take too long to read; the rest are left out", f.display()));
                 break;
             }
@@ -870,6 +924,8 @@ mod tests {
         assert!(cost(&area).is_some(), "a sheet-size hatched area");
         area.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)) };
         assert!(cost(&area).is_some(), "a hatched cloud");
+        area.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
+        assert!(cost(&area).is_some(), "a sheet-size hatched cloud");
         area.kind = Kind::Poly { pts: (0..300).map(|i| { let t = i as f32 / 300.0 * std::f32::consts::TAU; pos2(300.0 + 250.0 * t.cos(), 300.0 + 200.0 * t.sin()) }).collect(), closed: true };
         assert!(cost(&area).is_some(), "a hatched polygon of 300 corners");
         let mut cloud = rect(0.0, 0.0, None);
