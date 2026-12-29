@@ -6419,12 +6419,12 @@ impl App {
         // A changed key standing in for a command's own key brings that key's
         // modifiers for its own reading only: egui keeps them between frames.
         let held = ctx.input(|i| i.modifiers);
-        self.read_shortcuts(ctx);
         // An ask for the clipboard not answered by now won't be (nothing on it): a picture
-        // pasted later with Ctrl+V isn't taken for its answer.
+        // pasted with Ctrl+V isn't taken for its answer. (Its answer comes two frames on.)
         if self.paste_req.is_some() && ctx.cumulative_frame_nr() > self.paste_asked + 2 {
             self.paste_req = None;
         }
+        self.read_shortcuts(ctx);
         if std::mem::take(&mut self.stood_in) {
             ctx.input_mut(|i| i.modifiers = held);
         }
@@ -6496,7 +6496,8 @@ impl App {
                     // Ctrl+Shift+V comes as its key alone (egui-winit 0.37 takes only a bare Ctrl+V for
                     // a paste): the clipboard asked for, answered after this frame by its text
                     // (`Paste`, in place) or a picture alone (`PasteImage`). Its release does nothing.
-                    egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt => {
+                    // (Asked once while held: a picture isn't placed again for each repeat.)
+                    egui::Event::Key { key: Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt => {
                         self.paste_req = Some((true, None));
                         self.paste_asked = ctx.cumulative_frame_nr();
                         self.v_key.0 = true;
@@ -16697,8 +16698,15 @@ mod tests {
         assert!(app.paste_req.is_some(), "still waited for when its answer would come");
         run(&mut app, vec![]);
         assert_eq!(app.paste_req, None);
-        run(&mut app, vec![egui::Event::PasteImage(img)]);
+        run(&mut app, vec![egui::Event::PasteImage(img.clone())]);
         assert_eq!(app.pictures_in_flight, 1);
+        // Held, it asks once: its repeats ask nothing more.
+        run(&mut app, vec![key(true)]);
+        run(&mut app, vec![key(true)]);
+        run(&mut app, vec![egui::Event::PasteImage(img.clone())]);
+        run(&mut app, vec![egui::Event::PasteImage(img)]);
+        run(&mut app, vec![key(false)]);
+        assert_eq!(app.pictures_in_flight, 2);
     }
 
     #[test]
