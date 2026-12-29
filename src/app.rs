@@ -13467,7 +13467,7 @@ fn convex_fill(pts: Vec<Pos2>, color: Color32) -> Shape {
 /// (`round_corners`). Closed with only two points left, it's the line between them:
 /// egui would mitre the loop's two reversals into spikes.
 fn stroke_shape(pts: Vec<Pos2>, closed: bool, stroke: Stroke) -> Shape {
-    let pts = round_corners(pts, closed);
+    let pts = round_corners(pts, closed, stroke.width);
     if closed && pts.len() > 2 {
         Shape::closed_line(pts, stroke)
     } else {
@@ -13478,8 +13478,12 @@ fn stroke_shape(pts: Vec<Pos2>, closed: bool, stroke: Stroke) -> Shape {
 /// egui joins a stroke's segments with unlimited mitres, so a sharp corner
 /// spikes far past its point. A sharp turn gets a tiny arc instead (points
 /// within a pixel of the corner), which egui draws as a round join, as the
-/// export does (PDF line join round).
-fn round_corners(pts: Vec<Pos2>, closed: bool) -> Vec<Pos2> {
+/// export does (PDF line join round). The arc takes only as many steps as a
+/// stroke `width` pixels wide needs for each step's own mitre to stay within
+/// a fifth of a pixel of the round join (a thin line's corner, or a cloud's
+/// bumps, two or three; a rectangle's corners in the hundreds a frame were
+/// eight each before).
+fn round_corners(pts: Vec<Pos2>, closed: bool, width: f32) -> Vec<Pos2> {
     // Points under half a pixel apart first become one: such a stub (the
     // pointer by the point just placed) turns the line back on itself, and
     // egui mitres that reversal into a spike across the sheet.
@@ -13522,7 +13526,7 @@ fn round_corners(pts: Vec<Pos2>, closed: bool) -> Vec<Pos2> {
         }
         // A tiny arc round the corner, turning a few degrees at each step
         // (even a full reversal, which a curve through the corner would cusp).
-        let steps = (turn / 12.0_f32.to_radians()).ceil() as usize;
+        let steps = arc_steps(turn, width);
         let side = if uin.x * uout.y - uin.y * uout.x < 0.0 { -1.0 } else { 1.0 };
         let step = 0.05;
         let mut q = p - uin * (step * steps as f32 / 2.0);
@@ -13533,6 +13537,19 @@ fn round_corners(pts: Vec<Pos2>, closed: bool) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// Steps for `round_corners`' arc round a corner turning `turn` radians on a
+/// stroke `width` pixels wide: egui mitres each step, reaching
+/// (half-width) × (1 / cos(step / 2) − 1) past the round join, held here to a
+/// fifth of a pixel. At least two (one step would be the corner as it was), at
+/// most one per 12°.
+fn arc_steps(turn: f32, width: f32) -> usize {
+    const TOLERANCE: f32 = 0.2;
+    let r = (width / 2.0).max(0.5);
+    let step = 2.0 * (1.0 / (1.0 + TOLERANCE / r)).acos();
+    let most = (turn / 12.0_f32.to_radians()).ceil().max(2.0);
+    (turn / step).ceil().clamp(2.0, most) as usize
 }
 
 /// Paints prims for a page whose top-left is at `origin` on screen, drawn at
@@ -15534,13 +15551,16 @@ mod tests {
         // A sliver: its tip at x = 300, the width 10.
         let sliver = vec![pos2(0.0, 0.0), pos2(300.0, 10.0), pos2(0.0, 20.0)];
         assert!(reach(sliver.clone()) > 400.0, "egui alone mitres far past the tip");
-        let r = reach(round_corners(sliver, true));
+        let r = reach(round_corners(sliver, true, 10.0));
         assert!(r < 300.0 + 5.0 + 2.0, "rounded: within the half-width of the tip, got {r}");
         // Gentle corners are left alone; so is a full reversal's neighbourhood.
         let square = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(100.0, 100.0), pos2(0.0, 100.0)];
-        assert_eq!(round_corners(square.clone(), true).len(), 4 + 4 * 8);
+        assert_eq!(round_corners(square.clone(), true, 10.0).len(), 4 * (1 + arc_steps(std::f32::consts::FRAC_PI_2, 10.0)));
+        assert_eq!(arc_steps(std::f32::consts::FRAC_PI_2, 10.0), 3);
+        assert_eq!(arc_steps(std::f32::consts::FRAC_PI_2, 1.0), 2);
+        assert_eq!(arc_steps(std::f32::consts::PI, 400.0), 15, "never more than before");
         let gentle = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(200.0, 30.0)];
-        assert_eq!(round_corners(gentle.clone(), false), gentle);
+        assert_eq!(round_corners(gentle.clone(), false, 10.0), gentle);
         // Zoomed out, a 1 px outline on a sliver too.
         let thin_reach = |pts: Vec<Pos2>| {
             let mut t = egui::epaint::Tessellator::new(1.0, Default::default(), [1, 1], vec![]);
@@ -15550,7 +15570,7 @@ mod tests {
         };
         let sliver = vec![pos2(0.0, 0.0), pos2(300.0, 2.0), pos2(0.0, 4.0)];
         assert!(thin_reach(sliver.clone()) > 310.0, "egui alone mitres past the tip");
-        let r = thin_reach(round_corners(sliver, true));
+        let r = thin_reach(round_corners(sliver, true, 1.2));
         assert!(r < 300.0 + 3.0, "rounded: at the tip, got {r}");
         // A polygon just begun, the pointer a pixel or two off its second point:
         // nothing reaches past its two points.
@@ -15560,12 +15580,22 @@ mod tests {
             let mut t = egui::epaint::Tessellator::new(1.0, Default::default(), [1, 1], vec![]);
             let mut mesh = egui::Mesh::default();
             t.tessellate_shape(convex_fill(tri.clone(), Color32::BLACK), &mut mesh);
-            t.tessellate_shape(Shape::closed_line(round_corners(thin(tri), true), Stroke::new(2.0, Color32::BLACK)), &mut mesh);
+            t.tessellate_shape(Shape::closed_line(round_corners(thin(tri), true, 2.0), Stroke::new(2.0, Color32::BLACK)), &mut mesh);
             let bounds = Rect::from_two_pos(a, b + off).expand(4.0);
             assert!(mesh.vertices.iter().all(|v| bounds.contains(v.pos)), "{off:?}: reaches past its points");
         }
         let back = vec![pos2(0.0, 0.0), pos2(100.0, 0.0), pos2(0.0, 0.0)];
-        assert!(reach(round_corners(back, false)) < 100.0 + 5.0 + 2.0);
+        assert!(reach(round_corners(back, false, 10.0)) < 100.0 + 5.0 + 2.0);
+        // Fewer steps, still round: past a square's corner (both its edges), the
+        // outline stays within the half-width (and egui's half-pixel feather)
+        // of the corner, give or take the fifth of a pixel allowed.
+        for w in [0.7, 1.0, 2.0, 4.0, 10.0, 30.0] {
+            let mut t = egui::epaint::Tessellator::new(1.0, Default::default(), [1, 1], vec![]);
+            let mut mesh = egui::Mesh::default();
+            t.tessellate_shape(stroke_shape(square.clone(), true, Stroke::new(w, Color32::BLACK)), &mut mesh);
+            let far = mesh.vertices.iter().filter(|v| v.pos.x > 100.0 && v.pos.y < 0.0).map(|v| v.pos.distance(pos2(100.0, 0.0))).fold(0.0, f32::max);
+            assert!(far <= w.max(1.0) / 2.0 + 0.5 + 0.2 + 0.01, "{w} wide: {far} from the corner");
+        }
     }
 
     /// A sliver's fill stays on the sliver: egui's anti-aliased fill would
