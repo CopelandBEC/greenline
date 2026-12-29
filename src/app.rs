@@ -9692,6 +9692,7 @@ impl App {
         // Markups over all the sheets, so one running off its page (a note too
         // long for where it is) still shows past the edge rather than being cut off.
         let pp = painter.with_clip_rect(self.canvas);
+        let mut drawn = 0;
         for &i in &vis {
             // The part of the page on screen (page points), with room for strokes
             // drawn wider than their width when zoomed far out: markups wholly
@@ -9711,6 +9712,8 @@ impl App {
                 if !g.bounds.intersects(shown) {
                     continue;
                 }
+                drawn += 1;
+                let pp = batch(&pp, drawn);
                 if a.style.flat {
                     paint_prims(&on_sheet, self.page_to_screen(i, Pos2::ZERO), self.zoom, &g.prims, k, 1.0, &self.textures);
                     continue;
@@ -11648,8 +11651,9 @@ impl App {
         let clip = painter.with_clip_rect(r);
         // Flattened ones first, as on the canvas and in exports: they're part of the sheet.
         let on_page = self.annots.iter().filter(|a| a.page == i);
-        for a in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)) {
+        for (n, a) in on_page.clone().filter(|a| a.style.flat).chain(on_page.filter(|a| !a.style.flat)).enumerate() {
             let g = a.geom();
+            let clip = batch(&clip, n);
             // In a thumbnail markups show where they are, not what they say.
             if !speck(&clip, r.min, z, a, &g, 6.0) {
                 paint_prims(&clip, r.min, z, &g.prims, k, 1.0, &self.textures);
@@ -13550,6 +13554,22 @@ fn arc_steps(turn: f32, width: f32) -> usize {
     let step = 2.0 * (1.0 / (1.0 + TOLERANCE / r)).acos();
     let most = (turn / 12.0_f32.to_radians()).ceil().max(2.0);
     (turn / step).ceil().clamp(2.0, most) as usize
+}
+
+/// `painter`, its clip a hair smaller for every other run of `BATCH` markups
+/// (the `n`th being drawn). egui puts everything drawn in a row under one clip
+/// and texture into one mesh; with a thousand markups or more in view that
+/// mesh runs to hundreds of thousands of vertices, and growing it (copying, and
+/// fresh memory each frame) took longer than tessellating it: in runs of about
+/// a thousand shapes, about a third as long. The clip still rounds to the same
+/// pixels, so nothing shows; it only starts a new mesh (another draw call).
+fn batch(painter: &Painter, n: usize) -> Painter {
+    const BATCH: usize = 64;
+    if (n / BATCH) % 2 == 0 {
+        return painter.clone();
+    }
+    let c = painter.clip_rect();
+    painter.with_clip_rect(Rect::from_min_max(c.min, c.max - vec2(0.0, 1e-3)))
 }
 
 /// Paints prims for a page whose top-left is at `origin` on screen, drawn at
