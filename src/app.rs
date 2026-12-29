@@ -13562,9 +13562,10 @@ fn arc_steps(turn: f32, width: f32) -> usize {
 /// mesh runs to hundreds of thousands of vertices, and growing it (copying, and
 /// fresh memory each frame) cost more than tessellating it (a frame's
 /// tessellation took 22–35% less once split). The renderer rounds the clip to
-/// whole pixels, and layout puts edges on whole or half pixels, which a
-/// thousandth more rounds the same way (a thousandth less would drop a row at
-/// a half pixel, as at 150% scaling); so it only starts a new mesh (another draw call).
+/// whole pixels: a thousandth of a point more moves an edge's rounding only if
+/// it lies just below a half pixel, and then adds at most a row (a thousandth
+/// less would drop a row wherever an edge lies on a half pixel, as often at 150%
+/// scaling). So it only starts a new mesh (another draw call).
 fn batch(painter: &Painter, n: usize) -> Painter {
     const BATCH: usize = 64;
     let mut p = painter.clone();
@@ -18429,19 +18430,20 @@ mod tests {
     }
 
     /// Many markups in view are tessellated into several meshes (`batch`), not
-    /// one huge one, and still in the order drawn.
+    /// one huge one.
     #[test]
     fn many_markups_draw_in_several_meshes() {
         let mut app = busy_app_with(400);
         let ctx = egui::Context::default();
         install_fonts(&ctx);
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 app.canvas = ui.max_rect();
                 app.paint(ui);
             });
         });
+        out.textures_delta.clear();
         let meshes = ctx.tessellate(out.shapes, 1.0).into_iter().filter(|p| matches!(p.primitive, egui::epaint::Primitive::Mesh(_))).count();
         assert!(meshes >= 400 / 64, "{meshes} meshes");
         assert_eq!(batch(&ctx.layer_painter(egui::LayerId::background()), 0).clip_rect(), ctx.layer_painter(egui::LayerId::background()).clip_rect());
