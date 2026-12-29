@@ -2367,7 +2367,19 @@ impl App {
             }
             Pick::ShareTools => {
                 if let Some(path) = paths.into_iter().next() {
-                    let path = if path.extension().is_none() { path.with_extension("json") } else { path };
+                    // Named .json, or the team folder won't read it; a name the dialog didn't ask about isn't written over.
+                    let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    let path = if json {
+                        path
+                    } else {
+                        let mut name = path.into_os_string();
+                        name.push(".json");
+                        PathBuf::from(name)
+                    };
+                    if !json && path.exists() {
+                        self.toast(format!("{} is there already: choose another name", path.display()));
+                        return;
+                    }
                     match crate::chest::write_set(&path, &self.chest.tools) {
                         Ok(missing) => {
                             let n = self.chest.tools.len();

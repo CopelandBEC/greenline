@@ -141,8 +141,11 @@ pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<usize> {
     }
     let set = Chest { tools: tools.to_vec(), images, ..Chest::default() };
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&set)?)?;
-    std::fs::rename(&tmp, path)?;
+    let written = std::fs::write(&tmp, serde_json::to_vec_pretty(&set)?).and_then(|_| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(missing)
 }
 
@@ -158,6 +161,36 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     s.chunks(2).map(|c| std::str::from_utf8(c).ok().and_then(|c| u8::from_str_radix(c, 16).ok())).collect()
 }
 
+/// The largest team set file read, and the most markups in one of its tools.
+const MAX_SET_BYTES: u64 = 64 << 20;
+const MAX_MARKUPS: usize = 2000;
+/// The farthest any coordinate or length in a team tool may reach (points: a sheet is a few thousand).
+const MAX_COORD: f64 = 20_000.0;
+/// The largest side of a picture a team set may carry.
+const MAX_PICTURE_SIDE: u32 = 6000;
+
+/// Whether a tool from someone else's file is safe to draw: every number in
+/// it finite and within reach, line widths and text sizes not vanishingly
+/// small, and not too many markups.
+pub fn sane(t: &Saved) -> bool {
+    fn within(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Number(n) => n.as_f64().is_some_and(|x| x.is_finite() && x.abs() <= MAX_COORD),
+            serde_json::Value::Array(a) => a.iter().all(within),
+            serde_json::Value::Object(o) => o.values().all(within),
+            _ => true,
+        }
+    }
+    let small = |a: &Annot| {
+        a.width < 0.0
+            || match &a.kind {
+                Kind::Callout { size, .. } | Kind::Text { size, .. } | Kind::Measure { size, .. } => *size < 1.0,
+                _ => false,
+            }
+    };
+    !t.markups.is_empty() && t.markups.len() <= MAX_MARKUPS && !t.markups.iter().any(small) && serde_json::to_value(&t.markups).is_ok_and(|v| within(&v))
+}
+
 /// A tool set from the team folder: listed by its file's name, read only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeamSet {
@@ -171,21 +204,66 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut sets = Vec::new();
     let mut problems = Vec::new();
     for f in files {
+        // A plain file of a sensible size (not a pipe, nor something huge left there).
+        match std::fs::metadata(f) {
+            Ok(m) if m.is_file() && m.len() <= MAX_SET_BYTES => {}
+            Ok(_) => {
+                problems.push(format!("{}: not a tool set (too large, or not a file)", f.display()));
+                continue;
+            }
+            Err(e) => {
+                problems.push(format!("{}: {e}", f.display()));
+                continue;
+            }
+        }
         let c = Chest::load_from(f);
         if let Some(why) = &c.unread {
             problems.push(why.clone());
         }
         for (name, data) in &c.images {
-            let kept = unhex(data).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| crate::stamps::keep(name, &b));
+            // Already in the store under that name (it's named by its contents): nothing to do.
+            if crate::stamps::path(name).is_some_and(|p| p.exists()) {
+                continue;
+            }
+            let kept = unhex(data).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| {
+                let (w, h) = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format()?.into_dimensions()?;
+                if w.max(h) > MAX_PICTURE_SIDE {
+                    anyhow::bail!("{w}×{h} pixels is too large");
+                }
+                crate::stamps::keep(name, &b)
+            });
             if let Err(e) = kept {
                 problems.push(format!("{}: picture {name}: {e}", f.display()));
             }
         }
-        if !c.tools.is_empty() {
+        // As one's own are saved: no erased areas, nothing flattened or locked, only subject and comment.
+        let mut tools = Vec::new();
+        for t in &c.tools {
+            let t = make(&t.name, &t.markups);
+            if sane(&t) {
+                tools.push(t);
+            } else {
+                problems.push(format!("{}: tool \"{}\" left out (empty, or out of reach)", f.display(), t.name));
+            }
+        }
+        if !tools.is_empty() {
             let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            sets.push(TeamSet { name, tools: c.tools });
+            sets.push((f.clone(), TeamSet { name, tools }));
         }
     }
+    // Two sets of one name (in different folders): each with its folder's.
+    let names: Vec<String> = sets.iter().map(|(_, s)| s.name.to_lowercase()).collect();
+    let sets = sets
+        .into_iter()
+        .map(|(f, mut s)| {
+            if names.iter().filter(|n| **n == s.name.to_lowercase()).count() > 1 {
+                if let Some(dir) = f.parent().and_then(|d| d.file_name()) {
+                    s.name = format!("{}/{}", dir.to_string_lossy(), s.name);
+                }
+            }
+            s
+        })
+        .collect();
     (sets, problems)
 }
 
@@ -380,8 +458,33 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
         v["images"] = serde_json::json!({"00000000deadbeef.png": "00ff"});
         std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
-        let (sets, problems) = team_sets(&[set]);
+        let (sets, problems) = team_sets(&[set.clone()]);
         assert_eq!((sets.len(), problems.len()), (1, 1));
+        // Out of reach: left out, and said.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
+        v["images"] = serde_json::json!({});
+        v["tools"][1]["markups"][0]["kind"]["Rect"]["rect"]["max"]["x"] = serde_json::json!(1e30);
+        std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert_eq!(sets[0].tools.len(), 1);
+        assert!(problems[0].contains("\"Box\" left out"), "{problems:?}");
+        // Hand-made with an erased area: placed without it.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
+        v["tools"][1]["markups"][0]["kind"]["Rect"]["rect"]["max"]["x"] = serde_json::json!(20.0);
+        v["tools"][1]["markups"][0]["style"] = serde_json::json!({"erase": true});
+        v["tools"][0]["markups"][0]["style"] = serde_json::json!({"flat": true});
+        std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
+        let (sets, _) = team_sets(&[set.clone()]);
+        assert_eq!(sets[0].tools.len(), 1);
+        assert!(!sets[0].tools[0].markups[0].style.flat);
+        // Same name in two folders: told apart by folder.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::copy(&set, dir.join("sub").join("Envelope.json")).unwrap();
+        let (sets, _) = team_sets(&[set.clone(), dir.join("sub").join("Envelope.json")]);
+        assert_eq!(sets[1].name, "sub/Envelope");
+        // A folder named like a set isn't read.
+        let (sets, problems) = team_sets(&[dir.join("sub")]);
+        assert!(sets.is_empty() && problems.len() == 1);
         assert!(!matches("Typical sealant note", "seal flash"));
         let _ = std::fs::remove_dir_all(&dir);
     }
