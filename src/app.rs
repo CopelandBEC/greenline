@@ -63,7 +63,6 @@ enum Since {
 }
 
 /// The team folder as read in the background (`App::reload_team`).
-#[derive(Default)]
 struct TeamLoad {
     stamps: Vec<stamps::Entry>,
     problems: Vec<String>,
@@ -2398,11 +2397,27 @@ impl App {
             }
             Pick::SharePanel => {
                 if let Some(path) = paths.into_iter().next() {
+                    // Named .json, or the team folder won't read it; a name the dialog didn't ask about isn't written over.
+                    let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    let path = if json {
+                        path
+                    } else {
+                        let mut name = path.into_os_string();
+                        name.push(".json");
+                        PathBuf::from(name)
+                    };
+                    if !json && path.exists() {
+                        self.toast(format!("{} is there already: choose another name", path.display()));
+                        return;
+                    }
                     let (buttons, lines) = self.panel_bar();
                     let panel = crate::quickbar::Panel { buttons, lines };
                     let written = serde_json::to_vec_pretty(&panel).map_err(|e| e.to_string()).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string()));
                     match written {
-                        Ok(()) => self.toast(format!("Saved the tool panel as {}: put it in the team folder as {} for everyone", path.display(), crate::team::PANEL)),
+                        Ok(()) => {
+                            self.toast(format!("Saved the tool panel as {}: put it in the team folder as {} for everyone", path.display(), crate::team::PANEL));
+                            self.reload_team();
+                        }
                         Err(e) => self.toast(format!("Couldn't save the tool panel: {e}")),
                     }
                 }
@@ -2652,9 +2667,12 @@ impl App {
             }
             None => None,
         };
-        let t = TeamLoad { problems, ..TeamLoad::default() };
-        if let Some(p) = t.problems.first() {
-            let more = t.problems.len() - 1;
+        // Followed: the copy kept for when the team folder can't be read is its latest.
+        if self.prefs.toolbar_team && self.team_panel.is_some() {
+            self.use_team_panel();
+        }
+        if let Some(p) = problems.first() {
+            let more = problems.len() - 1;
             self.toast(format!("Couldn't read from the team folder: {p}{}", if more > 0 { format!(" (and {more} more)") } else { String::new() }));
         }
     }
@@ -18466,9 +18484,14 @@ mod tests {
         // The team changes it: followed.
         app.team_panel = Some(Panel { buttons: vec![Action::Pen], lines: None });
         assert_eq!(app.panel_bar().0, vec![Action::Pen]);
-        // The team folder gone: the copy taken stays.
+        // The team folder gone: the copy taken stays, as last read.
+        let v2 = Panel { buttons: vec![Action::Rect, Action::Cloud], lines: None };
+        let (tx, rx) = mpsc::channel();
+        tx.send(TeamLoad { stamps: vec![], problems: vec![], words: vec![], summary: String::new(), templates: None, staff: vec![], tools: vec![], panel: Some(Ok(v2.clone())) }).unwrap();
+        app.team_rx = Some(rx);
+        app.poll_team();
         app.team_panel = None;
-        assert_eq!(app.panel_bar().0, team.buttons);
+        assert_eq!(app.panel_bar().0, v2.buttons);
         // Changed by hand: one's own from then on.
         app.team_panel = Some(team.clone());
         app.set_panel(vec![Action::Pen, Action::Rect], Some(vec![Action::Rect]));

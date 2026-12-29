@@ -374,7 +374,16 @@ pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Action>, D:
 
 /// `lenient`, for a list that may be left out (`None`: lines where the kind of button changes).
 pub fn lenient_some<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Action>>, D::Error> {
-    lenient(d).map(Some)
+    let v: Option<Vec<serde_json::Value>> = Deserialize::deserialize(d)?;
+    Ok(v.map(|v| {
+        let mut out = Vec::new();
+        for a in v.into_iter().filter_map(|x| serde_json::from_value::<Action>(x).ok()) {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out
+    }))
 }
 
 /// A tool panel as a team shares it (`panel.json` in the team folder) and
