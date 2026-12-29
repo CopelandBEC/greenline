@@ -2846,7 +2846,7 @@ impl App {
         let w = 270.0;
         let x = if around.max.x + 12.0 + w <= screen.max.x { around.max.x + 12.0 } else { (around.min.x - 12.0 - w).max(screen.min.x + 4.0) };
         let y = around.min.y.clamp(screen.min.y + 40.0, (screen.max.y - 240.0).max(screen.min.y + 40.0));
-        egui::Area::new(egui::Id::new("greenline-properties"))
+        egui::Area::new(egui::Id::unique("greenline-properties"))
             .fixed_pos(pos2(x, y))
             .order(egui::Order::Foreground)
             .constrain(true)
@@ -3423,7 +3423,7 @@ impl App {
                     self.pointer_at = None;
                     self.wheel_turn = None;
                 }
-                egui::Event::MouseWheel { delta, modifiers, phase, unit } => {
+                egui::Event::MouseWheel { delta, modifiers, phase, unit, .. } => {
                     // A touchpad gesture's start and end, wherever the pointer is (egui keeps a
                     // gesture's starting keys throughout: it starts clean, its keys kept here).
                     if zooms {
@@ -3487,7 +3487,7 @@ impl App {
             }
         }
         for k in ends.into_iter().rev() {
-            raw.events.insert(k, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::ZERO, modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::End });
+            raw.events.insert(k, egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::ZERO, modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::End, source: egui::MouseWheelSource::Unknown });
         }
     }
 
@@ -3854,7 +3854,7 @@ impl App {
             return;
         }
         let mut close = false;
-        egui::Area::new(egui::Id::new("greenline-find"))
+        egui::Area::new(egui::Id::unique("greenline-find"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos2(self.canvas.max.x - 360.0, self.canvas.min.y + 8.0))
             .show(ctx, |ui| {
@@ -4182,7 +4182,7 @@ impl App {
                 self.drop_tab_on_pane(i, other_rect.contains(at));
             }
         }
-        let pane_id = |left: bool| egui::Id::new(("greenline-pane", left));
+        let pane_id = |left: bool| egui::Id::unique(("greenline-pane", left));
         // Where each pane takes the pointer: not on the divider's grip between them.
         let grip = |r: Rect| if right.is_none() { r } else if r.max.x <= mid { r.with_max_x(mid - SPLIT_GRIP) } else { r.with_min_x(mid + SPLIT_GRIP) };
         // A press in the other pane makes it the active one. Scrolling or zooming over it
@@ -4261,7 +4261,7 @@ impl App {
     /// double-clicked, they're even again.
     fn split_divider(&mut self, ui: &mut Ui, full: Rect, mid: f32) {
         let grip = Rect::from_x_y_ranges(mid - SPLIT_GRIP..=mid + SPLIT_GRIP, full.y_range());
-        let r = ui.interact(grip, egui::Id::new("greenline-split-divider"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Drag to give one side more room · double-click to split evenly");
+        let r = ui.interact(grip, egui::Id::unique("greenline-split-divider"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Drag to give one side more room · double-click to split evenly");
         if r.double_clicked() {
             self.split = 0.5;
         } else if r.dragged() {
@@ -4289,7 +4289,7 @@ impl App {
             p.text(pos2(x0, bar.center().y), Align2::LEFT_CENTER, name, font.clone(), if active { accent } else { weak });
         }
         // Right-click: whether the two sides scroll together.
-        let menu = ui.interact(bar, egui::Id::new("greenline-split-bar"), Sense::click());
+        let menu = ui.interact(bar, egui::Id::unique("greenline-split-bar"), Sense::click());
         let hint = format!("Right-click: scroll the two sides together (now: {})", self.prefs.split_sync.name());
         menu.on_hover_text(hint).context_menu(|ui| self.sync_menu(ui));
         let b = Rect::from_center_size(pos2(mid, bar.center().y), vec2(36.0, 20.0));
@@ -4722,7 +4722,7 @@ impl App {
         // Some(true): keep it; Some(false): as it was. And whether to go on to the next.
         let mut done: Option<bool> = None;
         let mut next = false;
-        let area = egui::Area::new(egui::Id::new("greenline-field"))
+        let area = egui::Area::new(egui::Id::unique("greenline-field"))
             .fixed_pos(r.left_top())
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -4732,7 +4732,7 @@ impl App {
                     ui.set_max_width(w.max(160.0));
                     let edit = |ui: &mut Ui, text: &mut String, max_len: Option<usize>, password: bool, multiline: bool| {
                         let te = if multiline { egui::TextEdit::multiline(text).desired_rows(((r.height() / 18.0) as usize).clamp(2, 8)) } else { egui::TextEdit::singleline(text) };
-                        te.id(egui::Id::new(("greenline-field", at)))
+                        te.id(egui::Id::unique(("greenline-field", at)))
                             .desired_width(w)
                             .password(password)
                             .char_limit(max_len.unwrap_or(usize::MAX))
@@ -6104,7 +6104,7 @@ impl App {
         if resp.secondary_clicked() {
             // Where the menu opened, for pasting there.
             if let Some(p) = resp.interact_pointer_pos() {
-                resp.ctx.memory_mut(|m| m.data.insert_temp(egui::Id::new("greenline-menu-at"), p));
+                resp.ctx.memory_mut(|m| m.data.insert_temp(egui::Id::unique("greenline-menu-at"), p));
             }
         }
         if resp.secondary_clicked() && self.tool == Tool::Select && self.editing.is_none() {
@@ -6123,7 +6123,7 @@ impl App {
                     ui.close();
                     return;
                 }
-                let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::new("greenline-menu-at")));
+                let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::unique("greenline-menu-at")));
                 if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Markups copied (here, or in another tab), or text from another program as a note").clicked() {
                     self.paste_req = Some((false, at));
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -7900,13 +7900,13 @@ impl App {
         let fs = (size * self.zoom).max(9.0);
         let at = self.page_to_screen(a.page, mid);
         let w = (fs * 8.0).max(90.0);
-        let out = egui::Area::new(egui::Id::new("greenline-dim-edit"))
+        let out = egui::Area::new(egui::Id::unique("greenline-dim-edit"))
             .fixed_pos(at - vec2(w / 2.0, fs * 0.9))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(2)).show(ui, |ui| {
                     egui::TextEdit::singleline(&mut text)
-                        .id(egui::Id::new(("greenline-dim-edit", id)))
+                        .id(egui::Id::unique(("greenline-dim-edit", id)))
                         .hint_text("e.g. 12'-6\"")
                         .desired_width(w)
                         .font(FontId::new(fs.min(28.0), helv()))
@@ -9255,7 +9255,7 @@ impl App {
             let [x, y] = *self.prefs.tool_float.get_or_insert([window.min.x + 60.0, window.min.y + 110.0]);
             let width = if self.prefs.tool_names { 150.0 } else { 34.0 };
             egui::Window::new("Tools")
-                .id(egui::Id::new("greenline-tool-panel"))
+                .id(egui::Id::unique("greenline-tool-panel"))
                 .title_bar(false)
                 .resizable(false)
                 .fixed_pos(pos2(x, y))
@@ -9273,7 +9273,7 @@ impl App {
         }
         let Some(p) = ctx.input(|i| i.pointer.interact_pos()) else { return };
         let target = crate::quickbar::dock_at(window, p, DOCK_REACH);
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("greenline-dock-targets")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("greenline-dock-targets")));
         let accent = crate::theme::accent(&ctx.global_style().visuals);
         let thick = 46.0;
         for d in [Dock::Left, Dock::Right, Dock::Top, Dock::Bottom] {
@@ -9496,7 +9496,7 @@ impl App {
             })
             .collect();
         let Some(pal) = self.palette.as_mut() else { return };
-        let shown = egui::Area::new(egui::Id::new("greenline-palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+        let shown = egui::Area::new(egui::Id::unique("greenline-palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(460.0);
                 let edit = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("Find a command: a tool, an action, a panel…").desired_width(f32::INFINITY));
@@ -10020,7 +10020,7 @@ impl App {
             job.halign = halign;
             ui.painter().layout_job(job)
         };
-        let out = egui::Area::new(egui::Id::new("greenline-edit"))
+        let out = egui::Area::new(egui::Id::unique("greenline-edit"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -10028,13 +10028,15 @@ impl App {
                 let w = width.max(20.0);
                 ui.set_min_width(w);
                 ui.set_max_width(w);
+                // A line of the note's text high, not a button's (egui 0.37's floor for text boxes).
+                ui.spacing_mut().interact_size.y = 0.0;
                 egui::TextEdit::multiline(&mut text)
-                    .id(egui::Id::new(("greenline-edit", self.generation, id)))
+                    .id(egui::Id::unique(("greenline-edit", self.generation, id)))
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::ZERO)
                     .desired_width(width.max(20.0))
                     .desired_rows(1)
-                    .horizontal_align(halign)
+                    .align(Align2([halign, egui::Align::Min]))
                     // Its row height sizes the editor and the caret, even with a layouter
                     // (which still picks each word's face; the styled faces share this height).
                     .font(FontId::new(fs, helv()))
@@ -10092,7 +10094,7 @@ impl App {
             });
             // Typing goes on after the word put in.
             if let Some(at) = replaced_to {
-                let tid = egui::Id::new(("greenline-edit", self.generation, id));
+                let tid = egui::Id::unique(("greenline-edit", self.generation, id));
                 if let Some(mut st) = egui::TextEdit::load_state(ctx, tid) {
                     st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
                     st.store(ctx, tid);
@@ -10760,7 +10762,7 @@ impl App {
 
     fn goto_overlay(&self, ctx: &egui::Context) {
         let Some(s) = &self.goto else { return };
-        egui::Area::new(egui::Id::new("greenline-goto"))
+        egui::Area::new(egui::Id::unique("greenline-goto"))
             .order(egui::Order::Foreground)
             .anchor(Align2::CENTER_TOP, vec2(0.0, 70.0))
             .show(ctx, |ui| {
@@ -11565,7 +11567,7 @@ impl App {
                 }
             }
             let label = if d.pages.len() == 1 { format!("Page {}", d.pages[0] + 1) } else { format!("{} pages", d.pages.len()) };
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("greenline-page-drag")));
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("greenline-page-drag")));
             let galley = painter.layout_no_wrap(label, FontId::proportional(13.0), Color32::WHITE);
             let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(14.0, 8.0));
             painter.rect_filled(r, 4.0, accent);
@@ -12066,7 +12068,7 @@ impl App {
         let name_rect = Rect::from_min_max(pos2(slot.max.x + 8.0, rect.min.y + 4.0), pos2(rect.max.x - 4.0, rect.max.y - 4.0));
         if let Some((i, (_, buf))) = i.zip(self.renaming_tool.as_mut()).filter(|(i, (r, _))| r == i) {
             let len = buf.chars().count();
-            let edit_id = ui.id().with(("tool-name", i));
+            let edit_id = ui.scope_id().with(("tool-name", i));
             let edit = ui.put(Rect::from_center_size(name_rect.center(), vec2(name_rect.width(), 20.0)), egui::TextEdit::singleline(buf).id(edit_id));
             // Enter or Esc ends the name here, and does nothing else (open the selected note, say).
             let enter = edit.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
@@ -12190,7 +12192,7 @@ impl App {
         };
         let mut open = true;
         let mut set = t.count.clone();
-        egui::Window::new(format!("Count: {}", t.name)).id(egui::Id::new("greenline-count")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+        egui::Window::new(format!("Count: {}", t.name)).id(egui::Id::unique("greenline-count")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             let mut on = set.is_some();
             if ui.checkbox(&mut on, "Count what it places").on_hover_text("Each placing a numbered mark; the status bar shows how many").changed() {
                 set = on.then(annot::CountSet::default);
@@ -12607,7 +12609,7 @@ impl App {
         let ok = n.ok;
         let mut close = false;
         let mut open = None;
-        let area = egui::Area::new(egui::Id::new("greenline-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -40.0)).show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::unique("greenline-notice")).order(egui::Order::Foreground).anchor(Align2::RIGHT_BOTTOM, vec2(-14.0, -40.0)).show(ctx, |ui| {
             let color = if ok { crate::theme::accent(ui.visuals()) } else { Color32::from_rgb(200, 60, 45) };
             egui::Frame::popup(ui.style()).stroke(Stroke::new(1.5, color)).inner_margin(12.0).show(ui, |ui| {
                 ui.set_max_width(420.0);
@@ -14287,7 +14289,7 @@ mod tests {
         frame(&mut app, vec![]);
         // The prefix box: focused by a click on it, then typed in.
         assert!(ctx.memory(|m| m.focused()).is_none());
-        let win = ctx.memory(|m| m.area_rect(egui::Id::new("greenline-count"))).expect("the window shows");
+        let win = ctx.memory(|m| m.area_rect(egui::Id::unique("greenline-count"))).expect("the window shows");
         // Click where the prefix box sits: the row after the two checkboxes.
         let mut at = None;
         for y in (win.min.y as i32..win.max.y as i32).step_by(2) {
@@ -14627,7 +14629,7 @@ mod tests {
                 let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
                 ctx.run_ui(input, |ui| app.info_popover(ui.ctx())).textures_delta.clear();
             }
-            let r = ctx.memory(|m| m.area_rect(egui::Id::new("greenline-properties"))).expect("shown");
+            let r = ctx.memory(|m| m.area_rect(egui::Id::unique("greenline-properties"))).expect("shown");
             assert!(r.max.y <= screen.max.y + 0.5 && r.min.y >= screen.min.y, "{r:?}");
             assert!(r.height() > 400.0, "grown to the thread: {r:?}");
         }
@@ -16296,7 +16298,7 @@ mod tests {
         // A notch of the wheel at `at` with `held` down, then `after` held while it eases out over the drawing.
         let turn = |app: &mut App, frame: &mut Frame, at: Pos2, held: egui::Modifiers, after: egui::Modifiers| {
             let before = (app.zoom, app.offset);
-            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: held, phase: egui::TouchPhase::Move };
+            let wheel = egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: held, phase: egui::TouchPhase::Move };
             frame(app, vec![egui::Event::PointerMoved(at), wheel], held);
             for _ in 0..40 {
                 frame(app, vec![egui::Event::PointerMoved(pos2(700.0, 400.0))], after);
@@ -16340,7 +16342,7 @@ mod tests {
         // upright first, then sideways, a zoom that the sideways part doesn't add to.
         let swipe_with = |app: &mut App, frame: &mut Frame, parts: [Vec2; 2], keys: [egui::Modifiers; 3]| {
             let z = app.zoom;
-            let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
+            let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
             frame(app, vec![egui::Event::PointerMoved(on), ev(Vec2::ZERO, egui::TouchPhase::Start, keys[0]), ev(parts[0], egui::TouchPhase::Move, keys[1]), ev(parts[1], egui::TouchPhase::Move, keys[2])], keys[2]);
             for _ in 0..5 {
                 frame(app, vec![], keys[2]);
@@ -16355,7 +16357,7 @@ mod tests {
             assert_eq!(swipe_with(&mut app, &mut frame, down, keys), 1.0, "{keys:?}");
         }
         // A gesture whose End came after the pointer left: a Ctrl+wheel notch later still scrolls.
-        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
+        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
         frame(&mut app, vec![ev(Vec2::ZERO, egui::TouchPhase::Start, none), ev(vec2(0.0, -40.0), egui::TouchPhase::Move, none), egui::Event::PointerGone, ev(Vec2::ZERO, egui::TouchPhase::End, none)], none);
         for _ in 0..30 {
             frame(&mut app, vec![], none);
@@ -16374,19 +16376,19 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(350));
         app.toggle_overview();
         let mut input = egui::RawInput {
-            events: vec![egui::Event::PointerMoved(on), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: none, phase: egui::TouchPhase::Move }],
+            events: vec![egui::Event::PointerMoved(on), egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: none, phase: egui::TouchPhase::Move }],
             ..Default::default()
         };
         assert!(!app.pane_rects.is_empty());
         app.new_frame();
         app.adjust_wheel(&ctx, &mut input);
         assert!(matches!(input.events[1], egui::Event::MouseWheel { modifiers, .. } if modifiers == none), "left as it is");
-        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
+        let ev = |d: Vec2, phase, modifiers| egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: d, modifiers, phase };
         let mut input = egui::RawInput { events: vec![ev(Vec2::ZERO, egui::TouchPhase::Start, ctrl), ev(vec2(0.0, -40.0), egui::TouchPhase::Move, ctrl)], ..Default::default() };
         app.adjust_wheel(&ctx, &mut input);
         assert!(matches!(input.events[1], egui::Event::MouseWheel { modifiers, .. } if modifiers.command), "Ctrl+swipe still sizes the overview's pages");
         // A wheel's notch after that gesture (its End lost): egui is told it ended first.
-        let mut input = egui::RawInput { events: vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: ctrl, phase: egui::TouchPhase::Move }], ..Default::default() };
+        let mut input = egui::RawInput { events: vec![egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), modifiers: ctrl, phase: egui::TouchPhase::Move }], ..Default::default() };
         app.adjust_wheel(&ctx, &mut input);
         assert!(matches!(input.events[0], egui::Event::MouseWheel { phase: egui::TouchPhase::End, .. }) && input.events.len() == 2);
         app.toggle_overview();
@@ -16429,7 +16431,7 @@ mod tests {
             .clear();
         };
         let at = |x: f32, y: f32| egui::Event::PointerMoved(pos2(x, y));
-        let wheel = |p: Pos2| vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move }];
+        let wheel = |p: Pos2| vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move }];
         let other_offset = |app: &mut App| app.with_other(|o| o.offset).unwrap();
         frame(&mut app, vec![at(900.0, 400.0)]);
         frame(&mut app, vec![]);
@@ -18200,7 +18202,7 @@ mod tests {
             }
             let fs = (12.0 * zoom * app.text_k.unwrap_or((1.0, 0.8)).0).max(6.0);
             let row = ctx.fonts_mut(|f| f.row_height(&FontId::new(fs, helv())));
-            let r = ctx.read_response(egui::Id::new(("greenline-edit", generation, id))).expect("the editor").rect;
+            let r = ctx.read_response(egui::Id::unique(("greenline-edit", generation, id))).expect("the editor").rect;
             assert!((r.height() - row).abs() < 1.0, "at {zoom}x: {} high for a {row} line", r.height());
         }
     }

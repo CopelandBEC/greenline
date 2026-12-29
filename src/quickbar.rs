@@ -610,7 +610,7 @@ mod tests {
     #[test]
     fn every_icon_is_in_a_bundled_font() {
         use skrifa::MetadataProvider;
-        let mut faces: Vec<Vec<u8>> = egui::FontDefinitions::default().font_data.values().map(|d| d.font.to_vec()).collect();
+        let mut faces: Vec<Vec<u8>> = egui::FontDefinitions::default().font_data.values().map(|d| (*d.font).as_ref().to_vec()).collect();
         faces.push(include_bytes!("../assets/fonts/Montserrat-Regular.ttf").to_vec());
         let has = |c: char| faces.iter().any(|f| skrifa::FontRef::new(f).is_ok_and(|f| f.charmap().map(c).is_some()));
         let missing: Vec<(Action, char)> = Action::ALL.iter().flat_map(|a| a.icon().chars().filter(|c| !has(*c)).map(move |c| (*a, c))).collect();
