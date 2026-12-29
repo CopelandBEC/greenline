@@ -12468,8 +12468,14 @@ impl App {
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut last_page = None;
+            // Rows out of sight in a run take their room in one step, not one each.
+            let gap = ui.spacing().item_spacing.y;
+            let mut skipped = 0.0;
             for (id, page, color, kind, text, details) in &items {
                 if by_page && last_page != Some(*page) {
+                    if skipped > 0.0 {
+                        ui.add_space(std::mem::take(&mut skipped));
+                    }
                     last_page = Some(*page);
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(format!("Page {}", page + 1)).strong());
@@ -12481,11 +12487,14 @@ impl App {
                 // out, without laying out its text again.
                 let key = (sidecar::fnv(note.as_bytes()) ^ sidecar::fnv(details.as_bytes()).rotate_left(1) ^ width.to_bits() as u64, *kind);
                 if let Some(&(k, h)) = heights.get(id) {
-                    let probe = Rect::from_min_size(ui.cursor().min, vec2(width, h));
+                    let probe = Rect::from_min_size(ui.cursor().min + vec2(0.0, skipped), vec2(width, h));
                     if k == key && !ui.is_rect_visible(probe) {
-                        ui.allocate_exact_size(vec2(width, h), Sense::hover());
+                        skipped += h + gap;
                         continue;
                     }
+                }
+                if skipped > 0.0 {
+                    ui.add_space(std::mem::take(&mut skipped));
                 }
                 let (label, ink) = if note.is_empty() {
                     (kind.to_string(), ui.visuals().weak_text_color())
@@ -12532,6 +12541,9 @@ impl App {
                 if resp.clicked() {
                     clicked = Some(*id);
                 }
+            }
+            if skipped > 0.0 {
+                ui.add_space(skipped);
             }
             if items.is_empty() {
                 ui.weak(if self.annots.is_empty() { "No markups yet." } else { "No markups match the filter." });
