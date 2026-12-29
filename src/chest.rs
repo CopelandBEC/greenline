@@ -458,7 +458,11 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut refused: BTreeSet<String> = BTreeSet::new();
     // Pictures counted already: one seal carried by many sets counts once.
     let mut counted: BTreeSet<String> = BTreeSet::new();
+    let mut spent = false;
     for f in files {
+        if spent {
+            break;
+        }
         // A plain file of a sensible size (not a pipe, nor something huge left there).
         match std::fs::metadata(f) {
             Ok(m) if m.is_file() && m.len() <= MAX_SET_BYTES => {}
@@ -471,7 +475,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
                 continue;
             }
         }
-        let raw: serde_json::Value = match std::fs::read(f).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+        let mut raw: serde_json::Value = match std::fs::read(f).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
             Ok(v) => v,
             Err(e) => {
                 problems.push(format!("{}: {e}", f.display()));
@@ -516,7 +520,10 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
         }
         // Each tool checked as written, then made again as one's own are saved
         // (no erased areas, nothing flattened or locked, only subject and comment), then checked as made.
-        let listed = raw.get("tools").and_then(|t| t.as_array()).cloned().unwrap_or_default();
+        let listed = match raw.get_mut("tools").map(serde_json::Value::take) {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
         if listed.len() > MAX_TOOLS {
             problems.push(format!("{}: only the first {MAX_TOOLS} tools are listed", f.display()));
         }
@@ -534,6 +541,7 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
             }
             if weighing > MAX_TEAM_WEIGHING || clipped >= MAX_TEAM_CLIPPING || triangled >= MAX_TEAM_TRIANGLING {
                 problems.push(format!("{}: the team's tools take too long to read; the rest are left out", f.display()));
+                spent = true;
                 break;
             }
             let weighed = read.filter(|_| estimate.is_some()).and_then(|t| {

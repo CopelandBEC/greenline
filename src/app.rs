@@ -12566,40 +12566,49 @@ fn triangulate(pts: &[Pos2]) -> Option<Vec<[usize; 3]>> {
 type Triangles = std::rc::Rc<Vec<[usize; 3]>>;
 
 /// `triangulate` remembered by outline, so a filled cloud or polygon isn't
-/// re-triangulated every frame (the triangles don't change with pan or zoom).
-/// Remembered by shape, wherever it sits (points within a hundredth of a
-/// point of it, measured from its first point, as moving a markup rounds its
-/// points a little differently), so moving one or placing a tool doesn't cut
-/// it into triangles again.
+/// re-triangulated every frame (the triangles don't change with pan or zoom):
+/// by its exact points, else by shape wherever it sits (points within a
+/// hundredth of a point of it, measured from its first point, as moving a
+/// markup rounds its points a little differently), so moving one or placing a
+/// tool doesn't cut it into triangles again.
 fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     use std::cell::RefCell;
-    type Shapes = HashMap<usize, Vec<(Vec<Pos2>, Option<Triangles>)>>;
-    thread_local! {
-        static CACHE: RefCell<Shapes> = RefCell::new(HashMap::new());
+    #[derive(Default)]
+    struct Cache {
+        exact: HashMap<u64, Option<Triangles>>,
+        // By point count and size (to a point), the outlines from their first point.
+        shapes: HashMap<(usize, i64, i64), Vec<(Vec<Pos2>, Option<Triangles>)>>,
+        kept: usize,
     }
-    const PER_COUNT: usize = 32;
-    let o = pts.first().copied().unwrap_or(Pos2::ZERO);
-    let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
+    thread_local! {
+        static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    }
+    let bytes: Vec<u8> = pts.iter().flat_map(|p| [p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()]).flatten().collect();
+    let key = sidecar::fnv(&bytes);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
+        if let Some(t) = c.exact.get(&key) {
+            return t.clone();
+        }
+        if c.exact.len() > 2000 || c.kept > 2000 {
+            *c = Cache::default();
+        }
+        let o = pts.first().copied().unwrap_or(Pos2::ZERO);
+        let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
+        let size = Rect::from_points(&rel).size();
+        let bucket = (rel.len(), size.x.round() as i64, size.y.round() as i64);
         let same = |a: &[Pos2]| a.iter().zip(&rel).all(|(a, b)| (a.x - b.x).abs() <= 0.01 && (a.y - b.y).abs() <= 0.01);
-        if c.values().map(Vec::len).sum::<usize>() > 2000 {
-            c.clear();
-        }
-        let shapes = c.entry(rel.len()).or_default();
-        let found = shapes.iter().position(|(a, _)| same(a));
-        if let Some(k) = found {
-            // Kept last, as the one most recently used.
-            let hit = shapes.remove(k);
-            let tris = hit.1.clone();
-            shapes.push(hit);
-            return tris;
-        }
-        let tris = triangulate(&rel).map(std::rc::Rc::new);
-        if shapes.len() >= PER_COUNT {
-            shapes.remove(0);
-        }
-        shapes.push((rel, tris.clone()));
+        let found = c.shapes.get(&bucket).and_then(|v| v.iter().find(|(a, _)| same(a)).map(|(_, t)| t.clone()));
+        let tris = match found {
+            Some(t) => t,
+            None => {
+                let t = triangulate(&rel).map(std::rc::Rc::new);
+                c.shapes.entry(bucket).or_default().push((rel, t.clone()));
+                c.kept += 1;
+                t
+            }
+        };
+        c.exact.insert(key, tris.clone());
         tris
     })
 }
@@ -16283,6 +16292,14 @@ mod tests {
         for d in [vec2(0.37, 811.13), vec2(1234.567, 0.01), vec2(-3.3, 77.7)] {
             let moved: Vec<Pos2> = pts.iter().map(|p| *p + d).collect();
             assert!(std::rc::Rc::ptr_eq(&tris, &cached_triangles(&moved).unwrap()), "moved by {d:?}");
+        }
+        // Many clouds of one point count, drawn frame after frame: each cut into triangles once.
+        let clouds: Vec<Vec<Pos2>> = (0..100).map(|j| annot::cloud_pts(Rect::from_min_size(pos2(j as f32, 0.0), vec2(500.0 + j as f32 * 0.5, 300.0)))).collect();
+        let first: Vec<Triangles> = clouds.iter().map(|p| cached_triangles(p).unwrap()).collect();
+        for (p, t) in clouds.iter().zip(&first) {
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(p).unwrap()));
+            let moved: Vec<Pos2> = p.iter().map(|q| *q + vec2(3.21, 0.7)).collect();
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&moved).unwrap()));
         }
     }
 
