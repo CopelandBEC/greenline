@@ -7634,12 +7634,13 @@ impl App {
                 }
             }
         }
-        // A length's points already clicked out, clear of the one it runs from (a
-        // double-click to finish there mustn't catch it). Outlines catch only their
-        // first point, closing them: another would touch the outline itself.
+        // A length's points already clicked out: the one it runs from (so a double-click
+        // lands where its first click caught), and earlier ones clear of it (so one
+        // beside it isn't caught finishing there). Outlines catch only their first
+        // point, closing them: another would touch the outline itself.
         if self.tool == Tool::Length {
             if let Some(&last) = building.last() {
-                for &q in building.iter().rev().skip(1).filter(|q| (**q - last).length() > 2.0 * tol) {
+                for &q in building.iter().filter(|q| **q == last || (**q - last).length() > 2.0 * tol) {
                     consider(q);
                 }
             }
@@ -15787,17 +15788,25 @@ mod tests {
         assert_eq!(app.snap(0, pos2(103.0, 98.0)), (pos2(103.0, 98.0), false));
         assert_eq!(app.snap(0, pos2(102.0, 200.0)), (pos2(102.0, 200.0), false));
         assert_eq!(app.snap(0, pos2(102.0, 297.0)), (pos2(100.0, 300.0), true));
-        // A length catches its own earlier points, not the one it runs from.
+        // A length catches its own points.
         app.click(pos2(300.0, 300.0), false, PLAIN);
         app.click(pos2(400.0, 300.0), false, PLAIN);
         assert_eq!(app.snap(0, pos2(303.0, 302.0)), (pos2(300.0, 300.0), true));
-        assert_eq!(app.snap(0, pos2(403.0, 302.0)), (pos2(403.0, 302.0), false));
+        assert_eq!(app.snap(0, pos2(403.0, 302.0)), (pos2(400.0, 300.0), true));
         // A double-click to finish beside the last point doesn't catch the one before.
         app.click(pos2(405.0, 302.0), false, PLAIN);
         app.click(pos2(405.0, 302.0), true, PLAIN);
         assert!(app.building.is_none());
         let pts = measures(&app).last().unwrap().0.clone();
         assert!(pts.iter().filter(|q| **q == pos2(400.0, 300.0)).count() <= 1, "{pts:?}");
+        // Nor does one finishing on an earlier point leave a spur past it.
+        for q in [pos2(100.0, 500.0), pos2(200.0, 500.0), pos2(200.0, 600.0)] {
+            app.click(q, false, PLAIN);
+        }
+        app.click(pos2(104.0, 503.0), false, PLAIN);
+        app.click(pos2(104.0, 503.0), true, PLAIN);
+        assert!(app.building.is_none(), "{:?}", app.building);
+        assert_eq!(measures(&app).last().unwrap().0, vec![pos2(100.0, 500.0), pos2(200.0, 500.0), pos2(200.0, 600.0), pos2(100.0, 500.0)]);
         // A flattened line under an erasure made after it is hidden there; one made after it isn't.
         app.annots.clear();
         app.page_segs.clear();
@@ -15811,7 +15820,7 @@ mod tests {
         flat(&mut app, 400.0);
         app.add_erase(0, vec![pos2(480.0, 380.0), pos2(520.0, 380.0), pos2(520.0, 420.0), pos2(480.0, 380.0 + 40.0)]);
         app.set_tool(Tool::Length);
-        assert_eq!(app.snap(0, pos2(502.0, 402.0)).1, false);
+        assert!(!app.snap(0, pos2(502.0, 402.0)).1);
         app.set_tool(Tool::Line);
         flat(&mut app, 401.0);
         app.set_tool(Tool::Length);
