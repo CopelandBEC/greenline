@@ -4,7 +4,7 @@
 //! A tool's markups keep where they sit from each other, as "Copy to pages" does.
 
 use crate::annot::{Annot, Kind};
-use egui::{Pos2, Rect, Vec2};
+use egui::{pos2, Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -232,7 +232,8 @@ const MAX_FILLED_OUTLINE: usize = 5000;
 /// tested, about a nanosecond each) in a tool, and in all the team's, kept or not.
 const MAX_CLIPPING: f64 = 50_000_000.0;
 const MAX_TEAM_CLIPPING: f64 = 500_000_000.0;
-/// Filled outlines' points squared (cutting one into triangles takes about that), in a tool and in all the team's.
+/// Work cutting filled and hatched outlines into triangles for the screen
+/// (`annot::triangulate_within`, done in `weigh`), in a tool and in all the team's.
 const MAX_FILL_WORK: f64 = 40_000_000.0;
 const MAX_TEAM_FILL_WORK: f64 = 200_000_000.0;
 /// Estimated work spent weighing a team folder's tools, kept or not, before the rest are left unread.
@@ -358,8 +359,8 @@ pub fn measured(t: &Saved) -> Option<f64> {
     weigh(t, MAX_CLIPPING).0.map(|(points, _)| points)
 }
 
-/// `measured`, with the work of cutting its fills into triangles (points
-/// squared), its hatches clipped within `clip` units of work (and at most
+/// `measured`, with the work of cutting its fills and hatch tints into
+/// triangles (within `MAX_FILL_WORK`), its hatches clipped within `clip` units of work (and at most
 /// `MAX_CLIPPING`); and the clipping work done, kept or not.
 pub fn weigh(t: &Saved, clip: f64) -> (Option<(f64, f64)>, f64) {
     let mut fills = 0.0;
@@ -373,17 +374,28 @@ pub fn weigh(t: &Saved, clip: f64) -> (Option<(f64, f64)>, f64) {
             return (None, clipped);
         }
         used += points_in(&prims);
-        // A fill is cut into triangles on screen, which takes about its points squared.
+        // A fill is cut into triangles on screen.
         // So is a hatch's outline, when zoomed out too far to see its lines (its tint).
-        let filled = |p: &crate::annot::Prim| match p {
-            crate::annot::Prim::Fill { pts, .. } => Some(pts.len()),
-            crate::annot::Prim::Segments { tint: Some((pts, _)), .. } => Some(pts.len()),
+        fn filled(p: &crate::annot::Prim) -> Option<&[Pos2]> {
+            match p {
+            crate::annot::Prim::Fill { pts, .. } => Some(&pts[..]),
+            crate::annot::Prim::Segments { tint: Some((pts, _)), .. } => Some(&pts[..]),
             _ => None,
-        };
-        let big_fill = prims.iter().filter_map(filled).any(|n| n > MAX_FILLED_OUTLINE);
-        fills += prims.iter().filter_map(filled).map(|n| (n as f64).powi(2)).sum::<f64>();
-        if more || big_fill || used > MAX_COST || fills > MAX_FILL_WORK {
+            }
+        }
+        if more || used > MAX_COST || prims.iter().filter_map(filled).any(|n| n.len() > MAX_FILLED_OUTLINE) {
             return (None, clipped);
+        }
+        // Cut into triangles here as the screen would (from the outline's first
+        // point, as `cached_triangles` does), within what's left of the budget.
+        for pts in prims.iter().filter_map(filled) {
+            let o = pts.first().copied().unwrap_or(Pos2::ZERO);
+            let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
+            let (tris, work) = crate::annot::triangulate_within(&rel, MAX_FILL_WORK - fills);
+            fills += work;
+            if tris.is_none() && fills > MAX_FILL_WORK {
+                return (None, clipped);
+            }
         }
     }
     (Some((used, fills)), clipped)
@@ -918,7 +930,21 @@ mod tests {
         cloud.style.hatch = hatch((400.0, 400.0));
         assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_none(), "a hatch outline of many thousand points");
         cloud.kind = Kind::Cloud { rect: Rect::from_min_size(Pos2::ZERO, vec2(2448.0, 1584.0)) };
-        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_some(), "a hatched sheet-size cloud");
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone()] }).is_some(), "a hatched sheet-size cloud");
+        cloud.style.hatch = None;
+        cloud.style.fill = Some(crate::annot::Fill { color: [1, 1, 1], alpha: 100 });
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud.clone(); 4] }).is_some(), "filled sheet-size clouds");
+        // A thin crescent: few points, but cutting it into triangles takes about their cube.
+        let arc = |r: f32| (0..1000).map(move |i| {
+            let t = (i as f32 / 999.0) * 300f32.to_radians();
+            pos2(400.0 + r * t.cos(), 400.0 + r * t.sin())
+        });
+        let mut pts: Vec<Pos2> = arc(350.0).chain(arc(349.998).collect::<Vec<_>>().into_iter().rev()).collect();
+        pts.rotate_left(1);
+        cloud.kind = Kind::Poly { pts, closed: true };
+        let started = std::time::Instant::now();
+        assert!(measured(&Saved { name: "c".into(), markups: vec![cloud] }).is_none(), "a crescent");
+        assert!(started.elapsed().as_secs_f32() < 1.0, "{:?}", started.elapsed());
         // A box of no width isn't one.
         tall["tools"][1]["markups"][0]["kind"]["Callout"]["box_w"] = serde_json::json!(-20000.0);
         let t: Saved = serde_json::from_value(tall["tools"][1].clone()).unwrap();

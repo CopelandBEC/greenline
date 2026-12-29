@@ -606,6 +606,63 @@ pub fn wrap_ranges(chars: &[char], w: &[f32], max_w: f32) -> Vec<std::ops::Range
     out
 }
 
+/// Work an outline may take to cut into triangles for the screen
+/// (`triangulate_within`), about a few hundred milliseconds at most.
+pub const SCREEN_TRIANGLES: f64 = 30_000_000.0;
+
+fn tri_cross(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b - a).x * (c - b).y - (b - a).y * (c - b).x
+}
+
+/// Ear-clipping triangulation of a simple polygon (vertex indices). `None`
+/// for one that crosses itself, or that would take more than `budget` work
+/// (corners looked at and points tested against an ear, at most about
+/// points cubed); and the work done.
+pub fn triangulate_within(pts: &[Pos2], budget: f64) -> (Option<Vec<[usize; 3]>>, f64) {
+    let n = pts.len();
+    let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
+    let ccw = area > 0.0;
+    let in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| {
+        let (d1, d2, d3) = (tri_cross(a, b, p), tri_cross(b, c, p), tri_cross(c, a, p));
+        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+    };
+    let mut idx: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::new();
+    let mut work = 0.0f64;
+    while idx.len() > 3 {
+        let m = idx.len();
+        let mut over = false;
+        let ear = (0..m).find_map(|i| {
+            work += 1.0;
+            if work > budget {
+                over = true;
+                return Some((i, None));
+            }
+            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let t = tri_cross(pts[a], pts[b], pts[c]);
+            if t.abs() < 1e-6 {
+                return Some((i, None)); // a straight-through point: drop it
+            }
+            let ok = (t > 0.0) == ccw
+                && !idx.iter().any(|&j| {
+                    work += 1.0;
+                    j != a && j != b && j != c && in_tri(pts[j], pts[a], pts[b], pts[c])
+                });
+            ok.then_some((i, Some([a, b, c])))
+        });
+        let ear = match ear {
+            Some(e) if !over => e,
+            _ => return (None, work),
+        };
+        tris.extend(ear.1);
+        idx.remove(ear.0);
+    }
+    if idx.len() == 3 {
+        tris.push([idx[0], idx[1], idx[2]]);
+    }
+    (Some(tris), work)
+}
+
 /// The margin between a note's box and its text (kept tight, as on a drawing).
 pub fn pad(size: f32) -> f32 {
     0.25 * size

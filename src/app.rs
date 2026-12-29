@@ -12556,36 +12556,11 @@ fn convex(pts: &[Pos2]) -> bool {
     true
 }
 
-/// Ear-clipping triangulation of a simple polygon (vertex indices). `None`
-/// for one that crosses itself.
+/// `annot::triangulate_within`, held to `annot::SCREEN_TRIANGLES` of work, so
+/// no outline (a team tool's or a document's) can stall the screen; one that
+/// needs more isn't filled.
 fn triangulate(pts: &[Pos2]) -> Option<Vec<[usize; 3]>> {
-    let n = pts.len();
-    let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum();
-    let ccw = area > 0.0;
-    let in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| {
-        let (d1, d2, d3) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
-        !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-    };
-    let mut idx: Vec<usize> = (0..n).collect();
-    let mut tris = Vec::new();
-    while idx.len() > 3 {
-        let m = idx.len();
-        let ear = (0..m).find_map(|i| {
-            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
-            let t = cross(pts[a], pts[b], pts[c]);
-            if t.abs() < 1e-6 {
-                return Some((i, None)); // a straight-through point: drop it
-            }
-            let ok = (t > 0.0) == ccw && !idx.iter().any(|&j| j != a && j != b && j != c && in_tri(pts[j], pts[a], pts[b], pts[c]));
-            ok.then_some((i, Some([a, b, c])))
-        })?;
-        tris.extend(ear.1);
-        idx.remove(ear.0);
-    }
-    if idx.len() == 3 {
-        tris.push([idx[0], idx[1], idx[2]]);
-    }
-    Some(tris)
+    annot::triangulate_within(pts, annot::SCREEN_TRIANGLES).0
 }
 
 type Triangles = std::rc::Rc<Vec<[usize; 3]>>;
@@ -12597,6 +12572,11 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     thread_local! {
         static CACHE: RefCell<HashMap<u64, Option<Triangles>>> = RefCell::new(HashMap::new());
     }
+    // Remembered by shape, wherever it sits, so moving a markup (or a tool
+    // being placed) doesn't cut it into triangles again.
+    let o = pts.first().copied().unwrap_or(Pos2::ZERO);
+    let pts: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
+    let pts = &pts[..];
     let bytes: Vec<u8> = pts.iter().flat_map(|p| [p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()]).flatten().collect();
     let key = sidecar::fnv(&bytes);
     CACHE.with(|c| {
