@@ -6,7 +6,7 @@
 use crate::annot::{Annot, Kind};
 use egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +59,10 @@ pub struct Chest {
     /// Where it's kept, if not `file()` (tests).
     #[serde(skip)]
     pub path: Option<PathBuf>,
+    /// In a shared set: the pictures its tools use (stored name to the file's
+    /// bytes in hex), so other computers have them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, String>,
 }
 
 /// Tools a later Greenline wrote in a form this one can't read are left out, not the whole chest.
@@ -81,7 +85,7 @@ impl Chest {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             // Held by another program, say: saving over it then keeps it first.
-            Err(e) => return Chest { tools: Vec::new(), unread: Some(format!("{}: {e}", path.display())), path: None },
+            Err(e) => return Chest { unread: Some(format!("{}: {e}", path.display())), ..Chest::default() },
         };
         let all = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v.get("tools").and_then(|t| t.as_array()).map(|t| t.len()));
         match serde_json::from_slice::<Chest>(&bytes) {
@@ -91,7 +95,7 @@ impl Chest {
                 }
                 c
             }
-            Err(e) => Chest { tools: Vec::new(), unread: Some(format!("{}: {e}", path.display())), path: None },
+            Err(e) => Chest { unread: Some(format!("{}: {e}", path.display())), ..Chest::default() },
         }
     }
 
@@ -115,6 +119,74 @@ impl Chest {
         self.unread = None;
         Ok(())
     }
+}
+
+/// The pictures `tools` use, by stored name.
+pub fn images_of(tools: &[Saved]) -> BTreeSet<String> {
+    tools.iter().flat_map(|t| t.markups.iter()).filter_map(|a| if let Kind::Image { image, .. } = &a.kind { Some(image.clone()) } else { None }).collect()
+}
+
+/// Writes `tools` as a set to share (put in the team folder's `Tools/`),
+/// with the pictures they use. Returns how many pictures couldn't be read.
+pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<usize> {
+    let mut images = BTreeMap::new();
+    let mut missing = 0;
+    for name in images_of(tools) {
+        match crate::stamps::path(&name).and_then(|p| std::fs::read(p).ok()) {
+            Some(bytes) => {
+                images.insert(name, hex(&bytes));
+            }
+            None => missing += 1,
+        }
+    }
+    let set = Chest { tools: tools.to_vec(), images, ..Chest::default() };
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&set)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(missing)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.as_bytes();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    s.chunks(2).map(|c| std::str::from_utf8(c).ok().and_then(|c| u8::from_str_radix(c, 16).ok())).collect()
+}
+
+/// A tool set from the team folder: listed by its file's name, read only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TeamSet {
+    pub name: String,
+    pub tools: Vec<Saved>,
+}
+
+/// Reads the team's sets, taking the pictures they carry into the image
+/// store (each only if it is what its name says). Returns them, and what couldn't be read.
+pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
+    let mut sets = Vec::new();
+    let mut problems = Vec::new();
+    for f in files {
+        let c = Chest::load_from(f);
+        if let Some(why) = &c.unread {
+            problems.push(why.clone());
+        }
+        for (name, data) in &c.images {
+            let kept = unhex(data).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| crate::stamps::keep(name, &b));
+            if let Err(e) = kept {
+                problems.push(format!("{}: picture {name}: {e}", f.display()));
+            }
+        }
+        if !c.tools.is_empty() {
+            let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            sets.push(TeamSet { name, tools: c.tools });
+        }
+    }
+    (sets, problems)
 }
 
 /// Copies the file aside as `tools.json.bak`, or beside an earlier copy
@@ -291,6 +363,25 @@ mod tests {
         let c = Chest::load_from(&path);
         assert!(c.tools.is_empty() && c.unread.is_some());
         assert!(matches("Typical sealant note", "SEAL note"));
+        assert_eq!(unhex(&hex(&[0, 1, 254, 255])), Some(vec![0, 1, 254, 255]));
+        assert_eq!(unhex("abc"), None);
+
+        // A set to share, read back as the team's: named by its file; a missing picture counted.
+        let mut t = make("Seal", &[rect(0.0, 0.0, None)]);
+        t.markups[0].kind = Kind::Image { rect: Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)), image: "00000000deadbeef.png".into(), name: "Seal".into() };
+        let set = dir.join("Envelope.json");
+        assert_eq!(write_set(&set, &[t.clone(), make("Box", &[rect(0.0, 0.0, None)])]).unwrap(), 1);
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].name, "Envelope");
+        assert_eq!(sets[0].tools[0], t);
+        // A picture that isn't what its name says is refused, not stored.
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
+        v["images"] = serde_json::json!({"00000000deadbeef.png": "00ff"});
+        std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set]);
+        assert_eq!((sets.len(), problems.len()), (1, 1));
         assert!(!matches("Typical sealant note", "seal flash"));
         let _ = std::fs::remove_dir_all(&dir);
     }
