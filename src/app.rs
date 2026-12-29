@@ -1016,6 +1016,10 @@ pub struct App {
     /// Keys whose press a changed key or a key being given took: their release is dropped too
     /// (V's, say, would paste a picture).
     swallowed: HashSet<Key>,
+    /// Keys standing in for a command's own (`remap_keys`), whose releases come up as its own's.
+    stood: Vec<(Key, Key)>,
+    /// `i.modifiers` were set by a stand-in this frame, to be put back.
+    stood_in: bool,
 
     /// Screen text scale correction so Liberation Sans matches Helvetica widths,
     /// and its baseline offset as a fraction of the font size.
@@ -1272,6 +1276,8 @@ impl App {
             keys_query: String::new(),
             keys_shown: false,
             swallowed: HashSet::new(),
+            stood: Vec::new(),
+            stood_in: false,
             text_k: None,
             saver: sidecar::Saver::spawn(|| {}),
             parked_seq: 0,
@@ -6355,6 +6361,16 @@ impl App {
     // Input
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // A changed key standing in for a command's own key brings that key's
+        // modifiers for its own reading only: egui keeps them between frames.
+        let held = ctx.input(|i| i.modifiers);
+        self.read_shortcuts(ctx);
+        if std::mem::take(&mut self.stood_in) {
+            ctx.input_mut(|i| i.modifiers = held);
+        }
+    }
+
+    fn read_shortcuts(&mut self, ctx: &egui::Context) {
         // Tabs answer even while typing (switching commits the note being typed).
         let n = self.tabs.len();
         let take = |k: Key, m: egui::Modifiers| ctx.input_mut(|i| i.consume_key(m, k));
@@ -8693,18 +8709,22 @@ impl App {
         let mut run = Vec::new();
         let mut taken = HashSet::new();
         let mut held = None;
+        let mut stood = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain_mut(|e| {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
                 let c = crate::keys::Chord::of(*key, *modifiers);
                 if let Some(a) = changed.iter().find(|a| crate::keys::chord(keys, **a) == Some(c)) {
-                    taken.insert(*key);
-                    if !stand_in {
-                        run.push(*a);
+                    let own = crate::keys::default_chord(*a).filter(|_| stand_in);
+                    let Some(own) = own else {
+                        taken.insert(*key);
+                        if !stand_in {
+                            run.push(*a);
+                        }
                         return false;
-                    }
-                    let Some(own) = crate::keys::default_chord(*a) else { return false };
+                    };
                     let m = egui::Modifiers { alt: own.alt, ctrl: own.ctrl, shift: own.shift, mac_cmd: false, command: own.ctrl };
+                    stood.push((*key, own.key));
                     *key = own.key;
                     *modifiers = m;
                     held = Some(m);
@@ -8716,13 +8736,28 @@ impl App {
                 }
                 !old
             });
-            // Greenline reads a key's modifiers from the frame's (`i.modifiers`): the stand-in's, this frame.
+            // Greenline reads a key's modifiers from the frame's (`i.modifiers`): the stand-in's,
+            // until `shortcuts` puts them back.
             if let Some(m) = held {
                 i.modifiers = m;
+                self.stood_in = true;
+            }
+            // A stand-in's release comes up as its own key's (V's release on its own pastes a picture).
+            for e in i.events.iter_mut() {
+                if let egui::Event::Key { key, pressed: false, .. } = e {
+                    if let Some(at) = stood.iter().position(|(raw, _)| raw == key) {
+                        *key = stood.remove(at).1;
+                    }
+                }
             }
             Self::drop_releases(&mut i.events, &mut taken);
         });
         self.swallowed.extend(taken);
+        for (raw, own) in stood {
+            // A key pressed again stands in afresh (its earlier release lost).
+            self.stood.retain(|(k, _)| *k != raw);
+            self.stood.push((raw, own));
+        }
         for a in run {
             if self.action_enabled(a) {
                 self.run_action(a);
@@ -8785,10 +8820,18 @@ impl App {
         let mut swallowed = std::mem::take(&mut self.swallowed);
         Self::drop_releases(events, &mut swallowed);
         self.swallowed = swallowed;
+        for e in events.iter_mut() {
+            if let egui::Event::Key { key, pressed: false, .. } = e {
+                if let Some(at) = self.stood.iter().position(|(raw, _)| raw == key) {
+                    *key = self.stood.remove(at).1;
+                }
+            }
+        }
         // Keys let go while the window is away may never say so: none is waited for after.
         // (A press can't tell a key pressed again from one held: both come as presses.)
         if events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
             self.swallowed.clear();
+            self.stood.clear();
         }
         if !std::mem::take(&mut self.keys_shown) {
             self.capturing = None;
@@ -13932,6 +13975,20 @@ mod tests {
         let n = app.annots.len();
         press(&mut app, "Ctrl+D");
         assert_eq!(app.annots.len(), n);
+        // A stand-in's modifiers last only while it's read: F9 standing in for Ctrl+L leaves no Ctrl held.
+        app.set_key(Action::Lock, Chord::parse("F9"));
+        app.swallowed.clear(); // (the releases the presses above never sent)
+        let before = locked(&app);
+        let mut events = vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::Key { key: Key::F9, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        app.capture_key(&mut events);
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        assert_ne!(locked(&app), before, "F9 does what Ctrl+L does there");
+        assert!(!ctx.input(|i| i.modifiers.ctrl), "and Ctrl isn't left held");
+        // Its release comes up as its own key's.
+        let mut events = vec![egui::Event::Key { key: Key::F9, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }];
+        app.capture_key(&mut events);
+        assert!(matches!(events[..], [egui::Event::Key { key: Key::L, pressed: false, .. }]), "{events:?}");
+        assert!(!app.stood.iter().any(|(k, _)| *k == Key::F9));
         // A key whose release was lost while the window was away isn't waited for after.
         app.swallowed.insert(Key::V);
         let mut events = vec![egui::Event::WindowFocused(false)];

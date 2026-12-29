@@ -148,7 +148,9 @@ pub fn kept(c: Chord) -> Option<&'static str> {
         Key::OpenBracket | Key::CloseBracket if bare => "line width and text size",
         Key::Plus | Key::Minus | Key::Equals if bare => "zooming",
         Key::C | Key::X | Key::V if c.ctrl && !c.alt => "copy, cut and paste",
-        Key::A | Key::B | Key::I | Key::U | Key::W | Key::Num0 if c.ctrl && !c.alt && !c.shift => "select all, bold, italic, underline, close tab and fit width",
+        // Ctrl+W is read before changed keys are, with Shift or Alt too.
+        Key::W if c.ctrl => "close tab",
+        Key::A | Key::B | Key::I | Key::U | Key::Num0 if c.ctrl && !c.alt && !c.shift => "select all, bold, italic, underline and fit width",
         Key::T if c.ctrl && c.shift => "the tool panel",
         Key::G | Key::Z | Key::F3 if bare && !c.shift => "go to page, zoom to selection and find next",
         Key::F3 if bare => "find previous",
@@ -179,6 +181,10 @@ mod tests {
 
     #[test]
     fn a_changed_key_shows_where_the_old_one_did() {
+        // Closing a tab is read with Shift or Alt too, before changed keys: none of them can be given.
+        for c in ["Ctrl+W", "Ctrl+Shift+W", "Ctrl+Alt+W"] {
+            assert!(kept(Chord::parse(c).unwrap()).is_some(), "{c}");
+        }
         let mut keys = BTreeMap::new();
         assert_eq!(shown(&keys, "Ctrl+L"), None);
         keys.insert(id(Action::Lock), "Ctrl+Shift+L".to_string());
