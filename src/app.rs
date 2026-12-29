@@ -6202,7 +6202,7 @@ impl App {
                     self.set_default();
                     ui.close();
                 }
-                if self.has_default() && ui.button("Forget default").on_hover_text(format!("New {} go back to the look in use, and aren't kept after a restart", tool_label(t))).clicked() {
+                if self.has_default() && ui.button("Forget default").on_hover_text(format!("New {} stop taking this look: width, text size, format and fill opacity go back to those in use now; color, fill, line and ends stay until Greenline restarts", tool_label(t))).clicked() {
                     self.forget_default();
                     ui.close();
                 }
