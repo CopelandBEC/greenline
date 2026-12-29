@@ -140,6 +140,8 @@ pub fn kept(c: Chord) -> Option<&'static str> {
     let bare = !c.ctrl && !c.alt;
     Some(match c.key {
         Key::Escape => "Esc (cancel)",
+        // The keyboard's own: locks, media, volume, browser and power keys.
+        Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::PrintScreen | Key::Pause | Key::Fn | Key::Menu | Key::Help | Key::Clear | Key::Eject | Key::Power | Key::Sleep | Key::AudioVolumeDown | Key::AudioVolumeMute | Key::AudioVolumeUp | Key::MediaPlayPause | Key::MediaStop | Key::MediaTrackNext | Key::MediaTrackPrevious | Key::BrowserBack | Key::BrowserFavorites | Key::BrowserForward | Key::BrowserHome | Key::BrowserRefresh | Key::BrowserSearch | Key::BrowserStop | Key::LaunchApp1 | Key::LaunchApp2 | Key::LaunchMail => "the keyboard's own keys",
         Key::Tab => "Tab",
         Key::Enter if !c.ctrl => "Enter (edit, finish)",
         Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown | Key::Home | Key::End => "moving about the pages",

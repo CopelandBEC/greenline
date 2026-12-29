@@ -3424,8 +3424,9 @@ impl App {
                     self.wheel_turn = None;
                 }
                 egui::Event::MouseWheel { delta, modifiers, phase, unit, .. } => {
-                    // A touchpad gesture's start and end, wherever the pointer is (egui keeps a
-                    // gesture's starting keys throughout: it starts clean, its keys kept here).
+                    // A touchpad gesture's start and end, wherever the pointer is (egui may keep a
+                    // gesture's starting keys, for 150 ms of quiet at most in 0.37: it starts clean,
+                    // its keys kept here, and every movement is given them).
                     if zooms {
                         match phase {
                             egui::TouchPhase::Start => {
@@ -6481,6 +6482,13 @@ impl App {
                 match e {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
+                    // Ctrl+Shift+V comes as its key alone (egui-winit 0.37 takes only a bare Ctrl+V for
+                    // a paste): the clipboard's text asked for, to paste in place. Its release
+                    // places a picture if that's all there is (the text, if any, comes first).
+                    egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt => {
+                        self.paste_req = Some((true, None));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
                     egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_key.0 = true,
                     // Shift+Insert (Windows) pastes text too: what it pasted isn't a Ctrl+V's.
                     egui::Event::Key { key: Key::Insert, pressed: false, .. } => self.v_key = (false, false),
@@ -6488,6 +6496,8 @@ impl App {
                     // (whichever of Ctrl and V comes up first).
                     egui::Event::Key { key: Key::V, pressed: false, .. } => {
                         if std::mem::take(&mut self.v_key) == (false, false) {
+                            // A Ctrl+Shift+V's ask for text, with only a picture there, is done with.
+                            self.paste_req = None;
                             self.paste_picture(at);
                         }
                     }
@@ -16608,6 +16618,39 @@ mod tests {
         let b = app.find(app.selected[0]).unwrap();
         assert_eq!(b.page, 1);
         assert!((b.bounds().min - bb.min).length() < 0.01, "{:?} vs {:?}", b.bounds(), bb);
+    }
+
+    /// Ctrl+Shift+V as egui-winit 0.37 sends it: its key alone (no paste event). It asks
+    /// for the clipboard's text, which then pastes in place; with only a picture there,
+    /// its release places the picture and the ask is dropped.
+    #[test]
+    fn ctrl_shift_v_pastes_in_place() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.path = Some(PathBuf::from("/a.pdf"));
+        app.pages = vec![vec2(600.0, 800.0)];
+        (app.page_y, app.doc_w, app.doc_h) = layout(&app.pages);
+        app.canvas = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 2000.0));
+        let a = rect(&mut app, 100.0, 100.0);
+        app.selected = vec![a];
+        app.copy_selection(&ctx, false);
+        let text = app.clip.clone().unwrap().0;
+        let m = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
+        let key = |pressed| egui::Event::Key { key: Key::V, physical_key: None, pressed, repeat: false, modifiers: m };
+        let run = |app: &mut App, events| ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.shortcuts(ui.ctx())).textures_delta.clear();
+        run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true)]);
+        assert_eq!(app.paste_req, Some((true, None)), "the text asked for");
+        run(&mut app, vec![egui::Event::Paste(text)]);
+        assert_eq!(app.annots.len(), 2);
+        let b = app.find(app.selected[0]).unwrap();
+        assert!((b.bounds().min - app.find(a).unwrap().bounds().min).length() < 0.01, "in place");
+        run(&mut app, vec![key(false)]);
+        assert_eq!(app.pictures_in_flight, 0, "and no picture after");
+        // Only a picture there: no text comes, and the release places it.
+        run(&mut app, vec![key(true)]);
+        run(&mut app, vec![key(false)]);
+        assert_eq!(app.pictures_in_flight, 1);
+        assert_eq!(app.paste_req, None);
     }
 
     #[test]
