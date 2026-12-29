@@ -28,6 +28,10 @@ pub struct Sidecar {
     /// (the PDF itself is never changed: they're filled in as it's opened).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub fields: crate::forms::Values,
+    /// For an editable export opened as a document: what was last taken in
+    /// from it (`carry::merge`), saved with the markups so the two never disagree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced: Option<crate::carry::Synced>,
 }
 
 /// ~/.local/share/greenline on Linux, %APPDATA%\\Greenline on Windows.
@@ -306,8 +310,9 @@ pub fn lock(pdf: &Path) -> anyhow::Result<Option<std::fs::File>> {
 }
 
 /// Writes the markups file `f` for `pdf`.
-pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>, fields: &crate::forms::Values) -> anyhow::Result<()> {
-    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned(), fields: fields.clone() };
+#[allow(clippy::too_many_arguments)]
+pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>, fields: &crate::forms::Values, synced: Option<&crate::carry::Synced>) -> anyhow::Result<()> {
+    let s = Sidecar { pdf: pdf.to_path_buf(), annots: annots.to_vec(), scales: scales.to_vec(), accepted: accepted.to_vec(), pages: pages.cloned(), fields: fields.clone(), synced: synced.cloned() };
     write(f, &s)
 }
 

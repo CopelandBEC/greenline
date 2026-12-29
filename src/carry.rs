@@ -548,7 +548,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
 }
 
 /// What Greenline last took in from an editable export opened as a document
-/// of its own (`<markups file>.synced.json`): the export's token, and each
+/// of its own (`Sidecar::synced`): the export's token, and each
 /// markup as the file had it then, by where it came from (`Carried::origins`)
 /// and under the id it has in the markups file. When the file comes back
 /// changed in another app (Revu), `merge` tells those changes from the ones
@@ -557,16 +557,6 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
 pub struct Synced {
     pub token: String,
     pub annots: Vec<SyncedAnnot>,
-    /// What was synced before this, and a hash of the markups then
-    /// (`markups_hash`): while the markups file still has those (its save
-    /// since lost), the merge is made from that again, not from this.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before: Option<(u64, Box<Synced>)>,
-}
-
-/// A hash of markups as saved, for `Synced::before`.
-pub fn markups_hash(annots: &[Annot]) -> u64 {
-    crate::sidecar::fnv(&serde_json::to_vec(annots).unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -579,24 +569,9 @@ impl Synced {
     /// As `c` has its markups, under the ids `ids` (in the same order).
     pub fn of(c: &Carried, ids: impl IntoIterator<Item = u64>) -> Synced {
         let annots = c.origins.iter().zip(&c.annots).zip(ids).map(|((o, a), id)| SyncedAnnot { origin: *o, annot: Annot { id, ..a.clone() } }).collect();
-        Synced { token: c.token.clone(), annots, before: None }
+        Synced { token: c.token.clone(), annots }
     }
 
-    pub fn file_for(markups_file: &Path) -> std::path::PathBuf {
-        markups_file.with_extension("synced.json")
-    }
-
-    pub fn load(markups_file: &Path) -> Option<Synced> {
-        serde_json::from_slice(&std::fs::read(Self::file_for(markups_file)).ok()?).ok()
-    }
-
-    pub fn save(&self, markups_file: &Path) -> anyhow::Result<()> {
-        let f = Self::file_for(markups_file);
-        let tmp = f.with_extension(format!("json.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
-        std::fs::rename(&tmp, &f)?;
-        Ok(())
-    }
 }
 
 /// What `merge` did.
@@ -700,7 +675,7 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
     *next_id = (*next_id).max(most + 1);
     let matched = pair(c, synced);
     let mut m = Merged::default();
-    let mut now = Synced { token: c.token.clone(), annots: Vec::new(), before: None };
+    let mut now = Synced { token: c.token.clone(), annots: Vec::new() };
     let mut groups: HashMap<(u64, usize), u64> = HashMap::new();
     let mut next_group = ours.iter().filter_map(|a| a.group).chain(synced.annots.iter().filter_map(|s| s.annot.group)).max().unwrap_or(0) + 1;
     for (ti, (o, t)) in c.origins.iter().zip(&c.annots).enumerate() {
@@ -715,8 +690,9 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
                     next_group - 1
                 })
             });
+            // (As the file has it, as every entry is: not as stamped here.)
+            now.annots.push(SyncedAnnot { origin: *o, annot: Annot { id: a.id, ..t.clone() } });
             crate::annot::Info::stamp(&mut a, "", 0, true);
-            now.annots.push(SyncedAnnot { origin: *o, annot: a.clone() });
             ours.push(a);
             m.added += 1;
             continue;
@@ -740,14 +716,17 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
             } else if !same(mine, t) {
                 // (Changed the same way in both: nothing to keep over.)
                 m.kept.push(mine.id);
+                // Its sheet moved there (one put before it, say): it goes along.
+                if t.page != b.page && mine.page == b.page {
+                    mine.page = t.page;
+                }
             }
         }
         m.replies += merge_replies(&mut mine.info.replies, &b.info.replies, &t.info.replies);
     }
     // Deleted there.
     let paired: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
-    for (bi, s) in synced.annots.iter().enumerate().filter(|(bi, _)| !paired.contains(bi)) {
-        let _ = bi;
+    for (_, s) in synced.annots.iter().enumerate().filter(|(bi, _)| !paired.contains(bi)) {
         let Some(at) = ours.iter().position(|a| a.id == s.annot.id) else { continue };
         if same(&ours[at], &s.annot) && ours[at].info.replies == s.annot.info.replies {
             ours.remove(at);
@@ -763,7 +742,8 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
 /// from the same markup as exported and the same part of it (`Carried::origins`,
 /// not which of its annotations: a copy made in Revu, on a page before it or
 /// in front of it, comes before the original in the file); among those, one
-/// as it was first, then the nearest on the same page.
+/// as it was first, then one as it was on another page (its sheet moved),
+/// then the nearest on the same page.
 fn pair(c: &Carried, synced: &Synced) -> Vec<Option<usize>> {
     let key = |o: &[usize; 3]| (o[0], o[2]);
     let mut by: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
@@ -776,6 +756,9 @@ fn pair(c: &Carried, synced: &Synced) -> Vec<Option<usize>> {
             let b = &synced.annots[bi].annot;
             let d = if same(t, b) {
                 0.0
+            } else if same(t, &Annot { page: t.page, ..b.clone() }) {
+                // As it was, on another page now (pages put in or taken out there).
+                0.5
             } else if t.page != b.page {
                 continue;
             } else {
@@ -995,6 +978,22 @@ mod tests {
         let (again, _) = merge(&back, &mut ours, &now, &mut next).unwrap();
         assert_eq!(again, Merged::default());
         assert_eq!(ours, before);
+    }
+
+    /// A sheet put in before theirs in Revu: the markups go along to the next
+    /// page, edited here or not, not deleted and added again.
+    #[test]
+    fn markups_follow_their_sheet_when_pages_shift_there() {
+        let first = carried(vec![rect(1, 0.0), rect(2, 100.0)], vec![[0, 0, 0], [1, 0, 0]]);
+        let synced = Synced::of(&first, [1, 2]);
+        let mut ours = first.annots.clone();
+        ours[1].info.comment = "mine".into();
+        let shifted: Vec<Annot> = first.annots.iter().map(|a| Annot { page: 1, ..a.clone() }).collect();
+        let back = carried(shifted, vec![[0, 0, 0], [1, 0, 0]]);
+        let (m, _) = merge(&back, &mut ours, &synced, &mut 3).unwrap();
+        assert_eq!(ours.iter().map(|a| (a.id, a.page)).collect::<Vec<_>>(), vec![(1, 1), (2, 1)]);
+        assert_eq!((m.taken, m.added, m.removed), (1, 0, 0));
+        assert_eq!(ours[1].info.comment, "mine");
     }
 
     /// An id of a markup deleted here is never given to another (whose thread

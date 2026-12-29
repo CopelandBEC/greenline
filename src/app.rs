@@ -459,6 +459,7 @@ struct Parked {
     props_path: Option<PathBuf>,
     markups_file: Option<PathBuf>,
     accepted: Vec<String>,
+    synced: Option<carry::Synced>,
     props_mtime: Option<std::time::SystemTime>,
     overview_cursor: usize,
     annots: Vec<Annot>,
@@ -790,10 +791,13 @@ pub struct App {
     markups_file: Option<PathBuf>,
     /// Proposed markups already accepted, saved with the markups (`Sidecar::accepted`).
     accepted: Vec<String>,
+    /// What was last taken in from this document, an editable export, saved
+    /// with its markups (`Sidecar::synced`, `carry::merge`).
+    synced: Option<carry::Synced>,
     /// Documents being opened (by generation) whose editable-export markups
-    /// are wanted back: the markups file, and what was last taken in from the
-    /// file if it has markups of its own already (`carry::merge`).
-    syncing: HashMap<u64, (PathBuf, Option<carry::Synced>)>,
+    /// are wanted back: whether they have markups of their own already, to
+    /// merge into (`sync_carried`).
+    syncing: HashMap<u64, bool>,
     props_mtime: Option<std::time::SystemTime>,
     props_checked: f64,
     /// Proposal row under the pointer: batch id and markup id (outlined on the sheet).
@@ -1163,6 +1167,7 @@ impl App {
             props_path: None,
             markups_file: None,
             accepted: Vec::new(),
+            synced: None,
             syncing: HashMap::new(),
             props_mtime: None,
             props_checked: f64::NEG_INFINITY,
@@ -1394,6 +1399,7 @@ impl App {
         swap(&mut self.props_path, &mut p.props_path);
         swap(&mut self.markups_file, &mut p.markups_file);
         swap(&mut self.accepted, &mut p.accepted);
+        swap(&mut self.synced, &mut p.synced);
         swap(&mut self.props_mtime, &mut p.props_mtime);
         swap(&mut self.overview_cursor, &mut p.overview_cursor);
         swap(&mut self.annots, &mut p.annots);
@@ -1737,7 +1743,7 @@ impl App {
                 continue;
             };
             self.saver.flush();
-            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref(), &p.fields) {
+            match sidecar::save_file(f, pdf, &p.annots, &p.scales, &p.accepted, p.layout.as_ref(), &p.fields, p.synced.as_ref()) {
                 Ok(()) => p.dirty = false,
                 Err(e) => failed = Some(format!("AUTOSAVE FAILED for {}: {e}", pdf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
             }
@@ -1996,8 +2002,9 @@ impl App {
         // No markups of its own yet: an editable export brings back those it
         // carries. With markups of its own taken from it before, what was changed
         // in it since (in Revu, say) comes in (`carry::merge`).
-        let mut restore = false;
-        let mut synced = None;
+        let restore;
+        let mut merge = false;
+        self.synced = None;
         match sidecar::load(&path) {
             Ok(Some(s)) => {
                 self.next_id = first_free_id(&s.annots, &s.accepted);
@@ -2007,11 +2014,14 @@ impl App {
                 self.accepted = s.accepted;
                 self.layout = s.pages;
                 self.fields = s.fields;
-                // (Not once its pages are arranged: the file's pages are counted as they are.)
-                if self.layout.is_none() {
-                    synced = carry::Synced::load(&sidecar::file_for(&path));
-                    restore = synced.is_some();
+                self.synced = s.synced;
+                // New ids past those it took in before, deleted here since or not.
+                if let Some(sy) = &self.synced {
+                    self.next_id = self.next_id.max(sy.annots.iter().map(|a| a.annot.id).max().unwrap_or(0) + 1);
                 }
+                // (Not once its pages are arranged: the file's pages are counted as they are.)
+                restore = self.synced.is_some() && self.layout.is_none();
+                merge = restore;
             }
             Ok(None) => restore = true,
             // Never autosave over a markups file we couldn't read (but an editable
@@ -2024,7 +2034,7 @@ impl App {
         self.read_only = why.is_some();
         self.read_only_why = why.unwrap_or_default();
         if restore {
-            self.syncing.insert(self.generation, (sidecar::file_for(&path), synced));
+            self.syncing.insert(self.generation, merge);
         }
         // Its pages arranged as its markups were saved for.
         let w = self.worker.as_ref().unwrap();
@@ -2051,7 +2061,7 @@ impl App {
         // (shown, not saved, when another window has it: their stamps aren't drawn).
         let mut merged = None;
         if let Some(c) = carried {
-            let (dirty, note) = sync_carried(c, sync, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted, self.read_only);
+            let (dirty, note) = sync_carried(c, sync, &mut self.annots, &mut self.scales, &mut self.next_id, &self.accepted, &mut self.synced);
             self.dirty |= dirty && !self.read_only;
             merged = note;
         }
@@ -3106,7 +3116,7 @@ impl App {
     /// The shown document's markups as they are now, to write to `markups_file`.
     fn sidecar_now(&self) -> Option<(PathBuf, sidecar::Sidecar)> {
         let (Some(p), Some(f)) = (&self.path, &self.markups_file) else { return None };
-        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone(), fields: self.fields.clone() }))
+        Some((f.clone(), sidecar::Sidecar { pdf: p.clone(), annots: self.annots.clone(), scales: self.scales.clone(), accepted: self.accepted.clone(), pages: self.layout.clone(), fields: self.fields.clone(), synced: self.synced.clone() }))
     }
 
     /// Autosave: hands the markups to the saver thread and carries on. A failure
@@ -3208,7 +3218,7 @@ impl App {
                             p.dirty |= l.fit(source) && !p.read_only;
                         }
                         if let Some(c) = carried {
-                            let (dirty, note) = sync_carried(c, self.syncing.remove(&generation), &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted, p.read_only);
+                            let (dirty, note) = sync_carried(c, self.syncing.remove(&generation), &mut p.annots, &mut p.scales, &mut p.next_id, &p.accepted, &mut p.synced);
                             p.dirty |= dirty && !p.read_only;
                             if let Some(note) = note {
                                 let name = p.path.as_ref().and_then(|f| f.file_name()).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -8411,7 +8421,7 @@ impl App {
                 if let Some(f) = &markups_file {
                     // After any autosave still on its way, so it can't land on top.
                     self.saver.flush();
-                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref(), &fields_now)?;
+                    sidecar::save_file(f, &path, &annots_now, &scales_now, &accepted_now, self.layout.as_ref(), &fields_now, self.synced.as_ref())?;
                     saved = true;
                 }
             }
@@ -13883,38 +13893,25 @@ fn note_of(a: &Annot) -> &str {
 /// Takes in the markups an opened editable export carries, if the document has
 /// none yet (they'd be twice over otherwise). Returns how many came in.
 /// An editable export's markups `c`, opened as a document: taken as its
-/// markups if it has none of its own yet (`take_carried`), else what was
-/// changed in the file since they were last taken in (`sync`: the markups
-/// file, and what was taken then) merged into them (`carry::merge`), and what
-/// it has now kept beside the markups file for next time (not when
-/// `read_only`). Whether the markups changed, and what to say of a merge.
-fn sync_carried(c: carry::Carried, sync: Option<(PathBuf, Option<carry::Synced>)>, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String], read_only: bool) -> (bool, Option<String>) {
-    let Some((file, synced)) = sync else {
-        return (take_carried(c, annots, scales, next_id, accepted) > 0, None);
-    };
-    match synced {
-        Some(mut base) => {
-            // A merge whose markups never reached the markups file (its save
-            // failed, then Greenline closed) is made again from what was synced before it.
-            let had = carry::markups_hash(annots);
-            if let Some((h, prev)) = base.before.take() {
-                if h == had {
-                    base = *prev;
-                }
-            }
-            let Some((m, mut now)) = carry::merge(&c, annots, &base, next_id) else { return (false, None) };
-            if !read_only && now != base {
-                now.before = Some((had, Box::new(base)));
-                let _ = now.save(&file);
-            }
-            (m.changed(), merged_note(&m, annots))
+/// markups if it has none of its own yet (`take_carried`), else (`sync`: it
+/// has, taken from it before) what was changed in the file since merged into
+/// them (`carry::merge`); either way what was taken goes in `synced`, saved
+/// with the markups. Whether to save, and what to say of a merge.
+fn sync_carried(c: carry::Carried, sync: Option<bool>, annots: &mut Vec<Annot>, scales: &mut Vec<Scale>, next_id: &mut u64, accepted: &[String], synced: &mut Option<carry::Synced>) -> (bool, Option<String>) {
+    match (sync, synced.as_ref()) {
+        (Some(true), Some(base)) => {
+            let Some((m, now)) = carry::merge(&c, annots, base, next_id) else { return (false, None) };
+            let moved = now != *base;
+            *synced = Some(now);
+            (m.changed() || moved, merged_note(&m, annots))
         }
-        None => {
+        (Some(true), None) => (false, None),
+        _ => {
             let ids: Vec<u64> = c.annots.iter().map(|a| a.id).collect();
             let snap = carry::Synced::of(&c, ids);
             let took = take_carried(c, annots, scales, next_id, accepted) > 0;
-            if took && !read_only {
-                let _ = snap.save(&file);
+            if took {
+                *synced = Some(snap);
             }
             (took, None)
         }
@@ -18555,36 +18552,28 @@ mod tests {
         assert_eq!(batch(&ctx.layer_painter(egui::LayerId::background()), 0).clip_rect(), ctx.layer_painter(egui::LayerId::background()).clip_rect());
     }
 
-    /// A merge whose markups never reached the markups file (its save lost) is
-    /// made again next time, not taken as done.
+    /// What a merge brought in and was then deleted here stays deleted, and a
+    /// merge that only kept Greenline's edits isn't made again each time.
     #[test]
-    fn a_merge_lost_before_its_save_is_made_again() {
-        let dir = std::env::temp_dir().join(format!("greenline-test-synced-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("doc.json");
+    fn what_a_merge_brought_in_can_be_deleted() {
         let rect = |id: u64, x: f32| Annot { id, page: 0, color: [0, 0, 0], width: 2.0, kind: Kind::Rect { rect: Rect::from_min_size(pos2(x, 0.0), vec2(10.0, 10.0)) }, wrap_w: None, group: None, style: Default::default(), info: Default::default() };
         let c = |annots: Vec<Annot>, origins: Vec<[usize; 3]>| carry::Carried { token: "t".into(), annots, origins, edits_read: true, ..Default::default() };
-        // Taken in first.
-        let (mut annots, mut scales, mut next) = (Vec::new(), Vec::new(), 1);
-        sync_carried(c(vec![rect(1, 0.0)], vec![[0, 0, 0]]), Some((file.clone(), None)), &mut annots, &mut scales, &mut next, &[], false);
-        let saved = annots.clone();
-        // Changed in Revu; merged, but the markups never saved.
-        let back = c(vec![rect(9, 30.0), rect(9, 60.0)], vec![[0, 0, 0], [0, 1, 0]]);
-        let mut merged = saved.clone();
-        let (dirty, _) = sync_carried(back.clone(), Some((file.clone(), carry::Synced::load(&file))), &mut merged, &mut scales, &mut next, &[], false);
+        let (mut annots, mut scales, mut next, mut synced) = (Vec::new(), Vec::new(), 1, None);
+        let (took, _) = sync_carried(c(vec![rect(1, 0.0), rect(2, 50.0)], vec![[0, 0, 0], [1, 0, 0]]), None, &mut annots, &mut scales, &mut next, &[], &mut synced);
+        assert!(took && synced.is_some());
+        // Here: the second moved. There: a copy of the first, the second moved too.
+        annots[1] = rect(2, 60.0);
+        let back = c(vec![rect(9, 0.0), rect(9, 20.0), rect(9, 70.0)], vec![[0, 0, 0], [0, 1, 0], [1, 0, 0]]);
+        let (dirty, note) = sync_carried(back.clone(), Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced);
         assert!(dirty);
-        assert_eq!(merged.len(), 2);
-        // Opened again with the markups file as it was: the same merge.
-        let mut again = saved.clone();
-        let mut next2 = first_free_id(&again, &[]);
-        sync_carried(back.clone(), Some((file.clone(), carry::Synced::load(&file))), &mut again, &mut scales, &mut next2, &[], false);
-        assert_eq!(again.iter().map(|a| a.bounds()).collect::<Vec<_>>(), merged.iter().map(|a| a.bounds()).collect::<Vec<_>>());
-        // Once saved, opened again: nothing more.
-        let mut after = merged.clone();
-        let (dirty, note) = sync_carried(back, Some((file.clone(), carry::Synced::load(&file))), &mut after, &mut scales, &mut next, &[], false);
+        assert!(note.unwrap().contains("kept your edits"));
+        assert_eq!(annots.len(), 3);
+        // The copy deleted here; opened again (as saved together): stays gone, nothing said.
+        annots.retain(|a| a.id != 3);
+        let (dirty, note) = sync_carried(back, Some(true), &mut annots, &mut scales, &mut next, &[], &mut synced);
         assert!(!dirty && note.is_none(), "{note:?}");
-        assert_eq!(after, merged);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(annots.len(), 2);
+        assert_eq!(annots[1], rect(2, 60.0));
     }
 
     #[test]
