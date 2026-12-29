@@ -286,6 +286,8 @@ pub fn cost(a: &Annot) -> Option<f64> {
                 }
             }
             // As `patterns::walk` draws it: plain when too fine, at most 20,000 repeats a path.
+            // Offset to the side, each corner moves at most 4 offsets out (mitred), so each segment grows at most 8.
+            let run = run + 8.0 * l.offset.abs() as f64 * unit * points.max(64) as f64;
             let repeats = if period < 0.5 * (a.width as f64).max(0.2) { 1.0 } else { (run / period).min(20_000.0 * (points.max(1) as f64)) };
             work += (repeats + paths) * (l.comps.len() as f64 + each);
         }
@@ -735,6 +737,27 @@ mod tests {
         w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 5000.0, "comps": [{"Dash": 1.0}]});
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "far offset");
+        // A tiny shape whose dashes run far to its side: weighed by the offset path, not its own.
+        let mut lines = vec![];
+        for k in 0..8 {
+            let comps: Vec<serde_json::Value> = (0..32).flat_map(|_| [serde_json::json!({"Dash": 0.05}), serde_json::json!({"Space": 0.05})]).collect();
+            lines.push(serde_json::json!({"offset": if k % 2 == 0 { 100.0 } else { -100.0 }, "comps": comps}));
+        }
+        let mut tiny = w.clone();
+        tiny["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Rect": {"rect": {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 0.01, "y": 0.01}}}});
+        tiny["tools"][1]["markups"][0]["width"] = serde_json::json!(0.2);
+        tiny["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!(lines);
+        let one = tiny["tools"][1]["markups"][0].clone();
+        tiny["tools"][1]["markups"] = serde_json::json!(vec![one; 20]);
+        std::fs::write(&set, serde_json::to_vec(&tiny).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "far-offset dashes on tiny shapes");
+        for m in tiny["tools"][1]["markups"].as_array_mut().unwrap() {
+            for l in m["style"]["line"]["lines"].as_array_mut().unwrap() {
+                l["offset"] = serde_json::json!(0.0);
+            }
+        }
+        std::fs::write(&set, serde_json::to_vec(&tiny).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 2, "the same dashes on the line itself");
         w["tools"][1]["markups"][0]["style"]["line"]["lines"][0] = serde_json::json!({"offset": 2.0, "comps": [{"Dash": 4.0}, {"Space": 2.0}]});
         std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
         let (sets, problems) = team_sets(&[set.clone()]);
