@@ -401,6 +401,9 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
     let sv = survey(doc, &c)?;
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     let mut out = Vec::new();
+    // Marks of a count copied in another app on a page that has them already:
+    // a mark of their own each (one per placing copied).
+    let mut copied: HashMap<(String, u64, usize, usize), u64> = HashMap::new();
     for (k, a) in c.annots.iter().enumerate().filter(|(_, a)| usable(a)) {
         let at = sv.at.get(&k).map(Vec::as_slice).unwrap_or_default();
         for (j, (pi, now)) in at.iter().enumerate() {
@@ -483,6 +486,13 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
                     x.turn(d, size);
                 }
                 x.page = *pi;
+            }
+            if nth > 0 {
+                for x in std::iter::once(&mut b).chain(&mut more) {
+                    if let Some(cnt) = x.info.count.as_mut() {
+                        cnt.mark = *copied.entry((cnt.tool.clone(), cnt.mark, *pi, nth)).or_insert_with(crate::annot::Count::fresh_mark);
+                    }
+                }
             }
             out.push(b);
             out.extend(more);

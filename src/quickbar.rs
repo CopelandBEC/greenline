@@ -42,6 +42,7 @@ pub enum Action {
     Notify,
     SetDefault,
     SaveTool,
+    Renumber,
     InsertPage,
     DuplicatePage,
     ExtractPages,
@@ -79,7 +80,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the picker lists them (tools, markups, pages, view).
-    pub const ALL: [Action; 68] = [
+    pub const ALL: [Action; 69] = [
         Action::Select,
         Action::Callout,
         Action::Text,
@@ -117,6 +118,7 @@ impl Action {
         Action::Notify,
         Action::SetDefault,
         Action::SaveTool,
+        Action::Renumber,
         Action::MatchFormat,
         Action::TurnClockwise,
         Action::TurnCounterclockwise,
@@ -188,6 +190,7 @@ impl Action {
             Action::Notify => "Notify: what's new in the replies, to those tagged",
             Action::SetDefault => "Set as default: new markups of its kind look like the selected one",
             Action::SaveTool => "Save as tool: keep the selected markups to place again in one click",
+            Action::Renumber => "Renumber the counted marks in reading order",
             Action::InsertPage => "Insert a blank page after this one",
             Action::DuplicatePage => "Duplicate this page with its markups",
             Action::ExtractPages => "Extract this page: save it as a PDF of its own, with its markups",
@@ -262,6 +265,7 @@ impl Action {
             Action::Notify => "✉",
             Action::SetDefault => "★",
             Action::SaveTool => "🛠",
+            Action::Renumber => "🔢",
             Action::InsertPage => "➕",
             Action::DuplicatePage => "📄",
             Action::ExtractPages => "📑",
@@ -325,6 +329,7 @@ impl Action {
             Action::Notify => "Notify",
             Action::SetDefault => "Set as default",
             Action::SaveTool => "Save as tool",
+            Action::Renumber => "Renumber",
             Action::FitBox => "Fit box to text",
             Action::BringForward => "Bring forward",
             Action::SendBackward => "Send backward",
@@ -413,7 +418,7 @@ impl Action {
         use Action::*;
         match self {
             Select | Callout | Text | Cloud | Rect | Ellipse | Highlight | Arrow | Line | Pen | Polyline | Polygon | Dimension | Breakline | Length | Area | Erase | Snapshot | Cut | InsertImage | Stamps | Scale | Snap => 0,
-            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | Properties | Notify | SetDefault | SaveTool | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
+            Undo | Redo | Flatten | BringToFront | BringForward | SendBackward | SendToBack | Group | Ungroup | Lock | Properties | Notify | SetDefault | SaveTool | Renumber | MatchFormat | TurnClockwise | TurnCounterclockwise | FlipHorizontal | FlipVertical | Duplicate | FitBox | Delete => 1,
             InsertPage | DuplicatePage | ExtractPages | DeletePage | RotateClockwise | RotateCounterclockwise | Rotate180 | RotatePages => 2,
             _ => 3,
         }
@@ -452,6 +457,7 @@ impl Action {
             Lock => "unlock protect freeze pin fix keep",
             SetDefault => "default style look remember keep save tool properties configuration preset",
             SaveTool => "tool chest typical detail note reuse favorite save library preset group place",
+            Renumber => "count sequence number takeoff tally order label marks",
             Notify => "email mail send tell team tag mention slack comments replies summary assigned",
             Properties => "info details subject comment description note author who date created modified changed inspector panel",
             FitBox => "shrink tight size note text box callout",

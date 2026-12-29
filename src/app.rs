@@ -22,6 +22,8 @@ use std::sync::mpsc;
 const GAP: f32 = 12.0;
 const MAX_BASE_PX: f32 = 4096.0;
 const HIT_PX: f32 = 7.0;
+/// The longest prefix or suffix of a count's labels.
+const MAX_COUNT_AFFIX: usize = 40;
 /// Selection outlines, handles and marquee.
 const SEL: Color32 = Color32::from_rgb(0, 150, 255);
 /// Outline round agents' proposed markups until they're accepted.
@@ -1004,6 +1006,8 @@ pub struct App {
     chest: crate::chest::Chest,
     /// Tool in the chest being renamed, and the name so far.
     renaming_tool: Option<(usize, String)>,
+    /// One's own tool (by id) whose count settings are open.
+    count_tool: Option<String>,
 
     /// Screen text scale correction so Liberation Sans matches Helvetica widths,
     /// and its baseline offset as a fraction of the font size.
@@ -1255,6 +1259,7 @@ impl App {
             renaming: None,
             chest: crate::chest::Chest::default(),
             renaming_tool: None,
+            count_tool: None,
             text_k: None,
             saver: sidecar::Saver::spawn(|| {}),
             parked_seq: 0,
@@ -5547,7 +5552,9 @@ impl App {
             return;
         }
         let name = crate::chest::default_name(&src);
-        self.chest.tools.push(crate::chest::make(&name, &src));
+        let mut tool = crate::chest::make(&name, &src);
+        tool.id = crate::chest::new_id(&name, &self.chest.tools);
+        self.chest.tools.push(tool);
         let i = self.chest.tools.len() - 1;
         if let Err(e) = self.chest.save() {
             self.chest.tools.pop();
@@ -5779,6 +5786,8 @@ impl App {
         let mut groups = HashMap::new();
         let mut next_group = self.next_group();
         let last = self.pages.len().saturating_sub(1);
+        let mut fresh_marks = Vec::new();
+        let here: HashSet<(String, u64)> = self.annots.iter().filter_map(|a| a.info.count.as_ref().map(|c| (c.tool.clone(), c.mark))).collect();
         for (a, moved) in src.into_iter().zip(moved) {
             let id = self.next_id;
             self.next_id += 1;
@@ -5799,9 +5808,19 @@ impl App {
             // Into another document: onto a page it has.
             b.page = page.unwrap_or(b.page).min(last);
             b.translate_whole(d);
+            // A copy of a mark is a mark of its own (numbered as it was until
+            // renumbered); one moved by a cut stays the mark it was, unless that's
+            // still here (pasted again, or back after an undo).
+            let fresh = !moved || b.info.count.as_ref().is_some_and(|c| here.contains(&(c.tool.clone(), c.mark)));
+            if fresh {
+                fresh_marks.push(self.annots.len());
+            }
             self.annots.push(b);
             self.selected.push(id);
         }
+        let start = fresh_marks.first().copied().unwrap_or(self.annots.len());
+        let copies: Vec<&mut Annot> = self.annots[start..].iter_mut().enumerate().filter(|(k, _)| fresh_marks.contains(&(start + k))).map(|(_, a)| a).collect();
+        annot::Count::refresh_marks(copies);
         self.changed();
     }
 
@@ -6117,6 +6136,10 @@ impl App {
             }
             if ui.button("Save as tool").on_hover_text("Keep these markups in the Stamps pane, to place again in one click (also in Ctrl+K)").clicked() {
                 self.save_tool();
+                ui.close();
+            }
+            if self.annots.iter().any(|a| self.selected.contains(&a.id) && a.info.count.is_some()) && ui.button("Renumber").on_hover_text("Number these marks' counts again in reading order, page by page").clicked() {
+                self.renumber();
                 ui.close();
             }
             let lock = if self.free_selected().is_empty() { "Unlock" } else { "Lock" };
@@ -6680,6 +6703,9 @@ impl App {
         } else if self.find.open && !cancelled && self.placing.is_none() {
             // An open find bar goes first: its highlights are what's on top.
             self.close_find();
+        } else if matches!(&self.placing, Some(Place::Tool(t)) if t.count.is_some()) {
+            self.placing = None;
+            self.toast("Counting ended".into());
         } else if self.placing.take().is_some() {
             self.picture_epoch += 1;
             let more = std::mem::take(&mut self.queued_pictures).len();
@@ -8393,7 +8419,11 @@ impl App {
             Place::Date => "the date".into(),
             Place::Tool(t) => format!("\"{}\"", t.name),
         };
-        let size = if matches!(place, Place::Tool(_)) { "" } else { " (drag to size it)" };
+        let size = match &place {
+            Place::Tool(t) if t.count.is_some() => ", click after click, each a numbered mark",
+            Place::Tool(_) => "",
+            _ => " (drag to size it)",
+        };
         self.placing = Some(place);
         self.selected.clear();
         self.toast(format!("Click on the sheet to place {what}{size} · Esc cancels"));
@@ -8425,8 +8455,26 @@ impl App {
         if let Place::Tool(t) = &place {
             let Some(&sheet) = self.pages.get(page) else { return };
             self.to_select();
+            let mut placed = t.placed(page, start, sheet);
+            if let Some(set) = &t.count {
+                // A mark of its count, numbered on from the last: one group, so it moves,
+                // deletes and counts as one.
+                let n = self.next_mark(&t.id, set, page);
+                let one = placed.len() > 1;
+                let mark = annot::Count::fresh_mark();
+                for a in &mut placed {
+                    annot::Count::mark(a, &t.id, &t.name, mark, set, n);
+                    if one {
+                        a.group = Some(u64::MAX);
+                    }
+                }
+            }
             // As copies are: unlocked, new, grouped as they were saved.
-            self.add_copies_as(t.placed(page, start, sheet), Some(page), Vec2::ZERO, false);
+            self.add_copies_as(placed, Some(page), Vec2::ZERO, false);
+            if t.count.is_some() {
+                // Counting goes on, click after click, until Esc.
+                self.placing = Some(place);
+            }
             return;
         }
         if matches!(place, Place::Date) && self.date_text.trim().is_empty() {
@@ -8509,6 +8557,7 @@ impl App {
         }
         for &p in &pages {
             let d = stamps::corner_offset(bounds, self.pages[src_page], self.pages[p]);
+            let from = self.annots.len();
             for a in &src {
                 let mut b = Annot { id: self.next_id, page: p, group: grouped.then_some(g), info: a.info.copied(), ..a.clone() };
                 b.style.locked = false;
@@ -8516,6 +8565,7 @@ impl App {
                 b.translate(d);
                 self.annots.push(b);
             }
+            annot::Count::refresh_marks(&mut self.annots[from..]);
             g += 1;
         }
         self.changed();
@@ -8573,7 +8623,7 @@ impl App {
             Action::SyncSplit => self.prefs.split_sync != SplitSync::Off,
             Action::Properties => self.info_pop.is_some() || self.prefs.props_pinned,
             Action::Notify => self.notify.is_some(),
-            Action::SetDefault | Action::SaveTool => false,
+            Action::SetDefault | Action::SaveTool | Action::Renumber => false,
             Action::Snap => self.prefs.snap,
             Action::Overview => self.overview,
             Action::Find => self.find.open,
@@ -8605,6 +8655,7 @@ impl App {
             Action::Export => self.path.is_some(),
             Action::Stamps => true,
             Action::SyncSplit => self.other.is_some(),
+            Action::Renumber => self.annots.iter().any(|a| a.info.count.is_some()),
             _ => doc,
         }
     }
@@ -8635,6 +8686,7 @@ impl App {
             Action::Notify => self.open_notify(),
             Action::SetDefault => self.set_default(),
             Action::SaveTool => self.save_tool(),
+            Action::Renumber => self.renumber(),
             Action::InsertPage => {
                 let last = *self.action_pages().last().unwrap_or(&0);
                 self.insert_blank(last, true);
@@ -10256,6 +10308,10 @@ impl App {
                             ui.label(format!("{} selected", self.selected.len()));
                             ui.separator();
                         }
+                        if let Some(c) = self.count_status() {
+                            ui.label(c).on_hover_text("A count: each mark the tool places, numbered as placed · Renumber puts them in reading order");
+                            ui.separator();
+                        }
                     }
                     if self.read_only && self.path.is_some() {
                         ui.colored_label(Color32::from_rgb(230, 80, 60), format!("NOT AUTOSAVING: {}", self.read_only_why));
@@ -10286,6 +10342,11 @@ impl App {
         }
         if self.building.is_some() {
             return Some("Click the next point · double-click or Enter finishes · Backspace takes back a point · Esc cancels");
+        }
+        match &self.placing {
+            Some(Place::Tool(t)) if t.count.is_some() => return Some("Counting: click to place the next mark · Esc ends"),
+            Some(_) => return Some("Click on the sheet to place it · Esc cancels"),
+            None => {}
         }
         Some(match self.tool {
             Tool::Select if self.selected.is_empty() && self.form.iter().any(|f| !f.read_only) => "Click a form field to fill it in · Tab goes on to the next",
@@ -11688,7 +11749,11 @@ impl App {
             ui.painter().galley(pos2(name_rect.min.x, rect.center().y - galley.size().y / 2.0), galley, color);
         }
         let n = t.markups.len();
-        let more = if i.is_some() { "Right-click to rename, move or remove it." } else { "From the team folder." };
+        let more = if i.is_some() { "Right-click to rename, move, count with or remove it." } else { "From the team folder." };
+        let more = match &t.count {
+            Some(c) => format!("Counts what it places (next here: {}). {more}", c.label(self.next_mark(&t.id, c, self.current_page()))),
+            None => more.to_string(),
+        };
         let resp = resp.on_hover_text(format!("{n} markup{}. Click, then click on the sheet to place it. {more}", if n == 1 { "" } else { "s" }));
         if resp.clicked() {
             self.place_tool(r);
@@ -11706,6 +11771,10 @@ impl App {
             }
             if ui.button("Move down").clicked() {
                 out = ToolRow::Down;
+                ui.close();
+            }
+            if ui.button("Count…").on_hover_text("Number each mark it places, with a label if you like").clicked() {
+                self.count_tool = Some(t.id.clone());
                 ui.close();
             }
             if ui.button("Remove").on_hover_text("Markups already placed stay").clicked() {
@@ -11728,6 +11797,200 @@ impl App {
             ToolRef::Own(i) => self.chest.tools.get(i),
             ToolRef::Team(s, i) => self.team_tools.get(s).and_then(|set| set.tools.get(i)),
         }
+    }
+
+    /// The number the next mark of the count `id` gets on `page`: one past the
+    /// highest there is (gaps kept, as placed), else the count's start.
+    fn next_mark(&self, id: &str, set: &annot::CountSet, page: usize) -> u32 {
+        let marks = self.annots.iter().filter_map(|a| a.info.count.as_ref().filter(|c| c.tool == id).map(|c| (a.page, c.n)));
+        marks.filter(|(p, _)| !set.per_page || *p == page).map(|(_, n)| n).max().map_or(set.start, |n| n.saturating_add(1))
+    }
+
+    /// How many marks of the count `id` there are on `page` and in all (a
+    /// placing's markups counted once).
+    fn count_of(&self, id: &str, page: usize) -> (usize, usize) {
+        let marks: HashSet<(usize, u64)> = self.annots.iter().filter_map(|a| a.info.count.as_ref().filter(|c| c.tool == id).map(|c| (a.page, c.mark))).collect();
+        (marks.iter().filter(|m| m.0 == page).count(), marks.len())
+    }
+
+    /// The status bar's line on a count: of the counting tool being placed, else
+    /// of the selected marks (one count's).
+    fn count_status(&self) -> Option<String> {
+        let page = self.current_page();
+        if let Some(Place::Tool(t)) = &self.placing {
+            let set = t.count.as_ref()?;
+            let (here, all) = self.count_of(&t.id, page);
+            return Some(format!("{}: {here} on this page · {all} in all · next {}", t.name, set.label(self.next_mark(&t.id, set, page))));
+        }
+        let mut counts = self.annots.iter().filter(|a| self.selected.contains(&a.id)).filter_map(|a| a.info.count.as_ref());
+        let c = counts.next()?;
+        if counts.any(|d| d.tool != c.tool) {
+            return None;
+        }
+        let (here, all) = self.count_of(&c.tool, page);
+        Some(format!("{}: {here} on this page · {all} in all", c.name))
+    }
+
+    /// The count settings of one's own tool `count_tool`, in a window of their own.
+    fn count_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.count_tool.clone() else { return };
+        let Some((i, t)) = self.chest.tools.iter().enumerate().find(|(_, t)| t.id == id).map(|(i, t)| (i, t.clone())) else {
+            self.count_tool = None;
+            return;
+        };
+        let mut open = true;
+        let mut set = t.count.clone();
+        egui::Window::new(format!("Count: {}", t.name)).id(egui::Id::new("greenline-count")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let mut on = set.is_some();
+            if ui.checkbox(&mut on, "Count what it places").on_hover_text("Each placing a numbered mark; the status bar shows how many").changed() {
+                set = on.then(annot::CountSet::default);
+            }
+            if let Some(c) = set.as_mut() {
+                ui.checkbox(&mut c.sequence, "Label each mark").on_hover_text("Prefix, number and suffix in its subject; a note's {n} becomes the label too");
+                ui.add_enabled_ui(c.sequence, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Prefix");
+                        ui.add(egui::TextEdit::singleline(&mut c.prefix).desired_width(60.0).char_limit(MAX_COUNT_AFFIX));
+                        ui.label("Suffix");
+                        ui.add(egui::TextEdit::singleline(&mut c.suffix).desired_width(60.0).char_limit(MAX_COUNT_AFFIX));
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Start at");
+                    ui.add(egui::DragValue::new(&mut c.start).range(0..=999_999));
+                });
+                ui.checkbox(&mut c.per_page, "Start again on each page");
+                ui.weak(format!("First mark: {}", c.label(c.start)));
+            }
+        });
+        if set != t.count {
+            self.chest.tools[i].count = set;
+            // Being placed: on with the new count.
+            if matches!(&self.placing, Some(Place::Tool(p)) if *p == t) {
+                self.placing = Some(Place::Tool(self.chest.tools[i].clone()));
+            }
+            self.save_chest();
+        }
+        if !open {
+            self.count_tool = None;
+        }
+    }
+
+    /// The count settings of the tool `id`, if it's one's own or the team's.
+    fn count_set(&self, id: &str) -> Option<annot::CountSet> {
+        let team = self.team_tools.iter().flat_map(|s| s.tools.iter());
+        self.chest.tools.iter().chain(team).find(|t| t.id == id).and_then(|t| t.count.clone())
+    }
+
+    /// Renumbers the counts of the selected marks (every count, with none
+    /// selected) in reading order, page by page, from each count's start (on
+    /// each page again, if it counts per page), as its tool counts now (else as
+    /// its marks were). Locked and flattened marks keep their numbers, which
+    /// the others go round.
+    fn renumber(&mut self) {
+        let of_selected: HashSet<String> = self.annots.iter().filter(|a| self.selected.contains(&a.id)).filter_map(|a| a.info.count.as_ref().map(|c| c.tool.clone())).collect();
+        let picked = if of_selected.is_empty() { self.annots.iter().filter_map(|a| a.info.count.as_ref().map(|c| c.tool.clone())).collect() } else { of_selected };
+        if picked.is_empty() {
+            self.toast("No counted marks to renumber: place them with a tool that counts (right-click a tool ▸ Count…)".into());
+            return;
+        }
+        let sets: HashMap<String, annot::CountSet> = picked
+            .iter()
+            .map(|t| {
+                let marked = self.annots.iter().find_map(|a| a.info.count.as_ref().filter(|c| &c.tool == t)).map(|c| c.set.clone()).unwrap_or_default();
+                (t.clone(), self.count_set(t).unwrap_or(marked))
+            })
+            .collect();
+        // Each mark (a count's placing) on its page: where it reaches, its
+        // number, and whether it's held (locked or flattened).
+        struct Mark {
+            tool: String,
+            page: usize,
+            mark: u64,
+            at: Rect,
+            n: u32,
+            held: bool,
+        }
+        let mut marks: Vec<Mark> = Vec::new();
+        let mut index: HashMap<(String, usize, u64), usize> = HashMap::new();
+        for a in &self.annots {
+            let Some(c) = a.info.count.as_ref().filter(|c| picked.contains(&c.tool)) else { continue };
+            let held = a.style.locked || a.style.flat;
+            match index.get(&(c.tool.clone(), a.page, c.mark)) {
+                Some(&k) => {
+                    marks[k].at = marks[k].at.union(a.bounds());
+                    marks[k].held |= held;
+                }
+                None => {
+                    index.insert((c.tool.clone(), a.page, c.mark), marks.len());
+                    marks.push(Mark { tool: c.tool.clone(), page: a.page, mark: c.mark, at: a.bounds(), n: c.n, held });
+                }
+            }
+        }
+        // Reading order: rows down the page (a mark joins the row whose first
+        // mark its middle falls beside), left to right along each.
+        let mut order: Vec<usize> = (0..marks.len()).collect();
+        order.sort_by(|&a, &b| (&marks[a].tool, marks[a].page).cmp(&(&marks[b].tool, marks[b].page)).then(marks[a].at.min.y.total_cmp(&marks[b].at.min.y)));
+        let mut row_of = vec![0usize; marks.len()];
+        let mut row = 0;
+        let mut reach = f32::NEG_INFINITY;
+        let mut last: Option<(&String, usize)> = None;
+        for &k in &order {
+            let m = &marks[k];
+            // Measured against the row's first (topmost) mark, so a tall one can't draw a column in.
+            if last != Some((&m.tool, m.page)) || m.at.center().y > reach {
+                row += 1;
+                reach = m.at.max.y;
+                last = Some((&m.tool, m.page));
+            }
+            row_of[k] = row;
+        }
+        order.sort_by(|&a, &b| row_of[a].cmp(&row_of[b]).then(marks[a].at.min.x.total_cmp(&marks[b].at.min.x)));
+        // Numbers held marks keep, which the rest skip.
+        let scope = |m: &Mark| (m.tool.clone(), sets[&m.tool].per_page.then_some(m.page));
+        let mut held: HashMap<(String, Option<usize>), HashSet<u32>> = HashMap::new();
+        for m in marks.iter().filter(|m| m.held) {
+            held.entry(scope(m)).or_default().insert(m.n);
+        }
+        let mut next: HashMap<(String, Option<usize>), u32> = HashMap::new();
+        let mut numbers: HashMap<(String, usize, u64), u32> = HashMap::new();
+        for &k in &order {
+            let m = &marks[k];
+            if m.held {
+                continue;
+            }
+            let s = scope(m);
+            let taken = held.get(&s);
+            let n = next.entry(s).or_insert(sets[&m.tool].start);
+            while taken.is_some_and(|t| t.contains(n)) {
+                *n = n.saturating_add(1);
+            }
+            numbers.insert((m.tool.clone(), m.page, m.mark), *n);
+            *n = n.saturating_add(1);
+        }
+        let mut changes = Vec::new();
+        for (k, a) in self.annots.iter().enumerate() {
+            let Some(c) = a.info.count.as_ref() else { continue };
+            if let Some(&n) = numbers.get(&(c.tool.clone(), a.page, c.mark)) {
+                if n != c.n || c.set != sets[&c.tool] {
+                    changes.push((k, n));
+                }
+            }
+        }
+        let kept = marks.iter().filter(|m| m.held).count();
+        let kept = if kept > 0 { format!(" ({kept} locked or flattened kept theirs)") } else { String::new() };
+        if changes.is_empty() {
+            self.toast(format!("Already numbered in order{kept}"));
+            return;
+        }
+        self.snapshot();
+        for &(k, n) in &changes {
+            let set = self.annots[k].info.count.as_ref().map(|c| sets[&c.tool].clone()).unwrap_or_default();
+            annot::Count::number(&mut self.annots[k], n, &set);
+        }
+        self.changed();
+        let n = changes.len();
+        self.toast(format!("Renumbered {n} markup{}{kept}", if n == 1 { "" } else { "s" }));
     }
 
     /// Starts placing a saved tool.
@@ -11921,6 +12184,9 @@ impl App {
             if let Some(t) = a.info.when() {
                 parts.push(self.local_date(t));
             }
+        }
+        if let Some(c) = &a.info.count {
+            parts.push(format!("{} {}", c.name, c.set.label(c.n)));
         }
         if cols.lock && a.style.locked {
             parts.push("🔒".into());
@@ -12302,6 +12568,7 @@ impl eframe::App for App {
         self.find_bar(&ctx);
         self.new_doc_window(&ctx);
         self.notify_window(&ctx);
+        self.count_window(&ctx);
         self.insert_window(&ctx);
         self.rotate_window(&ctx);
         self.page_op();
@@ -13312,6 +13579,198 @@ mod tests {
     /// Replies go under a markup (a locked one too) by you, now, as an undo step; they
     /// don't make the markup changed, aren't copied with it, and show in the list and CSV.
     /// Set as default: a markup's look is its tool's from then on, after a restart too.
+    #[test]
+    fn counting_tools_number_what_they_place() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("greenline-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.chest.path = Some(dir.join("tools.json"));
+        app.pages.push(vec2(600.0, 800.0));
+        app.page_y.push(820.0);
+        app.pages.push(vec2(600.0, 800.0));
+        app.page_y.push(820.0 * 2.0);
+        let a = app.add(0, Kind::Ellipse { rect: Rect::from_min_size(pos2(100.0, 100.0), vec2(20.0, 20.0)) });
+        let b = app.add(0, Kind::Text { pos: pos2(125.0, 100.0), box_w: 60.0, text: "Test {n}".into(), size: 10.0 });
+        app.find_mut(a).unwrap().info.subject = "Test cut".into();
+        app.selected = vec![a, b];
+        app.save_tool();
+        app.renaming_tool = None;
+        let mut t = app.chest.tools[0].clone();
+        assert!(!t.id.is_empty());
+        t.count = Some(annot::CountSet { sequence: true, prefix: "T-".into(), ..Default::default() });
+        app.chest.tools[0] = t.clone();
+        app.annots.clear();
+        app.start_placing(Place::Tool(t.clone()));
+        for (page, at) in [(0, pos2(300.0, 300.0)), (0, pos2(100.0, 100.0)), (1, pos2(200.0, 200.0))] {
+            app.place(page, at, at);
+            assert!(app.placing.is_some(), "counting goes on");
+        }
+        let mark = |app: &App, page: usize, at: Pos2| {
+            let a: Vec<&Annot> = app.annots.iter().filter(|a| a.page == page && a.bounds().expand(30.0).contains(at)).collect();
+            (a.iter().map(|a| a.info.count.as_ref().unwrap().n).collect::<Vec<_>>(), a.iter().map(|a| a.info.subject.clone()).collect::<Vec<_>>(), a.iter().map(|a| a.text().to_string()).collect::<Vec<_>>())
+        };
+        let (n, subj, text) = mark(&app, 0, pos2(300.0, 300.0));
+        assert_eq!(n, vec![1, 1], "one placing, one number");
+        assert_eq!(subj, vec!["Test cut T-1".to_string(), "T-1".to_string()]);
+        assert!(text.contains(&"Test T-1".to_string()));
+        assert_eq!(mark(&app, 1, pos2(200.0, 200.0)).0, vec![3, 3], "counted across pages");
+        assert_eq!(app.count_of(&t.id, 0), (2, 3), "a group counts once");
+        assert!(app.annots.iter().all(|a| a.group.is_some()));
+        assert!(app.count_status().unwrap().contains("next T-4"));
+        // Reading order: the one placed second (higher up) becomes 1.
+        app.selected.clear();
+        app.renumber();
+        assert_eq!(mark(&app, 0, pos2(100.0, 100.0)).0, vec![1, 1]);
+        assert_eq!(mark(&app, 0, pos2(300.0, 300.0)).2.iter().filter(|t| t.as_str() == "Test T-2").count(), 1);
+        // Words changed by hand stay as they are.
+        let k = app.annots.iter().position(|a| a.page == 1 && !a.text().is_empty()).unwrap();
+        app.annots[k].kind = Kind::Text { pos: pos2(200.0, 200.0), box_w: 60.0, text: "Moved here".into(), size: 10.0 };
+        let gone: Vec<u64> = app.annots.iter().filter(|a| a.page == 0 && a.info.count.as_ref().unwrap().n == 1).map(|a| a.id).collect();
+        app.annots.retain(|a| !gone.contains(&a.id));
+        app.renumber();
+        assert_eq!(mark(&app, 1, pos2(200.0, 200.0)).0, vec![2, 2]);
+        assert!(app.annots.iter().any(|a| a.text() == "Moved here"));
+        app.undo();
+        assert_eq!(mark(&app, 1, pos2(200.0, 200.0)).0, vec![3, 3], "one undo step");
+        // Copies are marks of their own: pasted, copied to a page, or pasted back after cutting and undoing.
+        let before = app.count_of(&t.id, 0).1;
+        app.selected = app.annots.iter().filter(|a| a.page == 0).map(|a| a.id).take(2).collect();
+        let lead_page = app.lead().unwrap().page;
+        app.copy_selection_to(&[1]);
+        app.copy_selection_to(&[1]);
+        assert_eq!(app.count_of(&t.id, 0).1, before + 2, "copied to a page twice: two more (page {lead_page})");
+        let ctx = egui::Context::default();
+        app.selected = app.annots.iter().filter(|a| a.page == 0).map(|a| a.id).take(2).collect();
+        let n0 = app.count_of(&t.id, 0).1;
+        app.copy_selection(&ctx, true);
+        assert_eq!(app.count_of(&t.id, 0).1, n0 - 1, "cut");
+        app.undo();
+        let text = app.clip.as_ref().unwrap().0.clone();
+        app.paste(text, None);
+        assert_eq!(app.count_of(&t.id, 0).1, n0 + 1, "back after an undo, and pasted: two marks");
+        // Each page on its own.
+        let mut per = t.clone();
+        per.count = Some(annot::CountSet { per_page: true, start: 10, ..Default::default() });
+        assert_eq!(app.next_mark(&per.id, per.count.as_ref().unwrap(), 1), 4, "on from the highest on that page");
+        app.annots.retain(|a| a.page == 0);
+        assert_eq!(app.next_mark(&per.id, per.count.as_ref().unwrap(), 1), 10, "from its start on a page with none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renumbering_goes_round_held_marks_and_other_counts() {
+        let mut app = app();
+        app.pages.push(vec2(600.0, 800.0));
+        app.page_y.push(820.0);
+        let set = annot::CountSet::default();
+        let mut place = |app: &mut App, tool: &str, at: Pos2, n: u32| -> u64 {
+            let id = app.add(0, Kind::Ellipse { rect: Rect::from_min_size(at, vec2(10.0, 10.0)) });
+            let a = app.find_mut(id).unwrap();
+            annot::Count::mark(a, tool, tool, id, &set, n);
+            id
+        };
+        // Down the page: a locked 3, then 1 and 2.
+        let l = place(&mut app, "a", pos2(100.0, 100.0), 3);
+        let x = place(&mut app, "a", pos2(100.0, 200.0), 1);
+        let y = place(&mut app, "a", pos2(100.0, 300.0), 2);
+        app.find_mut(l).unwrap().style.locked = true;
+        // Another count's mark grouped with one of these.
+        let b = place(&mut app, "b", pos2(150.0, 300.0), 1);
+        app.selected = vec![y, b];
+        app.group_selected();
+        assert_eq!(app.count_of("a", 0), (3, 3), "grouping doesn't change a count");
+        app.selected.clear();
+        app.renumber();
+        let n = |app: &App, id: u64| app.find(id).unwrap().info.count.as_ref().unwrap().n;
+        assert_eq!((n(&app, l), n(&app, x), n(&app, y), n(&app, b)), (3, 1, 2, 1), "1 and 2 go round the locked 3, and b keeps its own");
+        // Grouping two marks of one count: still two marks, numbered apart.
+        app.selected = vec![x, y];
+        app.group_selected();
+        assert_eq!(app.count_of("a", 0), (3, 3));
+        app.find_mut(x).unwrap().info.count.as_mut().unwrap().n = 7;
+        app.selected.clear();
+        app.renumber();
+        assert_eq!((n(&app, x), n(&app, y)), (1, 2));
+        // A row: marks level with each other number left to right, though their tops differ a little.
+        let r = place(&mut app, "c", pos2(300.0, 500.0), 1);
+        let q = place(&mut app, "c", pos2(200.0, 504.0), 2);
+        app.renumber();
+        assert_eq!((n(&app, q), n(&app, r)), (1, 2));
+    }
+
+    #[test]
+    fn a_numbered_note_keeps_its_formatting() {
+        let mut app = app();
+        let id = app.add(0, Kind::Text { pos: Pos2::ZERO, box_w: 200.0, text: "{n} BOLD".into(), size: 10.0 });
+        let mut a = app.find(id).unwrap().clone();
+        let plain = annot::Fmt::default();
+        let bold = annot::Fmt { bold: true, ..plain };
+        let mut f = vec![plain; 4];
+        f.extend([bold; 4]);
+        a.style.set_fmts(&f);
+        let set = annot::CountSet { sequence: true, prefix: "LONG-PREFIX-".into(), ..Default::default() };
+        annot::Count::mark(&mut a, "t", "t", 1, &set, 1);
+        assert_eq!(a.text(), "LONG-PREFIX-1 BOLD");
+        let f = a.style.fmts(a.text().chars().count());
+        assert!(f[..14].iter().all(|x| !x.bold) && f[14..].iter().all(|x| x.bold), "{f:?}");
+        annot::Count::number(&mut a, 10, &set);
+        assert_eq!(a.text(), "LONG-PREFIX-10 BOLD");
+        let f = a.style.fmts(a.text().chars().count());
+        assert!(f[..15].iter().all(|x| !x.bold) && f[15..].iter().all(|x| x.bold), "{f:?}");
+        // Saved as a tool again: its {n} back.
+        let t = crate::chest::make("x", std::slice::from_ref(&a));
+        assert_eq!(t.markups[0].text(), "{n} BOLD");
+        assert!(t.markups[0].info.count.is_none() && t.markups[0].info.subject.is_empty());
+        // A subject cleared by hand stays cleared.
+        a.info.subject.clear();
+        annot::Count::number(&mut a, 11, &set);
+        assert!(a.info.subject.is_empty());
+    }
+
+    #[test]
+    fn count_settings_take_typing() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("greenline-countwin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.chest.path = Some(dir.join("tools.json"));
+        let e = app.add(0, Kind::Ellipse { rect: Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0)) });
+        let e = app.find(e).unwrap().clone();
+        app.annots.clear();
+        let mut t = crate::chest::make("Test", &[e]);
+        t.id = "t1".into();
+        t.count = Some(annot::CountSet { sequence: true, ..Default::default() });
+        app.chest.tools.push(t);
+        app.count_tool = Some("t1".into());
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))), ..Default::default() };
+            ctx.run_ui(input, |ui| app.count_window(ui.ctx())).textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        // The prefix box: focused by a click on it, then typed in.
+        assert!(ctx.memory(|m| m.focused()).is_none());
+        let win = ctx.memory(|m| m.area_rect(egui::Id::new("greenline-count"))).expect("the window shows");
+        // Click where the prefix box sits: the row after the two checkboxes.
+        let mut at = None;
+        for y in (win.min.y as i32..win.max.y as i32).step_by(2) {
+            let p = pos2(win.min.x + 70.0, y as f32);
+            frame(&mut app, vec![egui::Event::PointerMoved(p), egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+            if ctx.memory(|m| m.focused()).is_some() {
+                at = Some(p);
+                break;
+            }
+        }
+        assert!(at.is_some(), "a box takes the click");
+        frame(&mut app, vec![egui::Event::Text("T-".into())]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.chest.tools[0].count.as_ref().unwrap().prefix, "T-", "typed, kept, saved");
+        assert_eq!(app.count_tool.as_deref(), Some("t1"), "still open");
+        assert_eq!(crate::chest::Chest::load_from(&dir.join("tools.json")).tools[0].count, app.chest.tools[0].count);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn saved_tools_place_their_markups_together() {
         let mut app = app();

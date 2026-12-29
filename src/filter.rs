@@ -26,10 +26,13 @@ enum Term {
     Replies,
     /// Someone tagged (`@Name`) in its comment or a reply.
     Tag(String),
+    /// A mark of a count whose tool's name has this.
+    Count(String),
+    Counted,
 }
 
 /// The keys a term can start with, for the box's hint and the help.
-pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, is:locked, has:comment, has:reply, tag:name or tag:me; - in front leaves out";
+pub const KEYS: &str = "author: subject: type: color: page:4 or page:2-5, count:name, is:counted, is:locked, has:comment, has:reply, tag:name or tag:me; - in front leaves out";
 
 impl Filter {
     /// Reads the box: words and terms split at spaces ("quoted words" stay together),
@@ -52,6 +55,8 @@ impl Filter {
                 Some(("subject" | "subj", v)) if !v.is_empty() => Term::Subject(v.into()),
                 Some(("type" | "kind", v)) if !v.is_empty() => Term::Type(v.into()),
                 Some(("color" | "colour", v)) if !v.is_empty() => Term::Color(v.into()),
+                Some(("count", v)) if !v.is_empty() => Term::Count(v.into()),
+                Some(("is", "counted")) => Term::Counted,
                 Some(("is", "locked")) => Term::Locked,
                 Some(("is", "unlocked")) => {
                     terms.push((!not, Term::Locked));
@@ -88,6 +93,8 @@ impl Filter {
                 Term::Color(w) => has(color_name(a.color).unwrap_or("custom"), w),
                 Term::Page(from, to) => (*from..=*to).contains(&(a.page + 1)),
                 Term::Locked => a.style.locked,
+                Term::Count(w) => a.info.count.as_ref().is_some_and(|c| has(&c.name, w)),
+                Term::Counted => a.info.count.is_some(),
                 Term::Comment => !note.trim().is_empty(),
                 Term::Replies => !a.info.replies.is_empty(),
                 Term::Tag(w) => {

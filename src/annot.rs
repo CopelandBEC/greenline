@@ -65,6 +65,174 @@ pub struct Info {
     /// (a reply doesn't change it), and not copied with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
+    /// Placed by a counting tool: which count, and its number there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<Count>,
+}
+
+/// How a tool counts what it places (`chest::Saved::count`): numbered from
+/// `start` (on each page again, if `per_page`), and with a sequence each mark
+/// labelled `prefix` + number + `suffix` in its subject and in its notes'
+/// `{n}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CountSet {
+    pub sequence: bool,
+    pub prefix: String,
+    pub suffix: String,
+    pub start: u32,
+    pub per_page: bool,
+}
+
+impl Default for CountSet {
+    fn default() -> Self {
+        CountSet { sequence: false, prefix: String::new(), suffix: String::new(), start: 1, per_page: false }
+    }
+}
+
+impl CountSet {
+    /// What mark `n` is called: its number, with a sequence's prefix and suffix.
+    pub fn label(&self, n: u32) -> String {
+        if self.sequence {
+            format!("{}{n}{}", self.prefix, self.suffix)
+        } else {
+            n.to_string()
+        }
+    }
+}
+
+/// A mark of a count: placed by the tool `tool` (its id; `name` as it was
+/// then) as mark `mark` (the same in each markup it put down, one placing),
+/// number `n`, counted as the tool said (`set`). `subject` and `text` are its
+/// subject and words as saved (`{n}` where the number goes), to number again
+/// by `Renumber` while they're still as numbered.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Count {
+    pub tool: String,
+    pub name: String,
+    pub mark: u64,
+    pub n: u32,
+    pub set: CountSet,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub subject: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl Count {
+    /// A mark id not given before (time and a running number, hashed).
+    pub fn fresh_mark() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let k = NEXT.fetch_add(1, Ordering::Relaxed);
+        crate::sidecar::fnv(format!("{now}\u{0}{k}\u{0}{}", std::process::id()).as_bytes()) | 1
+    }
+
+    /// Gives the marks among `copies` (copies just made) marks of their own,
+    /// one per mark copied, the markups of each placing kept together.
+    pub fn refresh_marks<'a>(copies: impl IntoIterator<Item = &'a mut Annot>) {
+        let mut fresh: HashMap<(String, u64, usize), u64> = HashMap::new();
+        for a in copies {
+            let page = a.page;
+            if let Some(c) = a.info.count.as_mut() {
+                c.mark = *fresh.entry((c.tool.clone(), c.mark, page)).or_insert_with(Count::fresh_mark);
+            }
+        }
+    }
+
+    /// Mark `n`'s subject, with a sequence: the saved one's `{n}` filled in, or
+    /// the label after it (alone, if it had none); without, the saved one.
+    pub fn subject_for(&self, n: u32) -> String {
+        let label = self.set.label(n);
+        if !self.set.sequence {
+            self.subject.clone()
+        } else if self.subject.contains("{n}") {
+            self.subject.replace("{n}", &label)
+        } else if self.subject.trim().is_empty() {
+            label
+        } else {
+            format!("{} {label}", self.subject.trim_end())
+        }
+    }
+
+    /// Numbers `a` (a mark) as mark `n` counted as `set`: its subject and its
+    /// words' `{n}`, each left alone once changed by hand from what it was
+    /// numbered (and its formatting kept on the same words).
+    pub fn number(a: &mut Annot, n: u32, set: &CountSet) {
+        Self::numbered(a, n, set, false);
+    }
+
+    fn numbered(a: &mut Annot, n: u32, set: &CountSet, fresh: bool) {
+        let Some(c) = a.info.count.as_mut() else { return };
+        let (old_subject, old_label) = (c.subject_for(c.n), c.set.label(c.n));
+        c.n = n;
+        c.set = set.clone();
+        let (subject, label) = (c.subject_for(n), c.set.label(n));
+        let saved = c.text.clone();
+        if fresh || a.info.subject == old_subject {
+            a.info.subject = subject;
+        }
+        let Some(saved) = saved else { return };
+        let token = if a.text() == saved {
+            "{n}".to_string()
+        } else if !fresh && a.text() == saved.replace("{n}", &old_label) {
+            old_label
+        } else {
+            return;
+        };
+        Self::swap(a, &saved, &token, &label);
+    }
+
+    /// `a`'s words, which are `saved` with `from` for each `{n}`, with `to`
+    /// instead: the words around each keep their formatting, and each `to`
+    /// takes its `from`'s.
+    fn swap(a: &mut Annot, saved: &str, from: &str, to: &str) {
+        let fmts = a.style.fmts(a.text().chars().count());
+        let whole = a.style.whole();
+        let mut out = Vec::new();
+        let mut at = 0;
+        for (i, piece) in saved.split("{n}").enumerate() {
+            if i > 0 {
+                let f = fmts.get(at).or(if at > 0 { fmts.get(at - 1) } else { None }).copied().unwrap_or(whole);
+                out.extend(std::iter::repeat_n(f, to.chars().count()));
+                at += from.chars().count();
+            }
+            let k = piece.chars().count();
+            out.extend((at..at + k).map(|j| fmts.get(j).copied().unwrap_or(whole)));
+            at += k;
+        }
+        if let Some(text) = a.text_mut() {
+            *text = saved.replace("{n}", to);
+        }
+        if !a.style.runs.is_empty() {
+            a.style.set_fmts(&out);
+        }
+    }
+
+    /// Makes `a` (as a tool placed it) mark `mark`, number `n`, of the tool
+    /// `id` (`name`).
+    pub fn mark(a: &mut Annot, id: &str, name: &str, mark: u64, set: &CountSet, n: u32) {
+        let text = a.text().contains("{n}").then(|| a.text().to_string());
+        a.info.count = Some(Count { tool: id.into(), name: name.into(), mark, n, set: set.clone(), subject: a.info.subject.clone(), text });
+        Self::numbered(a, n, set, true);
+    }
+
+    /// `a` as its tool saved it: its subject and words with `{n}` again, where
+    /// they're still as numbered.
+    pub fn unnumber(a: &mut Annot) {
+        let Some(c) = a.info.count.take() else { return };
+        if a.info.subject == c.subject_for(c.n) {
+            a.info.subject = c.subject.clone();
+        }
+        if let Some(saved) = &c.text {
+            let label = c.set.label(c.n);
+            if a.text() == saved.replace("{n}", &label) {
+                Self::swap(a, saved, &label, "{n}");
+            }
+        }
+    }
 }
 
 /// A reply on a markup: who wrote what, when.
@@ -173,7 +341,7 @@ impl Info {
 
     /// A copy's properties: its subject and comment; who made it and when are the copy's own.
     pub fn copied(&self) -> Info {
-        Info { subject: self.subject.clone(), comment: self.comment.clone(), ..Info::default() }
+        Info { subject: self.subject.clone(), comment: self.comment.clone(), count: self.count.clone(), ..Info::default() }
     }
 
     /// Whether it has a comment of its own: not a note (its text is) nor a
