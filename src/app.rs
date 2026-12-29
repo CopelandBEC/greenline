@@ -945,6 +945,9 @@ pub struct App {
     palette: Option<Palette>,
     /// A paste asked for from a menu (in place?, where): the clipboard comes as an event.
     paste_req: Option<(bool, Option<Pos2>)>,
+    /// Frames left for the clipboard's answer to `paste_req` (it comes the frame after it's asked
+    /// for, or not at all: an empty clipboard), after which the ask is dropped.
+    paste_asked: u8,
     /// Pages' characters and their boxes (document generation, page), for highlighting text.
     page_chars: HashMap<(u64, usize), Arc<Vec<(char, Rect)>>>,
     /// Pages whose characters are on their way (`Req::Chars`).
@@ -1245,6 +1248,7 @@ impl App {
             tool_drag: false,
             palette: None,
             paste_req: None,
+            paste_asked: 0,
             page_chars: HashMap::new(),
             chars_asked: HashSet::new(),
             page_segs: HashMap::new(),
@@ -6127,11 +6131,13 @@ impl App {
                 let at = ui.ctx().memory(|m| m.data.get_temp::<Pos2>(egui::Id::unique("greenline-menu-at")));
                 if ui.add(egui::Button::new("Paste").shortcut_text("Ctrl+V")).on_hover_text("Markups copied (here, or in another tab), or text from another program as a note").clicked() {
                     self.paste_req = Some((false, at));
+                    self.paste_asked = 2;
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.close();
                 }
                 if ui.add(egui::Button::new("Paste in place").shortcut_text("Ctrl+Shift+V")).on_hover_text("The markups copied, where they were copied from").clicked() {
                     self.paste_req = Some((true, at));
+                    self.paste_asked = 2;
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.close();
                 }
@@ -6414,6 +6420,14 @@ impl App {
         // modifiers for its own reading only: egui keeps them between frames.
         let held = ctx.input(|i| i.modifiers);
         self.read_shortcuts(ctx);
+        // An ask for the clipboard not answered by now won't be (nothing on it): a picture
+        // pasted later with Ctrl+V isn't taken for its answer.
+        if self.paste_asked > 0 {
+            self.paste_asked -= 1;
+            if self.paste_asked == 0 {
+                self.paste_req = None;
+            }
+        }
         if std::mem::take(&mut self.stood_in) {
             ctx.input_mut(|i| i.modifiers = held);
         }
@@ -6483,10 +6497,12 @@ impl App {
                     egui::Event::Copy => self.copy_selection(ctx, false),
                     egui::Event::Cut => self.copy_selection(ctx, true),
                     // Ctrl+Shift+V comes as its key alone (egui-winit 0.37 takes only a bare Ctrl+V for
-                    // a paste): the clipboard's text asked for, to paste in place. Its release
-                    // places a picture if that's all there is (the text, if any, comes first).
+                    // a paste): the clipboard asked for, answered after this frame by its text
+                    // (`Paste`, in place) or a picture alone (`PasteImage`). Its release does nothing.
                     egui::Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.command && modifiers.shift && !modifiers.alt => {
                         self.paste_req = Some((true, None));
+                        self.paste_asked = 2;
+                        self.v_key.0 = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     }
                     egui::Event::Key { key: Key::V, pressed: true, .. } => self.v_key.0 = true,
@@ -6496,18 +6512,26 @@ impl App {
                     // (whichever of Ctrl and V comes up first).
                     egui::Event::Key { key: Key::V, pressed: false, .. } => {
                         if std::mem::take(&mut self.v_key) == (false, false) {
-                            // A Ctrl+Shift+V's ask for text, with only a picture there, is done with.
-                            self.paste_req = None;
                             self.paste_picture(at);
+                        }
+                    }
+                    // A picture alone, asked for (Ctrl+Shift+V, the right-click menu). One that comes
+                    // unasked is a Ctrl+V's, placed as its key comes up (read again there, exactly).
+                    egui::Event::PasteImage(_) => {
+                        if let Some((_, menu_at)) = self.paste_req.take() {
+                            self.paste_picture(menu_at.or(at));
                         }
                     }
                     // Ctrl+Shift+V: in place, where they were copied from.
                     egui::Event::Paste(text) => {
-                        self.v_key.1 = true;
-                        // Asked for from the right-click menu: in place or not, where it was opened.
+                        // Asked for from the right-click menu or by Ctrl+Shift+V: in place or not, where it was opened.
                         let (in_place, at) = match self.paste_req.take() {
                             Some((in_place, menu_at)) => (in_place, menu_at.or(at)),
-                            None => (ctx.input(|i| i.modifiers.shift), at),
+                            None => {
+                                // A Ctrl+V's: its key coming up places no picture.
+                                self.v_key.1 = true;
+                                (ctx.input(|i| i.modifiers.shift), at)
+                            }
                         };
                         if in_place {
                             self.paste_in_place(text, at);
@@ -16646,11 +16670,31 @@ mod tests {
         assert!((b.bounds().min - app.find(a).unwrap().bounds().min).length() < 0.01, "in place");
         run(&mut app, vec![key(false)]);
         assert_eq!(app.pictures_in_flight, 0, "and no picture after");
-        // Only a picture there: no text comes, and the release places it.
-        run(&mut app, vec![key(true)]);
-        run(&mut app, vec![key(false)]);
+        // A quick tap, press and release in one frame: the text that comes after still goes in place.
+        let n = app.annots.len();
+        run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true), key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert_eq!(app.pictures_in_flight, 0);
+        let text = app.clip.clone().unwrap().0;
+        run(&mut app, vec![egui::Event::Paste(text)]);
+        assert_eq!(app.annots.len(), n + 1);
+        let c = app.find(app.selected[0]).unwrap();
+        assert!((c.bounds().min - app.find(a).unwrap().bounds().min).length() < 0.01, "in place");
+        assert_eq!(app.v_key, (false, false), "a Ctrl+V's picture after isn't held back");
+        // Only a picture there: it comes as such, and is placed.
+        run(&mut app, vec![egui::Event::ModifiersChanged(m), key(true), key(false)]);
+        let img = std::sync::Arc::new(egui::ColorImage::filled([1, 1], Color32::RED));
+        run(&mut app, vec![egui::Event::PasteImage(img.clone())]);
         assert_eq!(app.pictures_in_flight, 1);
         assert_eq!(app.paste_req, None);
+        // One unasked (a Ctrl+V's, read again as its key comes up) isn't placed twice.
+        run(&mut app, vec![egui::Event::PasteImage(img.clone())]);
+        assert_eq!(app.pictures_in_flight, 1);
+        // An ask with nothing on the clipboard to answer it is dropped: a Ctrl+V's picture later is placed once.
+        run(&mut app, vec![key(true), key(false)]);
+        run(&mut app, vec![]);
+        assert_eq!(app.paste_req, None);
+        run(&mut app, vec![egui::Event::PasteImage(img)]);
+        assert_eq!(app.pictures_in_flight, 1);
     }
 
     #[test]
