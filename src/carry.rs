@@ -678,7 +678,17 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
     let most = ours.iter().map(|a| a.id).chain(synced.annots.iter().map(|s| s.annot.id)).max().unwrap_or(0);
     *next_id = (*next_id).max(most + 1);
     let matched = pair(c, synced);
-    if matched.iter().enumerate().any(|(ti, bi)| bi.is_some_and(|bi| synced.annots[bi].annot.page != c.annots[ti].page)) {
+    // Also a markup edited there and found on another page only (no match, and
+    // one from the same markup taken in before left without one).
+    let paired: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
+    let lone = |ti: usize| {
+        let o = c.origins[ti];
+        synced.annots.iter().enumerate().any(|(bi, s)| !paired.contains(&bi) && s.origin[0] == o[0] && s.origin[2] == o[2] && s.annot.page != c.annots[ti].page)
+    };
+    if matched.iter().enumerate().any(|(ti, bi)| match bi {
+        Some(bi) => synced.annots[*bi].annot.page != c.annots[ti].page,
+        None => lone(ti),
+    }) {
         return Some((Merged { pages_moved: true, ..Default::default() }, synced.clone()));
     }
     let mut m = Merged::default();
@@ -728,7 +738,6 @@ pub fn merge(c: &Carried, ours: &mut Vec<Annot>, synced: &Synced, next_id: &mut 
         m.replies += merge_replies(&mut mine.info.replies, &b.info.replies, &t.info.replies);
     }
     // Deleted there.
-    let paired: std::collections::HashSet<usize> = matched.iter().flatten().copied().collect();
     for (_, s) in synced.annots.iter().enumerate().filter(|(bi, _)| !paired.contains(bi)) {
         let Some(at) = ours.iter().position(|a| a.id == s.annot.id) else { continue };
         if same(&ours[at], &s.annot) && ours[at].info.replies == s.annot.info.replies {
@@ -999,6 +1008,14 @@ mod tests {
         assert_eq!(m, Merged { pages_moved: true, ..Default::default() });
         assert_eq!(ours, before);
         assert_eq!(now, synced);
+        // The same with the one on the moved sheet also edited there.
+        let mut both = first.annots.iter().map(|a| Annot { page: 1, color: [9, 9, 9], ..a.clone() }).collect::<Vec<_>>();
+        both[0].page = 0;
+        both[0].color = [0, 0, 0];
+        let synced2 = Synced::of(&carried(vec![rect(1, 0.0), Annot { page: 0, ..rect(2, 100.0) }], vec![[0, 0, 0], [1, 0, 0]]), [1, 2]);
+        let back = carried(both, vec![[0, 0, 0], [1, 0, 0]]);
+        let (m, _) = merge(&back, &mut ours, &synced2, &mut 3).unwrap();
+        assert!(m.pages_moved);
     }
 
 

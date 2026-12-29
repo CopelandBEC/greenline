@@ -13905,7 +13905,9 @@ fn sync_carried(c: carry::Carried, sync: Option<bool>, annots: &mut Vec<Annot>, 
             let moved = now != *base;
             *synced = Some(now);
             // What came in measured to its scale as exported: to the document's now.
-            measure::relabel(annots, scales, units);
+            if m.changed() {
+                measure::relabel(annots, scales, units);
+            }
             (m.changed() || moved, merged_note(&m, annots))
         }
         (Some(true), None) => (false, None),
