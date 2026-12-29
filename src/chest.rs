@@ -159,7 +159,7 @@ pub fn write_set(path: &Path, tools: &[Saved]) -> anyhow::Result<(usize, Option<
         too_big = Some(format!("it has more than {MAX_PICTURES} pictures"));
     } else if tools.len() > MAX_TOOLS {
         too_big = Some(format!("only its first {MAX_TOOLS} tools will be listed"));
-    } else if let Some(t) = tools.iter().find(|t| !serde_json::to_value(t).is_ok_and(|v| sane_json(&v)) || !sane(t)) {
+    } else if let Some(t) = tools.iter().find(|t| !serde_json::to_value(t).is_ok_and(|v| sane_json(&v)) || !sane(t) || tool_cost(t).is_none()) {
         too_big.get_or_insert(format!("\"{}\" is too large to share", t.name));
     }
     Ok((missing, too_big))
@@ -216,6 +216,82 @@ pub fn sane_json(v: &serde_json::Value) -> bool {
     (1..=MAX_MARKUPS).contains(&markups) && go(v, &mut 0)
 }
 
+/// Drawing work a tool may take (points, cloud bumps, dashes, hatch strokes,
+/// roughly), each and all the team's together.
+const MAX_COST: f64 = 300_000.0;
+const MAX_TEAM_COST: f64 = 3_000_000.0;
+/// Pixels of pictures the team's tools may bring in, all told (256 MB decoded).
+const MAX_TEAM_PIXELS: u64 = 64 << 20;
+/// Parts of a line type or hatch a team tool may use.
+const MAX_PATTERN_LINES: usize = 8;
+const MAX_PATTERN_COMPS: usize = 64;
+const MAX_HATCH_PARTS: usize = 256;
+
+/// About how much drawing `a` takes, worked out from its points and look
+/// alone (without drawing it); `None` if its line type or hatch is past what
+/// a team tool may use.
+pub fn cost(a: &Annot) -> Option<f64> {
+    let len = |pts: &[Pos2]| pts.windows(2).map(|w| (w[1] - w[0]).length() as f64).sum::<f64>();
+    let ring = |r: &Rect| 2.0 * (r.width().abs() + r.height().abs()) as f64;
+    let span = |pts: &[Pos2]| pts.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
+    // How far its lines run, how many points it has, and the box it takes.
+    let (run, points, area) = match &a.kind {
+        Kind::Callout { anchor, pos, box_w, text, size, leaders } => {
+            let tips = leaders.iter().map(|t| (*t - *pos).length() as f64).sum::<f64>();
+            let tall = (text.lines().count().max(1) as f32 + text.len() as f32 * size / box_w.max(1.0)) * size;
+            let r = Rect::from_min_size(*pos, egui::vec2(*box_w, tall));
+            (ring(&r) + ((*anchor - *pos).length() as f64) + tips, leaders.len() + text.len() + 4, r)
+        }
+        Kind::Text { pos, box_w, text, size } => {
+            let tall = (text.lines().count().max(1) as f32 + text.len() as f32 * size / box_w.max(1.0)) * size;
+            let r = Rect::from_min_size(*pos, egui::vec2(*box_w, tall));
+            (ring(&r), text.len() + 4, r)
+        }
+        Kind::Cloud { rect } => (ring(rect) * 2.0, (ring(rect) / 2.0) as usize, *rect),
+        Kind::Rect { rect } | Kind::Ellipse { rect } | Kind::Highlight { rect } | Kind::Image { rect, .. } => (ring(rect), 64, *rect),
+        Kind::Arrow { a: p, b } | Kind::Line { a: p, b } => ((*b - *p).length() as f64, 8, span(&[*p, *b])),
+        Kind::Pen { pts } | Kind::Poly { pts, .. } | Kind::Measure { pts, .. } => (len(pts) * 1.1 + 1.0, pts.len() * 2, span(pts)),
+    };
+    let mut work = points as f64 + run / 4.0;
+    if let Some(lt) = &a.style.line {
+        if lt.lines.len() > MAX_PATTERN_LINES || lt.lines.iter().any(|l| l.comps.len() > MAX_PATTERN_COMPS) {
+            return None;
+        }
+        let unit = if lt.scale_with_width { a.width.max(0.0) } else { 1.0 } as f64;
+        for l in &lt.lines {
+            let mut period = 0.0;
+            let mut each = 0.0;
+            for c in &l.comps {
+                match c {
+                    crate::patterns::Comp::Dash(x) | crate::patterns::Comp::Space(x) => period += x.abs() as f64 * unit,
+                    crate::patterns::Comp::Dot => {}
+                    crate::patterns::Comp::Symbol { left, right, stretch, paths, .. } => {
+                        period += ((left + right) * stretch).abs() as f64 * unit;
+                        each += paths.iter().map(|p| p.len()).sum::<usize>() as f64;
+                    }
+                }
+            }
+            // As `patterns::walk` draws it: plain when too fine, at most 20,000 repeats a path.
+            let repeats = if period < 0.5 * (a.width as f64).max(0.2) { 1.0 } else { (run / period).min(20_000.0 * (points.max(1) as f64)) };
+            work += repeats * (l.comps.len() as f64 + each);
+        }
+    }
+    if let Some(h) = &a.style.hatch {
+        let tile = h.pattern.tile * h.scale.max(0.01);
+        if !(tile.x > 0.0 && tile.y > 0.0) || h.pattern.lines.len() + h.pattern.dots.len() > MAX_HATCH_PARTS {
+            return None;
+        }
+        let parts = (h.pattern.lines.len() + h.pattern.dots.len()).max(1) as f64;
+        work += (area.width().abs() as f64 / tile.x as f64 + 2.0) * (area.height().abs() as f64 / tile.y as f64 + 2.0) * parts;
+    }
+    work.is_finite().then_some(work)
+}
+
+/// About how much drawing a whole tool takes (`cost`), if it may be drawn at all.
+pub fn tool_cost(t: &Saved) -> Option<f64> {
+    t.markups.iter().map(cost).sum::<Option<f64>>().filter(|c| *c <= MAX_COST)
+}
+
 /// What `sane_json` can't tell from numbers alone, once read: line widths and
 /// text sizes in range, and not too many hatches.
 pub fn sane(t: &Saved) -> bool {
@@ -230,6 +306,19 @@ pub fn sane(t: &Saved) -> bool {
     !t.markups.is_empty() && t.markups.len() <= MAX_MARKUPS && hatched <= MAX_HATCHED && t.markups.iter().all(ok) && t.bounds().is_finite()
 }
 
+/// Whether a picture of `w` × `h` may come in, counting it if so.
+fn fits(w: u32, h: u32, pixels: &mut u64) -> anyhow::Result<()> {
+    if w.max(h) > MAX_PICTURE_SIDE {
+        anyhow::bail!("{w}×{h} pixels is too large");
+    }
+    let n = w as u64 * h as u64;
+    if *pixels + n > MAX_TEAM_PIXELS {
+        anyhow::bail!("past what the team's pictures may take together");
+    }
+    *pixels += n;
+    Ok(())
+}
+
 /// A tool set from the team folder: listed by its file's name, read only.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TeamSet {
@@ -242,6 +331,9 @@ pub struct TeamSet {
 pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
     let mut sets = Vec::new();
     let mut problems = Vec::new();
+    let mut total = 0.0;
+    let mut pixels: u64 = 0;
+    let mut refused: BTreeSet<String> = BTreeSet::new();
     for f in files {
         // A plain file of a sensible size (not a pipe, nor something huge left there).
         match std::fs::metadata(f) {
@@ -266,20 +358,27 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
         if images.len() > MAX_PICTURES {
             problems.push(format!("{}: more than {MAX_PICTURES} pictures; none taken", f.display()));
         }
-        for (name, data) in images.iter().take(if images.len() > MAX_PICTURES { 0 } else { MAX_PICTURES }) {
-            // Already in the store under that name (it's named by its contents): nothing to do.
-            if crate::stamps::path(name).is_some_and(|p| p.exists()) {
-                continue;
-            }
-            let kept = data.as_str().and_then(unhex).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| {
-                let (w, h) = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format()?.into_dimensions()?;
-                if w.max(h) > MAX_PICTURE_SIDE {
-                    anyhow::bail!("{w}×{h} pixels is too large");
+        let many = images.len() > MAX_PICTURES;
+        for (name, data) in &images {
+            let stored = crate::stamps::path(name).filter(|p| p.exists());
+            let kept = if many {
+                Err(anyhow::anyhow!("too many pictures in the file"))
+            } else {
+                match stored {
+                    // Already in the store under that name (it's named by its contents): only its size to count.
+                    Some(p) => image::image_dimensions(&p).map_err(anyhow::Error::from).and_then(|(w, h)| fits(w, h, &mut pixels)),
+                    None => data.as_str().and_then(unhex).ok_or_else(|| anyhow::anyhow!("not hex")).and_then(|b| {
+                        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format()?.into_dimensions()?;
+                        fits(w, h, &mut pixels)?;
+                        crate::stamps::keep(name, &b)
+                    }),
                 }
-                crate::stamps::keep(name, &b)
-            });
+            };
             if let Err(e) = kept {
-                problems.push(format!("{}: picture {name}: {e}", f.display()));
+                if !many {
+                    problems.push(format!("{}: picture {name}: {e}", f.display()));
+                }
+                refused.insert(name.clone());
             }
         }
         // Each tool checked as written, then made again as one's own are saved
@@ -291,10 +390,19 @@ pub fn team_sets(files: &[PathBuf]) -> (Vec<TeamSet>, Vec<String>) {
         let mut tools = Vec::new();
         for v in listed.iter().take(MAX_TOOLS) {
             let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("").chars().take(200).collect::<String>();
-            let made = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok().map(|t| make(&name, &t.markups)) } else { None };
-            match made.filter(sane) {
-                Some(t) => tools.push(t),
-                None => problems.push(format!("{}: tool \"{name}\" left out (unreadable, or too large to draw)", f.display())),
+            // Weighed before anything of it is drawn (`make` works out its bounds).
+            let read = if sane_json(v) { serde_json::from_value::<Saved>(v.clone()).ok() } else { None };
+            let weighed = read.and_then(|t| tool_cost(&t).map(|c| (t, c)));
+            let pictured = |t: &Saved| images_of(std::slice::from_ref(t)).iter().all(|i| !refused.contains(i));
+            match weighed.filter(|(t, c)| pictured(t) && total + c <= MAX_TEAM_COST) {
+                Some((t, c)) => match Some(make(&name, &t.markups)).filter(sane) {
+                    Some(t) => {
+                        total += c;
+                        tools.push(t);
+                    }
+                    None => problems.push(format!("{}: tool \"{name}\" left out (too large to draw)", f.display())),
+                },
+                None => problems.push(format!("{}: tool \"{name}\" left out (unreadable, too large to draw, or past what the team's tools may take together)", f.display())),
             }
         }
         if !tools.is_empty() {
@@ -510,7 +618,8 @@ mod tests {
         v["images"] = serde_json::json!({"00000000deadbeef.png": "00ff"});
         std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
         let (sets, problems) = team_sets(&[set.clone()]);
-        assert_eq!((sets.len(), problems.len()), (1, 1));
+        assert_eq!((sets.len(), problems.len()), (1, 2), "the picture, and the tool that uses it: {problems:?}");
+        assert_eq!(sets[0].tools.len(), 1);
         // Out of reach: left out, and said.
         let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&set).unwrap()).unwrap();
         v["images"] = serde_json::json!({});
@@ -547,6 +656,33 @@ mod tests {
         let (sets, _) = team_sets(&[set.clone()]);
         assert_eq!(sets[0].tools.len(), 1);
         assert!(!sets[0].tools[0].markups[0].style.flat);
+        // Costly to draw, though small to write: a dense hatch, a dotted line type, past the team's budget.
+        let mut w = v.clone();
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Rect": {"rect": {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 5000.0, "y": 5000.0}}}});
+        w["tools"][1]["markups"][0]["style"] = serde_json::json!({"hatch": {"pattern": {"name": "x", "tile": {"x": 1.0, "y": 1.0}, "line_width": 0.1, "lines": [[{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}]], "dots": []}, "scale": 1.0}});
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert_eq!(sets[0].tools.len(), 1, "{problems:?}");
+        w["tools"][1]["markups"][0]["style"] = serde_json::json!({"line": {"name": "x", "scale_with_width": false, "lines": [{"offset": 0.0, "comps": [{"Dash": 1.0}, "Dot", "Dot", "Dot"]}]}});
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Line": {"a": {"x": 0.0, "y": 0.0}, "b": {"x": 20000.0, "y": 0.0}}});
+        let mut lines = vec![];
+        for _ in 0..9 {
+            lines.push(serde_json::json!({"offset": 0.0, "comps": [{"Dash": 1.0}]}));
+        }
+        w["tools"][1]["markups"][0]["style"]["line"]["lines"] = serde_json::json!(lines);
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        assert_eq!(team_sets(&[set.clone()]).0[0].tools.len(), 1, "too many pattern lines");
+        // Each tool within its own budget, but not all of them together.
+        let mut w = v.clone();
+        w["tools"][1]["markups"][0]["kind"] = serde_json::json!({"Cloud": {"rect": {"min": {"x": 0.0, "y": 0.0}, "max": {"x": 19000.0, "y": 19000.0}}}});
+        w["tools"][1]["markups"][0]["style"] = serde_json::json!({});
+        let one = w["tools"][1].clone();
+        w["tools"] = serde_json::json!(vec![one; 100]);
+        std::fs::write(&set, serde_json::to_vec(&w).unwrap()).unwrap();
+        let (sets, problems) = team_sets(&[set.clone()]);
+        assert!(!sets.is_empty() && sets[0].tools.len() < 100 && !problems.is_empty(), "{problems:?}");
+        assert!(sets[0].tools.iter().map(|t| tool_cost(t).unwrap()).sum::<f64>() <= MAX_TEAM_COST);
+        std::fs::write(&set, serde_json::to_vec(&v).unwrap()).unwrap();
         // Same name in two folders: told apart by folder.
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::copy(&set, dir.join("sub").join("Envelope.json")).unwrap();

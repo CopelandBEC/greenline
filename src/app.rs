@@ -11621,7 +11621,6 @@ impl App {
     /// One saved tool: a small picture of it and its name. Click to place it;
     /// right-click to rename, move or remove it.
     fn tool_row(&mut self, ui: &mut Ui, r: ToolRef) -> ToolRow {
-        let Some(t) = self.tool_at(r).cloned() else { return ToolRow::None };
         // Only one's own are renamed, moved or removed here.
         let i = match r {
             ToolRef::Own(i) => Some(i),
@@ -11629,6 +11628,12 @@ impl App {
         };
         let width = ui.available_width();
         let (rect, resp) = ui.allocate_exact_size(vec2(width, 52.0), Sense::click());
+        // Scrolled out of sight: nothing to draw (unless its name is being typed, which brings it into view).
+        let naming = i.is_some() && self.renaming_tool.as_ref().map(|n| n.0) == i;
+        if !naming && !ui.is_rect_visible(rect) {
+            return ToolRow::None;
+        }
+        let Some(t) = self.tool_at(r).cloned() else { return ToolRow::None };
         let active = matches!(&self.placing, Some(Place::Tool(p)) if *p == t);
         if active || resp.hovered() {
             let bg = if active { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.hovered.weak_bg_fill };
