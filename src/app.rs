@@ -5955,8 +5955,10 @@ impl App {
         let mut next_group = self.next_group();
         let last = self.pages.len().saturating_sub(1);
         let mut fresh_marks = Vec::new();
-        let here: HashSet<(String, u64)> = self.annots.iter().filter_map(|a| a.info.count.as_ref().map(|c| (c.tool.clone(), c.mark))).collect();
+        // Marks here now, with the markups holding them.
+        let here: HashSet<(String, u64, u64)> = self.annots.iter().filter_map(|a| a.info.count.as_ref().map(|c| (c.tool.clone(), c.mark, a.id))).collect();
         for (a, moved) in src.into_iter().zip(moved) {
+            let a_id = a.id;
             let id = self.next_id;
             self.next_id += 1;
             let group = a.group.map(|g| {
@@ -5977,9 +5979,10 @@ impl App {
             b.page = page.unwrap_or(b.page).min(last);
             b.translate_whole(d);
             // A copy of a mark is a mark of its own (numbered as it was until
-            // renumbered); one moved by a cut stays the mark it was, unless that's
-            // still here (pasted again, or back after an undo).
-            let fresh = !moved || b.info.count.as_ref().is_some_and(|c| here.contains(&(c.tool.clone(), c.mark)));
+            // renumbered); one moved by a cut stays the mark it was, so a part of
+            // one cut and pasted back stays part of it, unless the markup cut is
+            // itself still here (back after an undo).
+            let fresh = !moved || b.info.count.as_ref().is_some_and(|c| here.contains(&(c.tool.clone(), c.mark, a_id)));
             if fresh {
                 fresh_marks.push(self.annots.len());
             }
@@ -14532,6 +14535,17 @@ mod tests {
         let text = app.clip.as_ref().unwrap().0.clone();
         app.paste(text, None);
         assert_eq!(app.count_of(&t.id, 0).1, n0 + 1, "back after an undo, and pasted: two marks");
+        // Part of a mark cut and pasted back stays part of it.
+        let piece = app.annots.iter().find(|a| a.page == 0).unwrap();
+        let (piece, of) = (piece.id, piece.info.count.as_ref().unwrap().mark);
+        let n1 = app.count_of(&t.id, 0).1;
+        app.selected = vec![piece];
+        app.copy_selection(&ctx, true);
+        assert_eq!(app.count_of(&t.id, 0).1, n1, "the rest still counts");
+        let text = app.clip.as_ref().unwrap().0.clone();
+        app.paste(text, None);
+        assert_eq!(app.count_of(&t.id, 0).1, n1, "one mark still");
+        assert_eq!(app.annots.last().unwrap().info.count.as_ref().unwrap().mark, of);
         // Each page on its own.
         let mut per = t.clone();
         per.count = Some(annot::CountSet { per_page: true, start: 10, ..Default::default() });
