@@ -268,6 +268,9 @@ struct FieldEdit {
 /// A tile of a page rendered at its own scale: the page, the tile's top-left
 /// (pixels at that scale) and the scale's bits.
 type TileKey = (usize, [i32; 2], u32);
+/// Seconds without a movement after which a touchpad gesture whose End never
+/// came counts as over.
+const GESTURE_QUIET: f32 = 1.0;
 /// A turn of the wheel, when it zooms (`App::wheel_turn`): whether it zooms (once its
 /// first movement has decided), its last event, the keys it was decided by, and whether
 /// it's a touchpad gesture (from its start to its end).
@@ -3495,6 +3498,17 @@ impl App {
                                 continue;
                             }
                             egui::TouchPhase::Move => {}
+                        }
+                        // A gesture quiet for a second is over, though its End never came
+                        // (some devices send none): what comes next decides afresh. Its
+                        // movements keep it going, over the drawing or not.
+                        if let Some(t) = self.wheel_turn.as_mut().filter(|t| t.gesture) {
+                            let now = std::time::Instant::now();
+                            if now.duration_since(t.at).as_secs_f32() >= GESTURE_QUIET {
+                                self.wheel_turn = None;
+                            } else if *unit == egui::MouseWheelUnit::Point {
+                                t.at = now;
+                            }
                         }
                         // A wheel's notches are never part of a touchpad gesture (its End missed).
                         if *unit != egui::MouseWheelUnit::Point && self.wheel_turn.is_some_and(|t| t.gesture) {
@@ -15803,6 +15817,21 @@ mod tests {
         app.adjust_wheel(&ctx, &mut raw);
         assert!(matches!(raw.events[0], egui::Event::MouseWheel { phase: egui::TouchPhase::End, .. }), "{:?}", raw.events);
         assert_eq!(raw.events.len(), 2);
+        // A gesture whose End never comes is over after a quiet second; until then its movements keep it.
+        let mut raw = egui::RawInput { events: vec![ev(Vec2::ZERO, egui::MouseWheelUnit::Point, egui::TouchPhase::Start), ev(vec2(0.0, -4.0), egui::MouseWheelUnit::Point, egui::TouchPhase::Move)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        let back = |app: &mut App, s: f32| app.wheel_turn.as_mut().unwrap().at -= std::time::Duration::from_secs_f32(s);
+        back(&mut app, GESTURE_QUIET * 0.6);
+        let mut raw = egui::RawInput { events: vec![ev(vec2(0.0, -4.0), egui::MouseWheelUnit::Point, egui::TouchPhase::Move)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        back(&mut app, GESTURE_QUIET * 0.6);
+        let mut raw = egui::RawInput { events: vec![ev(vec2(0.0, -4.0), egui::MouseWheelUnit::Point, egui::TouchPhase::Move)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        assert!(app.wheel_turn.is_some_and(|t| t.gesture), "kept by its movements");
+        back(&mut app, GESTURE_QUIET + 0.1);
+        let mut raw = egui::RawInput { events: vec![ev(vec2(0.0, -4.0), egui::MouseWheelUnit::Point, egui::TouchPhase::Move)], ..Default::default() };
+        app.adjust_wheel(&ctx, &mut raw);
+        assert!(!app.wheel_turn.is_some_and(|t| t.gesture), "over");
     }
 
     #[test]
