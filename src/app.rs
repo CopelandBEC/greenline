@@ -13457,42 +13457,67 @@ type Triangles = std::rc::Rc<Vec<[usize; 3]>>;
 /// tool doesn't cut it into triangles again.
 fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     use std::cell::RefCell;
+    // Two generations of each map: once the newer passes `KEEP`, it becomes the
+    // older and the older is dropped; what's still drawn moves back up when
+    // it's next asked for. So a frame of up to `KEEP` outlines is never cut up
+    // again, however many there are (clearing it all at once had a frame of
+    // more than that cut every outline into triangles again, every frame).
+    const KEEP: usize = 8192;
+    type Shapes = HashMap<(usize, i64, i64), Vec<(Vec<Pos2>, Option<Triangles>)>>;
     #[derive(Default)]
     struct Cache {
-        exact: HashMap<u64, Option<Triangles>>,
+        exact: [HashMap<u64, Option<Triangles>>; 2],
         // By point count and size (to a point), the outlines from their first point.
-        shapes: HashMap<(usize, i64, i64), Vec<(Vec<Pos2>, Option<Triangles>)>>,
+        shapes: [Shapes; 2],
         kept: usize,
     }
     thread_local! {
         static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
     }
-    let bytes: Vec<u8> = pts.iter().flat_map(|p| [p.x.to_bits().to_le_bytes(), p.y.to_bits().to_le_bytes()]).flatten().collect();
-    let key = sidecar::fnv(&bytes);
+    // (`sidecar::fnv` of the points' bytes, without gathering them first.)
+    let mut key: u64 = 0xcbf29ce484222325;
+    for p in pts {
+        for b in p.x.to_bits().to_le_bytes().into_iter().chain(p.y.to_bits().to_le_bytes()) {
+            key = (key ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+    }
     CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some(t) = c.exact.get(&key) {
+        let c = &mut *c.borrow_mut();
+        if let Some(t) = c.exact[0].get(&key) {
             return t.clone();
         }
-        if c.exact.len() > 2000 || c.kept > 2000 {
-            *c = Cache::default();
+        if c.exact[0].len() >= KEEP {
+            c.exact[1] = std::mem::take(&mut c.exact[0]);
+        }
+        if let Some(t) = c.exact[1].remove(&key) {
+            c.exact[0].insert(key, t.clone());
+            return t;
+        }
+        if c.kept >= KEEP {
+            c.shapes[1] = std::mem::take(&mut c.shapes[0]);
+            c.kept = 0;
         }
         let o = pts.first().copied().unwrap_or(Pos2::ZERO);
         let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
         let size = Rect::from_points(&rel).size();
         let bucket = (rel.len(), size.x.round() as i64, size.y.round() as i64);
         let same = |a: &[Pos2]| a.iter().zip(&rel).all(|(a, b)| (a.x - b.x).abs() <= 0.01 && (a.y - b.y).abs() <= 0.01);
-        let found = c.shapes.get(&bucket).and_then(|v| v.iter().find(|(a, _)| same(a)).map(|(_, t)| t.clone()));
+        let found = c.shapes[0].get(&bucket).and_then(|v| v.iter().find(|(a, _)| same(a)).map(|(_, t)| t.clone()));
         let tris = match found {
             Some(t) => t,
             None => {
-                let t = triangulate(&rel).map(std::rc::Rc::new);
-                c.shapes.entry(bucket).or_default().push((rel, t.clone()));
+                // From the older generation (moved up), else cut into triangles now.
+                let old = c.shapes[1].get_mut(&bucket).and_then(|v| v.iter().position(|(a, _)| same(a)).map(|k| v.swap_remove(k)));
+                let (rel, t) = old.unwrap_or_else(|| {
+                    let t = triangulate(&rel).map(std::rc::Rc::new);
+                    (rel, t)
+                });
+                c.shapes[0].entry(bucket).or_default().push((rel, t.clone()));
                 c.kept += 1;
                 t
             }
         };
-        c.exact.insert(key, tris.clone());
+        c.exact[0].insert(key, tris.clone());
         tris
     })
 }
@@ -17773,6 +17798,40 @@ mod tests {
         assert!(app.undo.is_empty(), "and nothing to undo");
         drag(&mut app, pos2(200.0, 100.0), pos2(250.0, 80.0), PLAIN);
         assert_eq!(polys(&app)[0].0[1], pos2(250.0, 80.0));
+    }
+
+    #[test]
+    fn many_outlines_stay_cut_into_triangles() {
+        // Thousands of outlines (more than the cache once held), each a different shape, drawn
+        // twice over, moved too: each cut into triangles once.
+        let shape = |j: usize| vec![pos2(0.0, 0.0), pos2(10.0 + j as f32, 0.0), pos2(10.0 + j as f32, 5.0), pos2(3.0, 9.0)];
+        let n = 5000;
+        let first: Vec<Triangles> = (0..n).map(|j| cached_triangles(&shape(j)).unwrap()).collect();
+        for (j, t) in first.iter().enumerate().chain(first.iter().enumerate()) {
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&shape(j)).unwrap()), "{j}");
+            let moved: Vec<Pos2> = shape(j).iter().map(|p| *p + vec2(7.5, 2.25)).collect();
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&moved).unwrap()), "moved {j}");
+        }
+    }
+
+    /// Timing: many distinct filled outlines drawn frame after frame
+    /// (`GREENLINE_BENCH_OUTLINES`, default 3000).
+    #[test]
+    #[ignore]
+    fn bench_triangles() {
+        let n = std::env::var("GREENLINE_BENCH_OUTLINES").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+        let clouds: Vec<Vec<Pos2>> = (0..n).map(|j| annot::cloud_pts(Rect::from_min_size(pos2(j as f32, 0.0), vec2(100.0 + (j % 500) as f32, 60.0 + (j / 500) as f32)))).collect();
+        for p in &clouds {
+            cached_triangles(p);
+        }
+        let frames = 10;
+        let t = std::time::Instant::now();
+        for _ in 0..frames {
+            for p in &clouds {
+                std::hint::black_box(cached_triangles(p));
+            }
+        }
+        eprintln!("{n} outlines: {:?}/frame", t.elapsed() / frames);
     }
 
     #[test]
