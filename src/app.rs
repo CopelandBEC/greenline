@@ -13463,6 +13463,8 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
     // again, however many there are (clearing it all at once had a frame of
     // more than that cut every outline into triangles again, every frame).
     const KEEP: usize = 8192;
+    // And no more than this many points of outlines in a generation (memory).
+    const KEEP_POINTS: usize = 1 << 20;
     type Shapes = HashMap<(usize, i64, i64), Vec<(Vec<Pos2>, Option<Triangles>)>>;
     #[derive(Default)]
     struct Cache {
@@ -13470,6 +13472,7 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
         // By point count and size (to a point), the outlines from their first point.
         shapes: [Shapes; 2],
         kept: usize,
+        kept_points: usize,
     }
     thread_local! {
         static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
@@ -13493,9 +13496,9 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
             c.exact[0].insert(key, t.clone());
             return t;
         }
-        if c.kept >= KEEP {
+        if c.kept >= KEEP || c.kept_points >= KEEP_POINTS {
             c.shapes[1] = std::mem::take(&mut c.shapes[0]);
-            c.kept = 0;
+            (c.kept, c.kept_points) = (0, 0);
         }
         let o = pts.first().copied().unwrap_or(Pos2::ZERO);
         let rel: Vec<Pos2> = pts.iter().map(|p| pos2(p.x - o.x, p.y - o.y)).collect();
@@ -13512,6 +13515,7 @@ fn cached_triangles(pts: &[Pos2]) -> Option<Triangles> {
                     let t = triangulate(&rel).map(std::rc::Rc::new);
                     (rel, t)
                 });
+                c.kept_points += rel.len();
                 c.shapes[0].entry(bucket).or_default().push((rel, t.clone()));
                 c.kept += 1;
                 t
@@ -17811,6 +17815,12 @@ mod tests {
             assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&shape(j)).unwrap()), "{j}");
             let moved: Vec<Pos2> = shape(j).iter().map(|p| *p + vec2(7.5, 2.25)).collect();
             assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&moved).unwrap()), "moved {j}");
+        }
+        // Past one generation of shapes: the older ones are moved back up, not cut again.
+        let shape = |j: usize| vec![pos2(0.0, 0.0), pos2(20000.0 + j as f32, 0.0), pos2(20000.0 + j as f32, 5.0), pos2(3.0, 9.0)];
+        let first: Vec<Triangles> = (0..9000).map(|j| cached_triangles(&shape(j)).unwrap()).collect();
+        for (j, t) in first.iter().enumerate() {
+            assert!(std::rc::Rc::ptr_eq(t, &cached_triangles(&shape(j)).unwrap()), "past a generation: {j}");
         }
     }
 
