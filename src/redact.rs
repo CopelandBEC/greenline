@@ -1765,9 +1765,13 @@ impl Walk<'_> {
                 b"Tj" | b"TJ" | b"'" | b"\"" => {
                     // (0, fill; 1, line; 2, both; 3, none; 4 to 7 the same, clipping too.)
                     let (filled, lined) = (matches!(st.render & 3, 0 | 2), matches!(st.render & 3, 1 | 2));
-                    self.drawn_with(st.fill_pattern.as_ref().filter(|_| filled), true, res, ctm, depth)?;
-                    self.drawn_with(st.line_pattern.as_ref().filter(|_| lined), true, res, ctm, depth)?;
+                    self.drawn_with(st.fill_pattern.as_ref().filter(|_| filled), false, res, ctm, depth)?;
+                    self.drawn_with(st.line_pattern.as_ref().filter(|_| lined), false, res, ctm, depth)?;
                     let went = self.show(&op, raw, &mut out, &mut st, &mut text)?;
+                    if went.1 {
+                        self.drawn_with(st.fill_pattern.as_ref().filter(|_| filled), true, res, ctm, depth)?;
+                        self.drawn_with(st.line_pattern.as_ref().filter(|_| lined), true, res, ctm, depth)?;
+                    }
                     touched |= went.1;
                     cut |= went.1;
                     drew |= went.0;
@@ -2439,7 +2443,7 @@ impl Walk<'_> {
             _ if !near => Ok(None),
             // Over and over (or a hatch): what's inside is there outside too.
             (a, b) if a.saturating_mul(b) > 8 => Ok(None),
-            _ if lines && (xs * m.0[0].hypot(m.0[1]) < 36.0 || ys * m.0[2].hypot(m.0[3]) < 36.0) => Ok(None),
+            _ if lines && (xs * m.0[0].hypot(m.0[1]) < 36.0 && ys * m.0[2].hypot(m.0[3]) < 36.0) => Ok(None),
             _ => Err("a pattern shown a few times".into()),
         }
     }
