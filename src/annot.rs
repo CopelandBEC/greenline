@@ -1100,8 +1100,10 @@ impl Annot {
     /// Everything the markup draws, with the box round it, remembered by content
     /// (see `Geom`): painting, hit-testing and lists ask every frame.
     pub fn geom(&self) -> Rc<Geom> {
+        type GeomMap = HashMap<u64, Rc<Geom>, foldhash::fast::FixedState>;
         thread_local! {
-            static CACHE: RefCell<[HashMap<u64, Rc<Geom>>; 2]> = RefCell::new([HashMap::new(), HashMap::new()]);
+            // (foldhash, not SipHash: the keys are hashes already, and it's asked several times a frame per markup.)
+            static CACHE: RefCell<[GeomMap; 2]> = RefCell::new([GeomMap::default(), GeomMap::default()]);
         }
         let key = self.fingerprint();
         if let Some(g) = CACHE.with(|c| {
@@ -1151,9 +1153,15 @@ impl Annot {
             p(h, r.min);
             p(h, r.max);
         };
+        // A line of points as one run of bytes (their bits, as `p` takes
+        // them): a pen stroke has hundreds, and foldhash takes a run in big
+        // steps where it takes each number in one.
         let pts = |h: &mut H, v: &[Pos2]| {
+            const _: () = assert!(std::mem::size_of::<Pos2>() == 8 && std::mem::align_of::<Pos2>() == 4);
             h.write_usize(v.len());
-            v.iter().for_each(|q| p(h, *q));
+            // SAFETY: `Pos2` is `#[repr(C)]` of two `f32`s (8 bytes, no
+            // padding, checked above), so its slice is plain initialized bytes.
+            h.write(unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) });
         };
         self.color.hash(&mut h);
         f(&mut h, self.width);
@@ -2169,6 +2177,27 @@ pub fn breakline(a: Pos2, b: Pos2, side: Pos2, page: Vec2) -> Option<(Vec<Pos2>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A markup's points are hashed as a run of bytes: still every point, in
+    /// order, and how many there are.
+    #[test]
+    fn a_fingerprint_tells_points_apart() {
+        let pen = |pts: Vec<Pos2>| Annot { id: 1, page: 0, color: [0, 0, 0], width: 1.0, kind: Kind::Pen { pts }, wrap_w: None, group: None, style: Default::default(), info: Default::default() };
+        let pts: Vec<Pos2> = (0..200).map(|k| pos2(k as f32, (k as f32 * 0.3).sin())).collect();
+        let a = pen(pts.clone());
+        assert_eq!(a.fingerprint(), pen(pts.clone()).fingerprint());
+        let mut moved = pts.clone();
+        moved[137].y += 0.001;
+        assert_ne!(a.fingerprint(), pen(moved).fingerprint());
+        let mut swapped = pts.clone();
+        swapped.swap(3, 4);
+        assert_ne!(a.fingerprint(), pen(swapped).fingerprint());
+        assert_ne!(a.fingerprint(), pen(pts[..199].to_vec()).fingerprint());
+        // A polyline's points and whether it's closed both count.
+        let poly = |closed| Annot { kind: Kind::Poly { pts: pts.clone(), closed }, ..a.clone() };
+        assert_ne!(poly(true).fingerprint(), poly(false).fingerprint());
+        assert_ne!(poly(false).fingerprint(), a.fingerprint());
+    }
 
     #[test]
     fn a_break_line_hides_the_side_clicked_as_far_as_the_click() {
