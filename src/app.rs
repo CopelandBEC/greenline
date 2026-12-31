@@ -5944,7 +5944,8 @@ impl App {
         if a.info.replies.is_empty() {
             return match self.cut_pasted.get(&a.id) {
                 None => true,
-                Some((file, ids)) => *file == self.markups_file && !self.annots.iter().any(|x| ids.contains(&x.id)),
+                // (Nor once the cut is undone, the markup itself back.)
+                Some((file, ids)) => *file == self.markups_file && !self.annots.iter().any(|x| x.id == a.id || ids.contains(&x.id)),
             };
         }
         // Here already if any markup holds one of its replies (pasted before, replied to since).
