@@ -2629,7 +2629,7 @@ impl App {
             ui.set_max_width(440.0);
             ui.label(format!("You worked on a {} before. The PDF isn't there now, but Greenline still has what was saved with it: {}{}.", name_in_folder(&l.path), l.what, saved.unwrap_or_default()));
             ui.add_space(4.0);
-            ui.weak("Start fresh sets that aside in Greenline's data folder, not deleted. If the old PDF may come back, choose another name to keep it for then.").on_hover_text(sidecar::dir().display().to_string());
+            ui.weak("Start fresh moves that aside in Greenline's data folder without deleting it. If the old PDF may come back, choose another name, so its markups are still there for it.").on_hover_text(sidecar::dir().display().to_string());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 fresh = ui.button("Start fresh").on_hover_text("Enter").clicked();
@@ -2686,9 +2686,14 @@ impl App {
     /// Lets go of a template copy still on its way. What its name had saved goes
     /// back (`sidecar::Claim`), unless the document is there already, which mustn't get it.
     fn drop_making(&mut self) {
-        let Some((rx, _, _, claim, dropped)) = self.copying.take() else { return };
+        let Some((rx, path, _, claim, dropped)) = self.copying.take() else { return };
         dropped.store(true, std::sync::atomic::Ordering::Relaxed);
-        if matches!(rx.try_recv(), Ok(Ok(()))) {
+        // (Said to be done, or there and not said yet.)
+        let made = match rx.try_recv() {
+            Ok(r) => r.is_ok(),
+            Err(_) => path.exists(),
+        };
+        if made {
             claim.made();
         }
     }
@@ -14839,7 +14844,6 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
         app.settle_new();
         assert!(new.exists() && !file.exists() && app.copying.is_none());
         // A blank one: put back if it wasn't written, not if it was.
