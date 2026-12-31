@@ -843,6 +843,8 @@ fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::Ob
     let on = |pg: Option<lopdf::ObjectId>| pg.map_or((false, false), |p| (pages.contains(&p), !pages.contains(&p)));
     let mut at = (false, false);
     let mut add = |(k, l): (bool, bool)| at = (at.0 | k, at.1 | l);
+    // Elements under it marking no content and naming no page: on its pages.
+    let mut empty = Vec::new();
     // Marked content or an object (a link, a field) on its own page, or the element's.
     let content = |m: &lopdf::Dictionary, held: &mut Vec<lopdf::ObjectId>| {
         let where_ = on(m.get(b"Pg").ok().and_then(|o| o.as_reference().ok()).or(pg));
@@ -858,23 +860,29 @@ fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::Ob
             Object::Dictionary(m) => add(content(&m, held)),
             Object::Reference(r) => match doc.get_dictionary(r) {
                 Ok(m) if content_ref(m) => add(content(m, held)),
-                Ok(_) if depth < 256 && seen.insert(r) => add(struct_pages(doc, r, pg, pages, seen, wiped, held, depth + 1)),
+                Ok(_) if depth < 256 && seen.insert(r) => match struct_pages(doc, r, pg, pages, seen, wiped, held, depth + 1) {
+                    (false, false) => empty.push(r),
+                    a => add(a),
+                },
                 _ => {}
             },
             _ => {}
         }
     }
-    // (An element marking no content is on its page, its own or the nearest above.)
-    if !at.0 && !at.1 {
+    // (An element marking no content is on its own page, if it names one.)
+    if !at.0 && !at.1 && d.get(b"Pg").is_ok() {
         at = on(pg);
     }
     if at == (false, true) {
         wiped.push(id);
+        wiped.extend(empty);
     }
     at
 }
 
-/// Every object reachable from `from` (not through a page's `/Parent`).
+/// Every object reachable from `from`: up through `/Parent` (resources a page
+/// takes from the page tree count), but not down a page tree node's `/Kids`
+/// (to the other pages).
 fn reachable(doc: &lopdf::Document, from: impl IntoIterator<Item = lopdf::ObjectId>) -> HashSet<lopdf::ObjectId> {
     use lopdf::Object;
     let mut seen: HashSet<lopdf::ObjectId> = HashSet::new();
@@ -890,8 +898,8 @@ fn reachable(doc: &lopdf::Document, from: impl IntoIterator<Item = lopdf::Object
                 Object::Reference(r) => stack.push(*r),
                 Object::Array(a) => todo.extend(a.iter()),
                 Object::Dictionary(d) => {
-                    let page = matches!(d.get(b"Type").ok().and_then(|t| t.as_name().ok()), Some(b"Page" | b"Pages"));
-                    todo.extend(d.iter().filter(|(k, _)| !(page && k.as_slice() == b"Parent")).map(|(_, v)| v));
+                    let node = matches!(d.get(b"Type").ok().and_then(|t| t.as_name().ok()), Some(b"Pages"));
+                    todo.extend(d.iter().filter(|(k, _)| !(node && k.as_slice() == b"Kids")).map(|(_, v)| v));
                 }
                 Object::Stream(s) => todo.extend(s.dict.iter().map(|(_, v)| v)),
                 _ => {}
@@ -1264,7 +1272,10 @@ mod tests {
         // The left-out page's link and a form XObject of its text, still named by its tags.
         let link = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Link", "Contents" => Object::string_literal("secret link") });
         let form = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form" }, b"BT (secret words) Tj ET".to_vec()));
-        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        // A title block the kept page draws from the resources it takes from the page tree,
+        // also named by the left-out page's tags: it stays.
+        let shared = doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Form" }, b"BT (title block) Tj ET".to_vec()));
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1, "Resources" => dictionary! { "XObject" => dictionary! { "TB" => shared } } }));
         // A page that's gone: named, but no longer in the file's pages.
         let gone: lopdf::ObjectId = (999, 0);
         let words = |alt: &str| dictionary! { "S" => "Figure", "Alt" => Object::string_literal(alt), "ActualText" => Object::string_literal(alt), "E" => Object::string_literal(alt), "T" => Object::string_literal(alt) };
@@ -1285,7 +1296,9 @@ mod tests {
         // One written straight into it, with the link and the form under it.
         let mut direct = words("direct secret");
         direct.set("K", vec![Object::Dictionary(dictionary! { "Type" => "OBJR", "Obj" => link }), Object::Dictionary(dictionary! { "Type" => "MCR", "MCID" => 0, "Stm" => form })]);
-        section.set("K", vec![inner.into(), empty.into(), Object::Dictionary(direct)]);
+        let mut titled = words("title block"); titled.set("K", dictionary! { "Type" => "MCR", "MCID" => 0, "Stm" => shared });
+        let titled = doc.add_object(titled);
+        section.set("K", vec![inner.into(), empty.into(), Object::Dictionary(direct), titled.into()]);
         let section = doc.add_object(section);
         // The kept page's note.
         let mut noted = words("noted"); noted.set("K", dictionary! { "Type" => "OBJR", "Pg" => page, "Obj" => note });
@@ -1311,6 +1324,7 @@ mod tests {
         assert!(matches!(out.get_object(link), Ok(Object::Null) | Err(_)));
         assert!(matches!(out.get_object(form), Ok(Object::Null) | Err(_)));
         assert!(out.get_dictionary(note).unwrap().get(b"Contents").is_ok());
+        assert!(out.get_object(shared).unwrap().as_stream().is_ok(), "the kept page's title block");
         for id in [left, section, inner, empty, direct] {
             let d = out.get_dictionary(id).unwrap();
             for k in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
