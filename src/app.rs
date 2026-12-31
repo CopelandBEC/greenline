@@ -1016,7 +1016,7 @@ pub struct App {
     placing: Option<Place>,
     /// Markup list rows as last laid out: by markup id, the note and width they
     /// were laid out for, and their height.
-    list_heights: HashMap<u64, ((u64, &'static str), f32)>,
+    list_heights: HashMap<u64, ((u64, &'static str), f32), foldhash::fast::FixedState>,
     /// Pointer over the canvas, for the placement preview.
     hover: Option<Pos2>,
     date_text: String,
@@ -1290,7 +1290,7 @@ impl App {
             textures: HashMap::new(),
             tex_failed: HashSet::new(),
             placing: None,
-            list_heights: HashMap::new(),
+            list_heights: HashMap::default(),
             hover: None,
             copy_all: true,
             copy_pages: String::new(),
@@ -12656,7 +12656,7 @@ impl App {
                 let width = ui.available_width();
                 // A row scrolled out of sight takes the height it had when last laid
                 // out, without laying out its text again.
-                let key = (sidecar::fnv(note.as_bytes()) ^ sidecar::fnv(details.as_bytes()).rotate_left(1) ^ width.to_bits() as u64, *kind);
+                let key = (row_key(note, details, width), *kind);
                 if let Some(&(k, h)) = heights.get(id) {
                     let probe = Rect::from_min_size(ui.cursor().min + vec2(0.0, skipped), vec2(width, h));
                     if k == key && !ui.is_rect_visible(probe) {
@@ -13417,7 +13417,8 @@ fn trim_num(v: f32) -> String {
 /// The markups the list shows: those passing `filter`, in the list's order.
 fn listed<'a>(annots: &'a [Annot], filter: &crate::filter::Filter, sort: crate::filter::Sort) -> Vec<&'a Annot> {
     use crate::filter::Sort;
-    let mut order: Vec<&Annot> = annots.iter().filter(|a| filter.matches(a, note_of(a))).collect();
+    // (No filter: every markup, without asking each.)
+    let mut order: Vec<&Annot> = if filter.is_empty() { annots.iter().collect() } else { annots.iter().filter(|a| filter.matches(a, note_of(a))).collect() };
     order.sort_by_cached_key(|a| page_order(a));
     // (Stable: each kind of sort keeps page order within it.)
     match sort {
@@ -13429,6 +13430,19 @@ fn listed<'a>(annots: &'a [Annot], filter: &crate::filter::Filter, sort: crate::
         Sort::Date => order.sort_by_key(|a| std::cmp::Reverse(a.info.when())),
     }
     order
+}
+
+/// What a list row's height depends on besides its kind: its note, its
+/// details line and the panel's width (foldhash: it's asked for every row each
+/// frame, and FNV a byte at a time showed with thousands of markups).
+fn row_key(note: &str, details: &str, width: f32) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static SEED: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0x51_7cc1_b727_220a);
+    let mut h = SEED.build_hasher();
+    h.write(note.as_bytes());
+    h.write(details.as_bytes());
+    h.write_u32(width.to_bits());
+    h.finish()
 }
 
 /// Sort key for lists and CSVs: page, then top to bottom, left to right.
