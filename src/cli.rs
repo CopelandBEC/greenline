@@ -615,8 +615,8 @@ fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Va
             not_source(&out, &doc.path)?;
             let author = a.get("author").map(str::to_string).unwrap_or_else(|| "Greenline".into());
             let images = render::load_images(&annots)?;
-            let missing = render::export_with(pdfium, &doc.path, doc.pages.as_ref(), &doc.fields, &out, &annots, &images, mode, &author, &scales)?;
-            Ok(json!({ "file": out, "markups": annots.len(), "characters_without_font": missing }))
+            let done = render::export_with(pdfium, &doc.path, doc.pages.as_ref(), &doc.fields, &out, &annots, &images, mode, &author, &scales)?;
+            Ok(json!({ "file": out, "markups": annots.len(), "characters_without_font": done.missing, "pages_as_pictures": done.pictures.iter().map(|p| p + 1).collect::<Vec<_>>() }))
         }
         "shrink" => {
             let stem = doc.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "document".into());

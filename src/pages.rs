@@ -572,7 +572,7 @@ pub fn open_to_write<'a>(pdfium: &'a Pdfium, src: &Path, layout: Option<&Layout>
     match layout.filter(|l| fingerprint(Some(l)) != 0) {
         None => Ok((Held::open(src)?.load_whole(pdfium)?, None)),
         Some(l) => {
-            arrange_file(src, l, tmp, &dir()).inspect_err(|_| {
+            arrange_file(pdfium, src, l, tmp, &dir()).inspect_err(|_| {
                 let _ = std::fs::remove_file(tmp);
             })?;
             let doc = pdfium.load_pdf_from_file(tmp, None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -632,7 +632,7 @@ unsafe extern "C" fn write_block(this: *mut FPDF_FILEWRITE, data: *const std::ff
 
 /// Writes the source arranged as `layout` to `out`: pages added at the end,
 /// then all moved into place at once and the rest deleted (inserted PDFs in `files_dir`).
-fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> anyhow::Result<()> {
+fn arrange_file(pdfium: &Pdfium, src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> anyhow::Result<()> {
     use std::ffi::{c_int, c_ulong};
     let b: &dyn PdfiumLibraryBindings = RAW.get().map(|b| b.as_ref()).ok_or_else(|| anyhow::anyhow!("PDFium isn't loaded"))?;
     let doc = raw_open(b, src).ok_or_else(|| anyhow::anyhow!("{}: couldn't read it", src.display()))?;
@@ -747,12 +747,10 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
         _ => None,
     }).collect();
     if (0..n).any(|p| !kept.contains(&p)) {
-        // Left as PDFium wrote it if it can't be read here (it's said so: what's left
-        // can't be seen in the pages, only by taking the file apart).
-        match prune_dropped(&std::fs::read(out)?) {
-            Ok(Some(pruned)) => std::fs::write(out, pruned)?,
-            Ok(None) => {}
-            Err(e) => eprintln!("greenline: couldn't take the left-out pages' fields and bookmarks out of {}: {e}", out.display()),
+        // (If it can't be, nothing's written: what was left out would still be in the file.)
+        let pruned = prune_dropped(&std::fs::read(out)?, &|b, p| looks(pdfium, b, p)).map_err(|e| anyhow::anyhow!("couldn't take the left-out pages' content out of the file: {e}"))?;
+        if let Some(pruned) = pruned {
+            std::fs::write(out, pruned)?;
         }
     }
     Ok(())
@@ -926,21 +924,19 @@ enum ResAt {
     In(lopdf::ObjectId),
 }
 
-/// What the kept pages draw, gone through to find the XObjects they don't.
+/// What pages draw, gone through to find the pictures and forms they don't.
 #[derive(Default)]
 struct Drawn {
-    /// Every XObject name drawn (`Do`) anywhere: kept in every dictionary,
-    /// whichever it was drawn from (PDFium looks further than the spec says).
-    names: HashSet<Vec<u8>>,
-    /// Resource dictionaries drawn with: those XObjects can be taken out of.
-    seen: HashSet<ResAt>,
+    /// Every picture, form and pattern drawn, by whichever name.
+    ids: HashSet<lopdf::ObjectId>,
     /// Streams gone through (forms, patterns, glyphs, appearances), with the
-    /// page resources they were drawn under.
+    /// page resources they were drawn under, in the order they were met.
     streams: HashSet<(lopdf::ObjectId, Option<ResAt>, Option<ResAt>)>,
+    met: Vec<(lopdf::ObjectId, Option<ResAt>, Option<ResAt>)>,
     /// Content operations and bytes read, all told.
     ops: usize,
     bytes: usize,
-    /// Something couldn't be read through, or it went on too long: nothing is taken out.
+    /// Something on this page couldn't be read through, or it went on too long.
     gave_up: bool,
 }
 
@@ -988,8 +984,8 @@ fn res_sub<'a>(doc: &'a lopdf::Document, res: &'a lopdf::Dictionary, kind: &[u8]
 }
 
 /// Goes through `content` drawn with `res` (and the page's `page` resources,
-/// which PDFium falls back on): the names it draws, the forms it draws, and
-/// what the resources' patterns, Type 3 glyphs and soft masks draw.
+/// which PDFium falls back on): the pictures and forms it draws, the patterns
+/// it fills with, the soft masks it sets, and what its Type 3 fonts' glyphs draw.
 fn draw_through(doc: &lopdf::Document, content: Option<Vec<u8>>, res: Option<ResAt>, page: Option<ResAt>, drawn: &mut Drawn, depth: usize) {
     if drawn.gave_up {
         return;
@@ -1010,85 +1006,79 @@ fn draw_through(doc: &lopdf::Document, content: Option<Vec<u8>>, res: Option<Res
         return;
     }
     let dicts: Vec<ResAt> = res.into_iter().chain(page.filter(|p| Some(*p) != res)).collect();
-    for &r in &dicts {
-        if drawn.seen.insert(r) {
-            through_res(doc, r, page, drawn, depth + 1);
-        }
-    }
+    // (Each name once: a page may set one thousands of times.)
+    let mut said: HashSet<(&[u8], &[u8])> = HashSet::new();
     for op in &ops {
-        if op.operator != "Do" {
-            continue;
-        }
-        // (PDFium takes the last operand.)
-        let name = match op.operands.last() {
+        let kind: &[u8] = match op.operator.as_str() {
+            "Do" => b"XObject",
+            "scn" | "SCN" => b"Pattern",
+            "gs" => b"ExtGState",
+            "Tf" => b"Font",
+            _ => continue,
+        };
+        // (PDFium takes the last operand; a font's is before its size.)
+        let last = if kind == b"Font" { op.operands.iter().rev().find(|o| matches!(o, lopdf::Object::Name(_))) } else { op.operands.last() };
+        let name = match last {
             Some(lopdf::Object::Name(n)) => n.as_slice(),
             // (Not a name: can't say what PDFium makes of it.)
-            Some(_) => {
+            Some(_) if kind == b"XObject" => {
                 drawn.gave_up = true;
                 return;
             }
-            None => continue,
+            _ => continue,
         };
-        if dicts.is_empty() {
+        if dicts.is_empty() && kind == b"XObject" {
             // Drawing from nothing known: can't say what it used.
             drawn.gave_up = true;
             return;
         }
-        drawn.names.insert(name.to_vec());
-        for &r in &dicts {
-            let target = res_dict(doc, r).and_then(|d| res_sub(doc, d, b"XObject")).and_then(|x| x.get(name).ok()).and_then(|v| v.as_reference().ok());
-            if let Some(id) = target {
-                stream_through(doc, id, Some(r), page, drawn, depth + 1);
+        if !said.insert((kind, name)) {
+            continue;
+        }
+        // (Its own, or the page's where it has none, as PDFium looks them up.)
+        let found = dicts.iter().find_map(|&r| Some((r, res_dict(doc, r).and_then(|d| res_sub(doc, d, kind)).and_then(|x| x.get(name).ok())?)));
+        if let Some((r, v)) = found {
+            match kind {
+                b"Font" => font_through(doc, v, r, page, drawn, depth + 1),
+                b"ExtGState" => {
+                    let Some(gs) = deref_dict(doc, v) else { continue };
+                    if let Some(id) = gs.get(b"SMask").ok().and_then(|m| deref_dict(doc, m)).and_then(|m| m.get(b"G").ok()).and_then(|g| g.as_reference().ok()) {
+                        stream_through(doc, id, Some(r), page, drawn, depth + 1);
+                    }
+                    if let Some(f) = gs.get(b"Font").ok().and_then(|f| doc.dereference(f).ok()).and_then(|(_, f)| f.as_array().ok()).and_then(|f| f.first()) {
+                        font_through(doc, f, r, page, drawn, depth + 1);
+                    }
+                }
+                _ => {
+                    if let Ok(id) = v.as_reference() {
+                        stream_through(doc, id, Some(r), page, drawn, depth + 1);
+                    }
+                }
             }
         }
     }
 }
 
-/// What a resource dictionary's patterns, Type 3 fonts' glyphs (its own fonts
-/// and those its graphics states set) and soft masks draw, used or not (it
-/// only keeps more).
-fn through_res(doc: &lopdf::Document, r: ResAt, page: Option<ResAt>, drawn: &mut Drawn, depth: usize) {
-    let Some(d) = res_dict(doc, r) else { return };
-    let mut streams: Vec<(lopdf::ObjectId, Option<ResAt>)> = Vec::new();
-    let mut fonts: Vec<&lopdf::Object> = Vec::new();
-    if let Some(p) = res_sub(doc, d, b"Pattern") {
-        streams.extend(p.iter().filter_map(|(_, v)| v.as_reference().ok()).map(|id| (id, Some(r))));
+/// What a Type 3 font's glyphs draw, used or not (it only keeps more).
+fn font_through(doc: &lopdf::Document, f: &lopdf::Object, r: ResAt, page: Option<ResAt>, drawn: &mut Drawn, depth: usize) {
+    let Some(font) = deref_dict(doc, f) else { return };
+    if font.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) != Some(b"Type3") {
+        return;
     }
-    if let Some(f) = res_sub(doc, d, b"Font") {
-        fonts.extend(f.iter().map(|(_, v)| v));
-    }
-    if let Some(g) = res_sub(doc, d, b"ExtGState") {
-        for (_, gs) in g.iter() {
-            let Some(gs) = deref_dict(doc, gs) else { continue };
-            if let Some(m) = gs.get(b"SMask").ok().and_then(|m| deref_dict(doc, m)) {
-                streams.extend(m.get(b"G").ok().and_then(|g| g.as_reference().ok()).map(|id| (id, Some(r))));
-            }
-            if let Ok(lopdf::Object::Array(f)) = gs.get(b"Font") {
-                fonts.extend(f.first());
-            }
+    // A font of its own names its resources by itself; one written in can't be told apart, so neither can its glyphs'.
+    let own = match (f.as_reference().ok(), font.get(b"Resources")) {
+        (_, Ok(lopdf::Object::Reference(fr))) => Some(ResAt::Obj(*fr)),
+        (Some(id), Ok(lopdf::Object::Dictionary(_))) => Some(ResAt::In(id)),
+        (None, Ok(lopdf::Object::Dictionary(_))) => {
+            drawn.gave_up = true;
+            return;
         }
-    }
-    for f in fonts {
-        let Some(font) = deref_dict(doc, f) else { continue };
-        if font.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) != Some(b"Type3") {
-            continue;
-        }
-        // A font of its own names its resources by itself; one written in can't be told apart, so neither can its glyphs'.
-        let own = match (f.as_reference().ok(), font.get(b"Resources")) {
-            (_, Ok(lopdf::Object::Reference(fr))) => Some(ResAt::Obj(*fr)),
-            (Some(id), Ok(lopdf::Object::Dictionary(_))) => Some(ResAt::In(id)),
-            (None, Ok(lopdf::Object::Dictionary(_))) => {
-                drawn.gave_up = true;
-                return;
-            }
-            // (None: drawn with the page's, as PDFium does, and the dictionary it's in.)
-            _ => Some(r),
-        };
-        let Some(procs) = font.get(b"CharProcs").ok().and_then(|p| deref_dict(doc, p)) else { continue };
-        streams.extend(procs.iter().filter_map(|(_, g)| g.as_reference().ok()).map(|id| (id, own)));
-    }
-    for (id, res) in streams {
-        stream_through(doc, id, res, page, drawn, depth);
+        // (None: drawn with the page's, as PDFium does, and the dictionary it's in.)
+        _ => Some(r),
+    };
+    let Some(procs) = font.get(b"CharProcs").ok().and_then(|p| deref_dict(doc, p)) else { return };
+    for id in procs.iter().filter_map(|(_, g)| g.as_reference().ok()) {
+        stream_through(doc, id, own, page, drawn, depth);
     }
 }
 
@@ -1096,8 +1086,10 @@ fn through_res(doc: &lopdf::Document, r: ResAt, page: Option<ResAt>, drawn: &mut
 /// gone through with its own resources, else `fallback`.
 fn stream_through(doc: &lopdf::Document, id: lopdf::ObjectId, fallback: Option<ResAt>, page: Option<ResAt>, drawn: &mut Drawn, depth: usize) {
     let Ok(s) = doc.get_object(id).and_then(|o| o.as_stream()) else { return };
-    // (Images have no content of their own.)
+    drawn.ids.insert(id);
+    // (Images have no content of their own, only masks.)
     if s.dict.get(b"Subtype").ok().and_then(|t| t.as_name().ok()) == Some(b"Image") {
+        drawn.ids.extend([&b"SMask"[..], b"Mask"].iter().filter_map(|k| s.dict.get(k).ok()?.as_reference().ok()));
         return;
     }
     let res = res_of(&s.dict, id, fallback);
@@ -1107,18 +1099,16 @@ fn stream_through(doc: &lopdf::Document, id: lopdf::ObjectId, fallback: Option<R
     if !drawn.streams.insert((id, res, under)) {
         return;
     }
+    drawn.met.push((id, res, under));
     draw_through(doc, s.get_plain_content_with_limit(DRAWN_BYTES).ok(), res, page, drawn, depth);
 }
 
-/// Takes the XObjects nothing on `pages` draws out of the resource dictionaries
-/// those pages draw with (through their content, the forms it draws, the
-/// patterns, Type 3 glyphs and soft masks of the resources it uses, and their
-/// annotations' appearances). A name drawn anywhere stays everywhere; and if
-/// any of it can't be read through, nothing is taken out. Only an `/XObject`
-/// written into its dictionary is changed (one of its own may be named
-/// elsewhere). Whether any was taken out.
-fn drop_unused_xobjects(doc: &mut lopdf::Document, pages: &HashSet<lopdf::ObjectId>) -> bool {
+/// What `pages` draw (through their content, the forms it draws, the patterns,
+/// soft masks and Type 3 glyphs it uses, and their annotations' appearances),
+/// and the pages that couldn't be read through.
+fn drawn_on(doc: &lopdf::Document, pages: &HashSet<lopdf::ObjectId>) -> (HashSet<lopdf::ObjectId>, Vec<lopdf::ObjectId>) {
     let mut drawn = Drawn::default();
+    let mut unread = Vec::new();
     let mut ids: Vec<lopdf::ObjectId> = pages.iter().copied().collect();
     ids.sort();
     for &page in &ids {
@@ -1180,37 +1170,119 @@ fn drop_unused_xobjects(doc: &mut lopdf::Document, pages: &HashSet<lopdf::Object
         for l in looks {
             stream_through(doc, l, None, res, &mut drawn, 1);
         }
-        if drawn.gave_up {
-            return false;
+        if std::mem::take(&mut drawn.gave_up) {
+            unread.push(page);
+            // What it met on the way is met again from other pages (which may not get through it either).
+            for m in std::mem::take(&mut drawn.met) {
+                drawn.streams.remove(&m);
+            }
         }
+        drawn.met.clear();
     }
-    // What's taken out of each dictionary drawn with.
-    let mut out: Vec<(ResAt, Vec<Vec<u8>>)> = Vec::new();
-    for &r in &drawn.seen {
-        let Some(d) = res_dict(doc, r) else { continue };
-        let Ok(lopdf::Object::Dictionary(x)) = d.get(b"XObject") else { continue };
-        let gone: Vec<Vec<u8>> = x.iter().map(|(k, _)| k.clone()).filter(|k| !drawn.names.contains(k)).collect();
-        if !gone.is_empty() {
-            out.push((r, gone));
-        }
-    }
-    let mut changed = false;
-    for (r, gone) in out {
-        let d = match r {
-            ResAt::Obj(id) => doc.get_dictionary_mut(id).ok(),
-            ResAt::In(id) => match doc.get_object_mut(id) {
-                Ok(lopdf::Object::Stream(s)) => s.dict.get_mut(b"Resources").ok().and_then(|o| o.as_dict_mut().ok()),
-                Ok(lopdf::Object::Dictionary(h)) => h.get_mut(b"Resources").ok().and_then(|o| o.as_dict_mut().ok()),
-                _ => None,
-            },
+    (drawn.ids, unread)
+}
+
+/// The pictures, forms and patterns resources name, anywhere in the file.
+fn named(doc: &lopdf::Document) -> HashSet<lopdf::ObjectId> {
+    use lopdf::Object;
+    fn look(o: &Object, doc: &lopdf::Document, out: &mut HashSet<lopdf::ObjectId>) {
+        let d = match o {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            Object::Array(a) => return a.iter().for_each(|o| look(o, doc, out)),
+            _ => return,
         };
-        if let Some(lopdf::Object::Dictionary(x)) = d.and_then(|d| d.get_mut(b"XObject").ok()) {
-            for k in gone {
-                changed |= x.remove(&k).is_some();
+        for k in [&b"XObject"[..], b"Pattern"] {
+            out.extend(res_sub(doc, d, k).into_iter().flat_map(|x| x.iter()).filter_map(|(_, v)| v.as_reference().ok()));
+        }
+        d.iter().for_each(|(_, v)| look(v, doc, out));
+    }
+    let mut out = HashSet::new();
+    doc.objects.values().for_each(|o| look(o, doc, &mut out));
+    out
+}
+
+/// Lets go of the pictures, forms and patterns no page draws, though something
+/// still names them (resources pages share, say): emptied, so whatever names them holds nothing. `look` draws pages (by place)
+/// of a PDF: where a page can't be read through, what it might draw is let
+/// go only if the page looks the same without.
+pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bool> {
+    use lopdf::{Object, ObjectId};
+    let pages = doc.get_pages();
+    let held = reachable(doc, doc.trailer.iter().filter_map(|(_, v)| v.as_reference().ok()).chain(pages.values().copied()));
+    let mut gone: Vec<ObjectId> = named(doc).into_iter().filter(|id| held.contains(id)).filter(|id| doc.get_object(*id).and_then(|o| o.as_stream()).is_ok()).collect();
+    if gone.is_empty() {
+        return Ok(false);
+    }
+    let (drawn, unread) = drawn_on(doc, &pages.values().copied().collect());
+    gone.retain(|id| !drawn.contains(id));
+    gone.sort();
+    if gone.is_empty() {
+        return Ok(false);
+    }
+    if !unread.is_empty() {
+        let at: Vec<usize> = pages.iter().filter(|(_, id)| unread.contains(id)).map(|(n, _)| *n as usize - 1).collect();
+        let seen = |doc: &mut lopdf::Document| -> anyhow::Result<Vec<egui::ColorImage>> {
+            let mut bytes = Vec::new();
+            doc.save_to(&mut bytes)?;
+            look(&bytes, &at)
+        };
+        let before = seen(doc)?;
+        // All of them at once, or those that may go found by halves.
+        let mut todo = vec![std::mem::take(&mut gone)];
+        while let Some(some) = todo.pop() {
+            let was: Vec<Object> = some.iter().filter_map(|id| doc.objects.insert(*id, Object::Null)).collect();
+            if seen(doc)? == before {
+                gone.extend(some);
+                continue;
+            }
+            for (id, o) in some.iter().zip(was) {
+                doc.objects.insert(*id, o);
+            }
+            if some.len() > 1 {
+                let (a, b) = some.split_at(some.len() / 2);
+                todo.extend([a.to_vec(), b.to_vec()]);
             }
         }
     }
-    changed
+    for id in &gone {
+        doc.objects.insert(*id, Object::Null);
+    }
+    // Nor are they named.
+    let gone: HashSet<ObjectId> = gone.into_iter().collect();
+    fn unname(o: &mut Object, gone: &HashSet<ObjectId>) {
+        let d = match o {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &mut s.dict,
+            Object::Array(a) => return a.iter_mut().for_each(|o| unname(o, gone)),
+            _ => return,
+        };
+        let dead: Vec<Vec<u8>> = d.iter().filter(|(_, v)| v.as_reference().is_ok_and(|r| gone.contains(&r))).map(|(k, _)| k.clone()).collect();
+        for k in dead {
+            d.remove(&k);
+        }
+        d.iter_mut().for_each(|(_, v)| unname(v, gone));
+    }
+    if !gone.is_empty() {
+        doc.objects.values_mut().for_each(|o| unname(o, &gone));
+    }
+    Ok(!gone.is_empty())
+}
+
+/// Draws pages (by place) of a PDF, annotations and all, to see whether they've changed.
+pub(crate) type Look<'a> = &'a dyn Fn(&[u8], &[usize]) -> anyhow::Result<Vec<egui::ColorImage>>;
+
+/// `Look`, by PDFium.
+pub(crate) fn looks(pdfium: &Pdfium, bytes: &[u8], pages: &[usize]) -> anyhow::Result<Vec<egui::ColorImage>> {
+    let doc = pdfium.load_pdf_from_byte_slice(bytes, None)?;
+    let mut out = Vec::new();
+    for &p in pages {
+        let page = doc.pages().get(p as PdfPageIndex)?;
+        let s = vec2(page.width().value, page.height().value);
+        let k = (2400.0 / s.x.max(s.y)).min(2.0);
+        out.push(crate::render::render_page_region(&page, k, [0, 0], [((s.x * k).round() as usize).max(1), ((s.y * k).round() as usize).max(1)])?);
+    }
+    Ok(out)
 }
 
 /// `bytes` without the form fields that have no widget on its pages and
@@ -1219,12 +1291,11 @@ fn drop_unused_xobjects(doc: &mut lopdf::Document, pages: &HashSet<lopdf::Object
 /// Fields left out are taken out of the calculation order (`/CO`) too, and
 /// emptied, so nothing else can keep their values. Encrypted, it's encrypted
 /// again as it was. `None` if there's nothing to take out.
-fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+fn prune_dropped(bytes: &[u8], look: Look) -> anyhow::Result<Option<Vec<u8>>> {
     use lopdf::{Dictionary, Object, ObjectId};
     let mut doc = lopdf::Document::load_mem(bytes)?;
     if doc.is_encrypted() {
-        // A password it couldn't be opened with: left as it is.
-        return Ok(None);
+        anyhow::bail!("it's locked in a way that can't be read here");
     }
     let lock = doc.encryption_state.clone();
     let pages: HashSet<ObjectId> = doc.get_pages().into_values().collect();
@@ -1527,7 +1598,7 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
     // Pictures and drawings (XObjects) named in resources the kept pages share
     // with left-out ones, but drawn by none of the kept pages: named no longer,
     // so they go with the left-out pages.
-    changed |= drop_unused_xobjects(&mut doc, &pages);
+    changed |= let_go(&mut doc, look)?;
     if !changed {
         return Ok(None);
     }
@@ -1573,6 +1644,7 @@ mod tests {
     #[test]
     fn left_out_pages_pictures_go_from_shared_resources() {
         use lopdf::{dictionary, Document, Object, Stream};
+        let same = |_: &[u8], _: &[usize]| -> anyhow::Result<Vec<egui::ColorImage>> { panic!("all read through") };
         let make = |content: &[u8], noted: bool| {
             let mut doc = Document::with_version("1.7");
             let pages_id = doc.new_object_id();
@@ -1604,18 +1676,35 @@ mod tests {
             n
         };
         let (bytes, res, [_, im2, ..]) = make(b"q /Im1 Do Q q /Fm1 Do Q", true);
-        let out = prune_dropped(&bytes).unwrap().expect("changed");
+        let out = prune_dropped(&bytes, &same).unwrap().expect("changed");
         assert_eq!(names(&out, res), ["Fm1", "Im1", "Im4"]);
         assert!(Document::load_mem(&out).unwrap().get_object(im2).is_err(), "the picture itself is gone");
         // Without the note, its picture goes too.
         let (bytes, res, _) = make(b"q /Im1 Do Q q /Fm1 Do Q", false);
-        assert_eq!(names(&prune_dropped(&bytes).unwrap().unwrap(), res), ["Fm1", "Im1"]);
-        // Content that can't be read to its end: nothing taken out.
-        let (bytes, _, _) = make(b"q /Im1 Do Q ) ] <zz", false);
-        assert!(prune_dropped(&bytes).unwrap().is_none());
+        assert_eq!(names(&prune_dropped(&bytes, &same).unwrap().unwrap(), res), ["Fm1", "Im1"]);
+        // Content that can't be read to its end: what the page looks the same without goes.
+        let (bytes, res, [im1, ..]) = make(b"q /Im1 Do Q ) ] <zz", false);
+        let look = |b: &[u8], p: &[usize]| {
+            assert_eq!(p, [0]);
+            let there = Document::load_mem(b).unwrap().get_object(im1).is_ok_and(|o| o.as_stream().is_ok());
+            Ok(vec![egui::ColorImage::filled([1, 1], if there { egui::Color32::BLACK } else { egui::Color32::WHITE })])
+        };
+        assert_eq!(names(&prune_dropped(&bytes, &look).unwrap().unwrap(), res), ["Im1"]);
+        // A left-out page's picture goes though a form drawn here has one of that name.
+        let (bytes, res, _) = make(b"/Fm1 Do", false);
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let im2 = doc.get_dictionary(res).unwrap().get(b"XObject").unwrap().as_dict().unwrap().get(b"Im2").unwrap().clone();
+        // (And from a list that's an object of its own.)
+        let list = doc.get_dictionary(res).unwrap().get(b"XObject").unwrap().as_dict().unwrap().clone();
+        let list = doc.add_object(Object::Dictionary(lopdf::Dictionary::from_iter(list.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(b"Im3".to_vec(), im2.clone())]))));
+        doc.get_dictionary_mut(res).unwrap().set("XObject", list);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let out = Document::load_mem(&prune_dropped(&bytes, &same).unwrap().unwrap()).unwrap();
+        assert!(out.get_object(im2.as_reference().unwrap()).is_err() && out.get_dictionary(list).unwrap().iter().count() == 1);
         // A stray operand before the name: the name drawn is the last.
         let (bytes, res, _) = make(b"/Zz /Im2 Do", false);
-        assert_eq!(names(&prune_dropped(&bytes).unwrap().unwrap(), res), ["Im2"]);
+        assert_eq!(names(&prune_dropped(&bytes, &same).unwrap().unwrap(), res), ["Im2"]);
         // A form with resources of its own but no pictures in them draws the page's (as PDFium does).
         let (bytes, res, [.., fm2]) = make(b"/Fm2 Do", false);
         let mut doc = Document::load_mem(&bytes).unwrap();
@@ -1625,7 +1714,7 @@ mod tests {
         }
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-        assert_eq!(names(&prune_dropped(&bytes).unwrap().unwrap(), res), ["Fm2", "Im2"]);
+        assert_eq!(names(&prune_dropped(&bytes, &same).unwrap().unwrap(), res), ["Fm2", "Im2"]);
         // Content with an empty filter list is read as it is.
         let (bytes, res, _) = make(b"/Im1 Do", false);
         let mut doc = Document::load_mem(&bytes).unwrap();
@@ -1635,7 +1724,7 @@ mod tests {
         }
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-        assert_eq!(names(&prune_dropped(&bytes).unwrap().unwrap(), res), ["Im1"]);
+        assert_eq!(names(&prune_dropped(&bytes, &same).unwrap().unwrap(), res), ["Im1"]);
     }
 
     /// A tagged PDF's structure elements on left-out pages alone lose the words
@@ -1645,7 +1734,7 @@ mod tests {
         use lopdf::{dictionary, Document, Object, Stream};
         let mut doc = Document::with_version("1.7");
         let pages_id = doc.new_object_id();
-        let content = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let content = doc.add_object(Stream::new(dictionary! {}, b"/TB Do".to_vec()));
         let note = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Text", "Contents" => Object::string_literal("kept note") });
         let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()], "Contents" => content, "Annots" => vec![note.into()] });
         // The left-out page's link and a form XObject of its text, still named by its tags.
@@ -1692,7 +1781,7 @@ mod tests {
         doc.trailer.set("Root", catalog);
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-        let out = Document::load_mem(&prune_dropped(&bytes).unwrap().expect("changed")).unwrap();
+        let out = Document::load_mem(&prune_dropped(&bytes, &|_, _| panic!("all read through")).unwrap().expect("changed")).unwrap();
         let alt = |id| out.get_dictionary(id).unwrap().get(b"Alt").ok().map(|o| String::from_utf8_lossy(o.as_str().unwrap()).into_owned());
         assert_eq!(alt(kept).as_deref(), Some("kept"));
         assert_eq!(alt(both).as_deref(), Some("both"));
@@ -1858,7 +1947,7 @@ mod tests {
         // import drops links among the pages it brings in, however many come in one import.)
         let srcs = (0..3).map(|page| Src::File { file: "linked.pdf".into(), name: "linked.pdf".into(), page }).collect();
         let l = insert_pages(&Layout::identity(3), 3, srcs);
-        arrange_file(&src, &l, &dir.join("inserted.pdf"), &dir).unwrap();
+        arrange_file(pdfium, &src, &l, &dir.join("inserted.pdf"), &dir).unwrap();
         let doc = pdfium.load_pdf_from_file(&dir.join("inserted.pdf"), None).unwrap();
         assert_eq!(doc.pages().len(), 6);
         assert_eq!(dest(&doc, 0), 2);
