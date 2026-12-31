@@ -758,6 +758,51 @@ fn arrange_file(src: &Path, layout: &Layout, out: &Path, files_dir: &Path) -> an
     Ok(())
 }
 
+/// Whether the structure element `id` (or the tree's root) and what's under it
+/// lie on pages kept and on pages left out (any page an element or its marked
+/// content names by `/Pg`, its own or the nearest above it, that `pages` doesn't
+/// have): `(kept, left out)`. Those on left-out pages alone go into `wiped`.
+fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::ObjectId>, pages: &HashSet<lopdf::ObjectId>, seen: &mut HashSet<lopdf::ObjectId>, wiped: &mut Vec<lopdf::ObjectId>, depth: usize) -> (bool, bool) {
+    use lopdf::Object;
+    let Ok(d) = doc.get_dictionary(id) else { return (false, false) };
+    let pg = d.get(b"Pg").ok().and_then(|o| o.as_reference().ok()).or(pg);
+    let on = |pg: Option<lopdf::ObjectId>| pg.map_or((false, false), |p| (pages.contains(&p), !pages.contains(&p)));
+    let mut at = (false, false);
+    let mut add = |(k, l): (bool, bool)| at = (at.0 | k, at.1 | l);
+    let kids = match d.get(b"K") {
+        Ok(Object::Reference(r)) => match doc.get_object(*r) {
+            // An array of kids kept as an object of its own.
+            Ok(Object::Array(a)) => a.clone(),
+            _ => vec![Object::Reference(*r)],
+        },
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(o) => vec![o.clone()],
+        Err(_) => Vec::new(),
+    };
+    for k in kids {
+        match k {
+            // Marked content on the element's page.
+            Object::Integer(_) => add(on(pg)),
+            // Marked content or an object (a link, a field) on its own page, or the element's.
+            Object::Dictionary(m) => add(on(m.get(b"Pg").ok().and_then(|o| o.as_reference().ok()).or(pg))),
+            Object::Reference(r) => match doc.get_dictionary(r) {
+                Ok(m) if matches!(m.get(b"Type").ok().and_then(|t| t.as_name().ok()), Some(b"MCR" | b"OBJR")) => add(on(m.get(b"Pg").ok().and_then(|o| o.as_reference().ok()).or(pg))),
+                Ok(_) if depth < 256 && seen.insert(r) => add(struct_pages(doc, r, pg, pages, seen, wiped, depth + 1)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // (An element marking no content names its own page, if it has one.)
+    if !at.0 && !at.1 && d.get(b"Pg").is_ok() {
+        at = on(pg);
+    }
+    if at == (false, true) {
+        wiped.push(id);
+    }
+    at
+}
+
 /// `bytes` without the form fields that have no widget on its pages and
 /// the bookmarks to pages it no longer has (a bookmark with some left under it
 /// keeps its title, its destination dropped), every object they held let go.
@@ -895,6 +940,24 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
             }
         }
     }
+    // Tagged PDFs: the structure elements of left-out pages stay in the tree
+    // (taking them out could break the tags of the pages kept), but the words
+    // they hold of their own (alternate text, replacement text, expansion,
+    // title) are taken out of those that belong to left-out pages alone.
+    let tree = doc.get_dictionary(root)?.get(b"StructTreeRoot").ok().and_then(|o| o.as_reference().ok());
+    if let Some(tree) = tree {
+        let mut seen = HashSet::from([tree]);
+        let mut wiped = Vec::new();
+        struct_pages(&doc, tree, None, &pages, &mut seen, &mut wiped, 0);
+        for id in wiped {
+            if let Ok(d) = doc.get_dictionary_mut(id) {
+                for k in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
+                    changed |= d.remove(k).is_some();
+                }
+            }
+        }
+    }
+
     // Bookmarks: those pointing at a page that's gone are taken out.
     let dead = |doc: &lopdf::Document, d: &Dictionary| -> bool {
         let dest = d.get(b"Dest").ok().or_else(|| {
@@ -1066,6 +1129,54 @@ fn increasing(v: &[usize]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A tagged PDF's structure elements on left-out pages alone lose the words
+    /// they hold of their own; those on pages kept, or on both, keep them.
+    #[test]
+    fn left_out_pages_tags_lose_their_words() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.7");
+        let pages_id = doc.new_object_id();
+        let content = doc.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()], "Contents" => content });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }));
+        // A page that's gone: named, but no longer in the file's pages.
+        let gone: lopdf::ObjectId = (999, 0);
+        let words = |alt: &str| dictionary! { "S" => "Figure", "Alt" => Object::string_literal(alt), "ActualText" => Object::string_literal(alt), "E" => Object::string_literal(alt), "T" => Object::string_literal(alt) };
+        let mut kept = words("kept"); kept.set("Pg", page); kept.set("K", 0);
+        let kept = doc.add_object(kept);
+        let mut left = words("secret"); left.set("Pg", gone); left.set("K", 1);
+        let left = doc.add_object(left);
+        // Marked content on both pages.
+        let mut both = words("both");
+        both.set("K", vec![Object::Dictionary(dictionary! { "Type" => "MCR", "Pg" => page, "MCID" => 2 }), Object::Dictionary(dictionary! { "Type" => "MCR", "Pg" => gone, "MCID" => 3 })]);
+        let both = doc.add_object(both);
+        // Under a section on the left-out page, its page by inheritance.
+        let mut inner = words("inner secret"); inner.set("K", 4);
+        let inner = doc.add_object(inner);
+        let mut section = words("section secret"); section.set("Pg", gone); section.set("K", vec![inner.into()]);
+        let section = doc.add_object(section);
+        let kids = doc.add_object(vec![kept.into(), left.into(), both.into(), section.into()]);
+        let top = doc.add_object(dictionary! { "S" => "Document", "K" => kids });
+        let tree = doc.add_object(dictionary! { "Type" => "StructTreeRoot", "K" => top });
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id, "StructTreeRoot" => tree, "MarkInfo" => dictionary! { "Marked" => true } });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let out = Document::load_mem(&prune_dropped(&bytes).unwrap().expect("changed")).unwrap();
+        let alt = |id| out.get_dictionary(id).unwrap().get(b"Alt").ok().map(|o| String::from_utf8_lossy(o.as_str().unwrap()).into_owned());
+        assert_eq!(alt(kept).as_deref(), Some("kept"));
+        assert_eq!(alt(both).as_deref(), Some("both"));
+        for id in [left, section, inner] {
+            let d = out.get_dictionary(id).unwrap();
+            for k in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
+                assert!(d.get(k).is_err(), "{id:?} keeps {}", String::from_utf8_lossy(k));
+            }
+            // The tree keeps its shape.
+            assert!(d.get(b"K").is_ok() && d.get(b"S").is_ok());
+        }
+        assert!(out.get_dictionary(top).unwrap().get(b"K").is_ok());
+    }
     use super::*;
 
     fn sources(l: &Layout) -> Vec<String> {
