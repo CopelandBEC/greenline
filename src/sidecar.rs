@@ -309,6 +309,83 @@ pub fn lock(pdf: &Path) -> anyhow::Result<Option<std::fs::File>> {
     }
 }
 
+/// What's saved for a PDF that isn't there (moved, renamed or deleted since), in
+/// words ("12 markups, 1 scale"), and when it was last saved. None if there's
+/// nothing in it anyone would miss.
+pub fn leftover(pdf: &Path) -> Option<(String, Option<std::time::SystemTime>)> {
+    let some = |n: usize, one: &str| match n {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {one}s")),
+    };
+    let unread = || Some("saved work that can't be read".to_string());
+    let mut parts: Vec<Option<String>> = match load(pdf) {
+        Ok(None) => Vec::new(),
+        Ok(Some(s)) => vec![
+            some(s.annots.len(), "markup"),
+            some(s.scales.len(), "scale"),
+            s.pages.is_some().then(|| "page changes".to_string()),
+            some(s.fields.len(), "form entry").map(|f| f.replace("entrys", "entries")),
+        ],
+        Err(_) => vec![unread()],
+    };
+    parts.push(match crate::proposals::load(pdf) {
+        Ok(p) => some(p.count(), "proposed markup"),
+        Err(_) => unread(),
+    });
+    let mut parts: Vec<String> = parts.into_iter().flatten().collect();
+    parts.dedup();
+    let when = [file_for(pdf), crate::proposals::file_for(pdf)].iter().filter_map(|f| crate::proposals::modified(f)).max();
+    (!parts.is_empty()).then(|| (parts.join(", "), when))
+}
+
+/// A path claimed for a new document: its markups lock, and whatever was saved
+/// for an earlier PDF there set aside (renamed, never deleted), so the new one
+/// starts with none of it. Put back if the document isn't made (`Drop`).
+pub struct Claim {
+    /// (Where each file was, where it is now.)
+    moved: Vec<(PathBuf, PathBuf)>,
+    lock: Option<std::fs::File>,
+}
+
+impl Claim {
+    /// `Ok(None)`: another window has that path open.
+    pub fn take(pdf: &Path) -> anyhow::Result<Option<Self>> {
+        let Some(l) = lock(pdf)? else { return Ok(None) };
+        let mut claim = Self { moved: Vec::new(), lock: Some(l) };
+        let at = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        for from in [file_for(pdf), crate::proposals::file_for(pdf)] {
+            if !from.try_exists()? {
+                continue;
+            }
+            // Never over one set aside earlier.
+            let name = |n: u32| from.with_extension(if n == 1 { format!("json.before-new-{at}") } else { format!("json.before-new-{at}-{n}") });
+            let to = (1..).map(name).find(|t| !t.exists()).unwrap();
+            // (What's moved already goes back if this fails: `claim` is dropped.)
+            std::fs::rename(&from, &to)?;
+            claim.moved.push((from, to));
+        }
+        Ok(Some(claim))
+    }
+
+    /// The document is made: what was set aside stays there. Its lock, to open it with.
+    pub fn made(mut self) -> Option<std::fs::File> {
+        self.moved.clear();
+        self.lock.take()
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // (The lock, still held here, goes after.)
+        for (from, to) in self.moved.drain(..) {
+            if !from.exists() {
+                let _ = std::fs::rename(to, from);
+            }
+        }
+    }
+}
+
 /// Writes the markups file `f` for `pdf`.
 #[allow(clippy::too_many_arguments)]
 pub fn save_file(f: &Path, pdf: &Path, annots: &[Annot], scales: &[Scale], accepted: &[String], pages: Option<&Layout>, fields: &crate::forms::Values, synced: Option<&crate::carry::Synced>) -> anyhow::Result<()> {

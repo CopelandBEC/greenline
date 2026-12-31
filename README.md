@@ -45,7 +45,7 @@ Fast, native PDF markup for senior review of drawing sets, specs and decks. Buil
 | `Shift+L` | Break line: drag across the drawing, then click the side to hide; the hidden part is grouped with the line |
 | Forms | Click a PDF's own form field to type into it, tick it or pick from its list; `Tab` goes to the next. Values are kept with your markups and go into exports |
 | Pages | Drag a thumbnail (sidebar or overview) to move the page; right-click one to insert a blank page or pages from another PDF before or after it, rotate it (90° either way or 180°), or delete it. In the overview, `Ctrl+click` / `Shift+click` / `Ctrl+A` pick several pages to drag or delete (`Del`) together. Markups go with their pages, `Ctrl+Z` undoes it, and exports follow the new order |
-| `Ctrl+N` | New document: blank (Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages) or a copy of a template (your own, or the team folder's `Templates`), saved where you choose |
+| `Ctrl+N` | New document: blank (Letter to ARCH E or A4–A1, portrait or landscape, up to 200 pages) or a copy of a template (your own, or the team folder's `Templates`), saved where you choose. New never replaces a file; if markups are still saved for a PDF that's gone from there, it asks, and starting fresh sets them aside |
 | Drop an image | A PNG or JPEG dropped on a sheet is placed there as a markup, full color (tool menu ▸ **Insert image…** too); resize it by its corners |
 | `I` | Stamps: seal and signature images (PNG/JPEG) and the date; place them, then copy the set to the same spot on other sheets |
 | `Ctrl+G` / `Ctrl+Shift+G` | Group / ungroup the selection (Alt+click picks one piece of a group) |
