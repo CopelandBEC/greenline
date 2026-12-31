@@ -836,7 +836,7 @@ fn struct_indirect(doc: &mut lopdf::Document, id: lopdf::ObjectId, seen: &mut Ha
 /// have): `(kept, left out)`. Those on left-out pages alone go into `wiped`, and
 /// the objects (annotations, form XObjects) that marked content and object
 /// references on left-out pages point at into `held`.
-fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::ObjectId>, pages: &HashSet<lopdf::ObjectId>, seen: &mut HashSet<lopdf::ObjectId>, wiped: &mut Vec<lopdf::ObjectId>, held: &mut Vec<lopdf::ObjectId>, depth: usize) -> (bool, bool) {
+fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::ObjectId>, pages: &HashSet<lopdf::ObjectId>, seen: &mut HashSet<lopdf::ObjectId>, wiped: &mut Vec<lopdf::ObjectId>, held: &mut Vec<lopdf::ObjectId>, unplaced: &mut Vec<lopdf::ObjectId>, depth: usize) -> (bool, bool) {
     use lopdf::Object;
     let Ok(d) = doc.get_dictionary(id) else { return (false, false) };
     let pg = d.get(b"Pg").ok().and_then(|o| o.as_reference().ok()).or(pg);
@@ -860,10 +860,14 @@ fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::Ob
             Object::Dictionary(m) => add(content(&m, held)),
             Object::Reference(r) => match doc.get_dictionary(r) {
                 Ok(m) if content_ref(m) => add(content(m, held)),
-                Ok(_) if depth < 256 && seen.insert(r) => match struct_pages(doc, r, pg, pages, seen, wiped, held, depth + 1) {
-                    (false, false) => empty.push(r),
-                    a => add(a),
-                },
+                Ok(_) if depth < 256 && seen.insert(r) => {
+                    let mut under = Vec::new();
+                    match struct_pages(doc, r, pg, pages, seen, wiped, held, &mut under, depth + 1) {
+                        // With the empty ones under it.
+                        (false, false) => empty.extend(std::iter::once(r).chain(under)),
+                        a => add(a),
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -873,9 +877,14 @@ fn struct_pages(doc: &lopdf::Document, id: lopdf::ObjectId, pg: Option<lopdf::Ob
     if !at.0 && !at.1 && d.get(b"Pg").is_ok() {
         at = on(pg);
     }
-    if at == (false, true) {
-        wiped.push(id);
-        wiped.extend(empty);
+    match at {
+        (false, true) => {
+            wiped.push(id);
+            wiped.extend(empty);
+        }
+        // Placed by the element above.
+        (false, false) => unplaced.extend(empty),
+        _ => {}
     }
     at
 }
@@ -1069,7 +1078,7 @@ fn prune_dropped(bytes: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
         changed |= struct_indirect(&mut doc, tree, &mut HashSet::from([tree]), 0);
         let mut seen = HashSet::from([tree]);
         let (mut wiped, mut held) = (Vec::new(), Vec::new());
-        struct_pages(&doc, tree, None, &pages, &mut seen, &mut wiped, &mut held, 0);
+        struct_pages(&doc, tree, None, &pages, &mut seen, &mut wiped, &mut held, &mut Vec::new(), 0);
         for id in wiped.into_iter().filter(|&id| id != tree) {
             if let Ok(d) = doc.get_dictionary_mut(id) {
                 for k in [&b"Alt"[..], b"ActualText", b"E", b"T", b"A"] {
@@ -1291,7 +1300,10 @@ mod tests {
         let mut inner = words("inner secret"); inner.set("K", 4);
         inner.set("A", dictionary! { "O" => "Table", "Summary" => Object::string_literal("secret summary") });
         let inner = doc.add_object(inner);
-        let empty = doc.add_object(words("empty secret"));
+        // Under one with no content either.
+        let deep = doc.add_object(words("deep secret"));
+        let mut empty = words("empty secret"); empty.set("K", vec![deep.into()]);
+        let empty = doc.add_object(empty);
         let mut section = words("section secret"); section.set("Pg", gone);
         // One written straight into it, with the link and the form under it.
         let mut direct = words("direct secret");
@@ -1325,13 +1337,13 @@ mod tests {
         assert!(matches!(out.get_object(form), Ok(Object::Null) | Err(_)));
         assert!(out.get_dictionary(note).unwrap().get(b"Contents").is_ok());
         assert!(out.get_object(shared).unwrap().as_stream().is_ok(), "the kept page's title block");
-        for id in [left, section, inner, empty, direct] {
+        for id in [left, section, inner, empty, deep, direct] {
             let d = out.get_dictionary(id).unwrap();
             for k in [&b"Alt"[..], b"ActualText", b"E", b"T"] {
                 assert!(d.get(k).is_err(), "{id:?} keeps {}", String::from_utf8_lossy(k));
             }
             // The tree keeps its shape.
-            assert!(d.get(b"S").is_ok() && (id == empty || d.get(b"K").is_ok()));
+            assert!(d.get(b"S").is_ok() && (id == deep || d.get(b"K").is_ok()));
         }
         assert!(out.get_dictionary(top).unwrap().get(b"K").is_ok());
     }
