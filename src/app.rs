@@ -13440,7 +13440,6 @@ fn row_key(note: &str, details: &str, width: f32) -> u64 {
     static SEED: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0x51_7cc1_b727_220a);
     let mut h = SEED.build_hasher();
     h.write(note.as_bytes());
-    h.write_u8(0xff);
     h.write(details.as_bytes());
     h.write_u32(width.to_bits());
     h.finish()
