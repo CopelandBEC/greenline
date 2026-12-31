@@ -1020,7 +1020,15 @@ fn draw_through(doc: &lopdf::Document, content: Option<Vec<u8>>, res: Option<Res
             continue;
         }
         // (PDFium takes the last operand.)
-        let Some(name) = op.operands.last().and_then(|o| o.as_name().ok()) else { continue };
+        let name = match op.operands.last() {
+            Some(lopdf::Object::Name(n)) => n.as_slice(),
+            // (Not a name: can't say what PDFium makes of it.)
+            Some(_) => {
+                drawn.gave_up = true;
+                return;
+            }
+            None => continue,
+        };
         if dicts.is_empty() {
             // Drawing from nothing known: can't say what it used.
             drawn.gave_up = true;
@@ -1093,7 +1101,10 @@ fn stream_through(doc: &lopdf::Document, id: lopdf::ObjectId, fallback: Option<R
         return;
     }
     let res = res_of(&s.dict, id, fallback);
-    if !drawn.streams.insert((id, res, page)) {
+    // (One with resources of its own, a title block on every sheet, is read once,
+    // whichever page draws it: the page's matter only to what it doesn't name itself.)
+    let under = if s.dict.get(b"Resources").is_ok() { None } else { page };
+    if !drawn.streams.insert((id, res, under)) {
         return;
     }
     draw_through(doc, s.get_plain_content_with_limit(DRAWN_BYTES).ok(), res, page, drawn, depth);
