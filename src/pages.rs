@@ -1103,7 +1103,7 @@ fn stream_through(doc: &lopdf::Document, id: lopdf::ObjectId, fallback: Option<R
     let res = res_of(&s.dict, id, fallback);
     // (One with resources of its own, a title block on every sheet, is read once,
     // whichever page draws it: the page's matter only to what it doesn't name itself.)
-    let under = if s.dict.get(b"Resources").is_ok() { None } else { page };
+    let under = if res_of(&s.dict, id, None).is_some() { None } else { page };
     if !drawn.streams.insert((id, res, under)) {
         return;
     }
