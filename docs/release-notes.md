@@ -1,8 +1,8 @@
-Greenline 2.4.0-rc.4 — fast PDF markup for drawing, spec and deck review.
+Greenline 2.4.0-rc.5 — fast PDF markup for drawing, spec and deck review.
 
 This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the current stable release. Installing this replaces the Greenline you have; reinstall 2.3.1 to go back. Your markups are kept either way, but if you change, export or make a smaller copy of a document in 2.3.1, its saved markups lose what's new in 2.4: locks, authors, dates, subjects, comments, replies and count numbers.
 
-**Install (Windows 10/11, 64-bit):** download `Greenline-2.4.0-rc.4-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
+**Install (Windows 10/11, 64-bit):** download `Greenline-2.4.0-rc.5-setup.exe` below and run it. No admin rights needed; it installs for you only. Installing over Redline or an earlier Greenline keeps your markups.
 
 **New in 2.4.0**
 - **Lasso select**: with Select, hold `Alt` and drag on an empty part of the page to draw a loop. The markups wholly inside it are selected, with the rest of any group they belong to (`Ctrl` or `Shift` adds to the selection).
@@ -28,14 +28,19 @@ This is a release candidate for 2.4.0. For day-to-day work, 2.3.1 remains the cu
 - **Wheel settings** (`F1` ▸ Settings): the wheel can zoom instead of scroll, as in Revu (`Ctrl`+wheel then scrolls), with a speed setting, and you can choose how documents open: fit width, fit page or actual size.
 
 **Fixes**
+- **What you erase is gone from a flattened export.** Anything under Erase, Cut content or a break line's hidden side used to be covered in white but still in the file, where it could be found. A flattened export now takes it out: text, lines and pictures. If a page can't be cleaned that way, it's exported as a picture of itself (its text can't be selected or searched), and Greenline says which page; if that fails too, nothing is exported. An editable export, or pages saved with Extract pages, still only cover what you erased, and a smaller copy leaves your markups out, so it shows it. Flattened files made with an earlier version still hold it: export again from your original.
 - **Snapshot says why when it can't reach the clipboard**, and tries again for a moment when another program is holding it. It used to say "copied" even when the copy failed.
 - **Light or dark follows Windows' own setting** (the default; choose one in `F1` ▸ Settings), and changes when Windows does. Greenline also has a new icon.
-- **Form entries and bookmarks of pages left out are removed.** A file saved without some of its pages (an extract, an export after deleting pages, or a smaller copy) used to keep those pages' form-field entries and bookmarks inside it. They're now removed, along with the left-out pages' text in a tagged PDF's accessibility tags (as saved from Word) and, where Greenline can tell it safely, pictures only those pages used, and a password-protected PDF stays protected.
+- **Form entries and bookmarks of pages left out are removed.** A file saved without some of its pages (an extract, an export after deleting pages, or a smaller copy) used to keep those pages' form-field entries and bookmarks inside it. They're now removed, along with the left-out pages' text in a tagged PDF's accessibility tags (as saved from Word) and pictures only those pages used. If they can't be removed, the file isn't saved. A password-protected PDF stays protected.
 - **Faster on heavily marked sheets**: the markup list, hovering over markups, and sheets with thousands of filled or hatched shapes redraw faster.
+- **A PDF that won't open says why**, such as being damaged or needing a password.
 - **New document doesn't pause** while templates on a slow shared drive are listed or copied.
 - **New document says why it can't use a name.** When the PDF of that name is gone but Greenline still has markups saved for it, it now says so and offers to start fresh (the old markups are set aside, not deleted) or choose another name. It used to refuse with one vague message.
 
 **Known limitations**
+- In a flattened export, a letter of ordinary size that's less than about 30% under an erasure stays whole. Comments and stamps already in the PDF, and form fields (filled in or not), sit on top of the sheet, so they stay even over an erasure. A picture used as a repeating fill both under an erasure and elsewhere on the page can stay in the file (rare: we've only made it happen with a file built for the purpose).
+- Flattened exports take longer when sheets with very dense linework or hatching have erasures: a minute or two for an extreme one, adding up over the sheets erased on.
+- A few PDFs with an unusual kind of encryption can't have erasures flattened. Greenline refuses the export rather than leave anything in.
 - Line types with symbols (fence, insulation and the like) look as Greenline drew them, but editing such a line in Revu redraws it as a plain line. Dashed and dotted line types carry over.
 - Highlights arrive in Revu and Acrobat as see-through rectangles, so they can be moved; they aren't tied to the text under them there.
 - Reshaping a hatched shape in Revu can drop a hatch Revu doesn't have in its library. Greenline keeps the hatch when the file comes back.

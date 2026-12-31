@@ -1,11 +1,11 @@
 ; Inno Setup script for the Windows installer. Built by .github/workflows/build.yml:
-;   iscc /DAppVersion=2.4.0-rc.4 /DAppNumVersion=2.4.0 installer\greenline.iss
+;   iscc /DAppVersion=2.4.0-rc.5 /DAppNumVersion=2.4.0 installer\greenline.iss
 ; Per-user install (no admin rights needed).
 ; The app was called Redline before 1.3. AppId is unchanged so this upgrades
 ; that install; [InstallDelete] and the deletekey entries clear its leftovers.
 
 #ifndef AppVersion
-  #define AppVersion "2.4.0-rc.4"
+  #define AppVersion "2.4.0-rc.5"
 #endif
 ; Release builds pass /DSign and /Sartifact=<command> (see installer/sign.ps1)
 ; so the setup program and the uninstaller it writes are code-signed.
