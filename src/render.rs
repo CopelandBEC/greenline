@@ -319,7 +319,7 @@ fn run(
                     let d = pdfium.load_pdf_from_file(&crate::pages::dir().join(&name), None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     Ok((name, page_sizes(&d)?))
                 });
-                Resp::Probed(path, probed.map_err(|e| e.to_string()))
+                Resp::Probed(path, probed.map_err(|e| crate::pdf::plain(&e.to_string())))
             }
             Req::Render { generation, view, page, scale, origin, size, layer, flat, flat_key } => {
                 let Some(d) = docs.get(&generation) else { continue };
@@ -375,7 +375,7 @@ fn run(
                         }
                         continue;
                     }
-                    Err(e) => Resp::RenderFailed { generation, view, page, layer, error: e.to_string() },
+                    Err(e) => Resp::RenderFailed { generation, view, page, layer, error: crate::pdf::plain(&e.to_string()) },
                 }
             }
             Req::PageText { generation, page } => {

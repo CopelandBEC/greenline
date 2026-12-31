@@ -29,24 +29,41 @@ pub struct TextRun {
     pub rect: [f64; 4],
 }
 
-/// `[x0, y0, x1, y1]` to the hundredth of a point.
 /// An error as people read it: PDFium's own names for why a file wouldn't
-/// open (`PdfiumLibraryInternalError(FormatError)` and the like) in words.
+/// open (`PdfiumLibraryInternalError(FormatError)` and the like, written on
+/// one line or, as its own message does, over several) in words.
 pub fn plain(e: &str) -> String {
-    const WORDS: [(&str, &str); 5] = [
+    const WORDS: [(&str, &str); 6] = [
         ("PasswordError", "it needs a password to open, and Greenline can't open those"),
         ("FormatError", "the file is damaged or isn't a PDF"),
         ("FileError", "the file couldn't be read"),
         ("SecurityError", "it's protected in a way Greenline can't open"),
         ("PageError", "a page couldn't be read"),
+        ("Unknown", "part of the file is damaged"),
     ];
-    let mut out = e.to_string();
-    for (name, words) in WORDS {
-        out = out.replace(&format!("PdfiumLibraryInternalError({name})"), words);
+    const HEAD: &str = "PdfiumLibraryInternalError(";
+    let mut out = String::new();
+    let mut rest = e;
+    while let Some(at) = rest.find(HEAD) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + HEAD.len()..];
+        let inner = after.find(')').map(|end| (end, after[..end].trim().trim_end_matches(',').trim()));
+        match inner.and_then(|(end, name)| WORDS.iter().find(|(n, _)| *n == name).map(|(_, w)| (end, *w))) {
+            Some((end, words)) => {
+                out.push_str(words);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(HEAD);
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
+/// `[x0, y0, x1, y1]` to the hundredth of a point.
 pub fn rect4(r: Rect) -> [f64; 4] {
     let k = |v: f32| (v as f64 * 100.0).round() / 100.0;
     [k(r.min.x), k(r.min.y), k(r.max.x), k(r.max.y)]
@@ -290,5 +307,21 @@ mod tests {
         let (r, hit) = snap(Rect::from_min_max(pos2(300.0, 300.0), pos2(350.0, 350.0)), &segs, 6.0);
         assert_eq!(hit, [false; 4]);
         assert_eq!(r.min, pos2(300.0, 300.0));
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    #[test]
+    fn pdfium_errors_read_as_words() {
+        use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
+        for (e, words) in [(PdfiumInternalError::PasswordError, "needs a password"), (PdfiumInternalError::FormatError, "damaged or isn't a PDF"), (PdfiumInternalError::Unknown, "part of the file is damaged")] {
+            let e = PdfiumError::PdfiumLibraryInternalError(e);
+            for said in [e.to_string(), format!("{e:?}"), format!("x.pdf: {e:?}")] {
+                let got = super::plain(&said);
+                assert!(got.contains(words) && !got.contains("Pdfium"), "{said:?} -> {got:?}");
+            }
+        }
+        assert_eq!(super::plain("PdfiumLibraryInternalError(Elsewhere) and more"), "PdfiumLibraryInternalError(Elsewhere) and more");
     }
 }

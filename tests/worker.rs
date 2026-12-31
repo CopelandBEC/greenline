@@ -131,5 +131,23 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
     w.send(Req::Open { generation: 5, path: empty, layout: None, restore: false, fields: Default::default() });
     let Resp::OpenFailed { generation: 5, error } = next(&w) else { panic!("not opened") };
     assert!(error.contains("no pages"), "{error}");
+    // A page listed that isn't in the file.
+    let broken = dir.join("broken.pdf");
+    {
+        use lopdf::{dictionary, Document};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] });
+        doc.objects.insert(pages, lopdf::Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![page.into(), (99, 0).into()], "Count" => 2 }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        doc.save(&broken).unwrap();
+    }
+    w.send(Req::Open { generation: 6, path: broken, layout: None, restore: false, fields: Default::default() });
+    match next(&w) {
+        Resp::OpenFailed { generation: 6, error } => assert!(!error.contains("Pdfium"), "{error}"),
+        Resp::Opened { generation: 6, .. } => {}
+        _ => panic!("answered"),
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
