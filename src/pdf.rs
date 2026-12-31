@@ -39,7 +39,7 @@ pub fn plain(e: &str) -> String {
         ("FileError", "the file couldn't be read"),
         ("SecurityError", "it's protected in a way Greenline can't open"),
         ("PageError", "a page couldn't be read"),
-        ("Unknown", "part of the file is damaged"),
+        ("Unknown", "PDFium couldn't finish; the file may be damaged"),
     ];
     const HEAD: &str = "PdfiumLibraryInternalError(";
     let mut out = String::new();
@@ -315,7 +315,7 @@ mod plain_tests {
     #[test]
     fn pdfium_errors_read_as_words() {
         use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
-        for (e, words) in [(PdfiumInternalError::PasswordError, "needs a password"), (PdfiumInternalError::FormatError, "damaged or isn't a PDF"), (PdfiumInternalError::Unknown, "part of the file is damaged")] {
+        for (e, words) in [(PdfiumInternalError::PasswordError, "needs a password"), (PdfiumInternalError::FormatError, "damaged or isn't a PDF"), (PdfiumInternalError::Unknown, "the file may be damaged")] {
             let e = PdfiumError::PdfiumLibraryInternalError(e);
             for said in [e.to_string(), format!("{e:?}"), format!("x.pdf: {e:?}")] {
                 let got = super::plain(&said);
