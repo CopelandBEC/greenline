@@ -332,3 +332,32 @@ fn an_agent_proposes_dimensions_erasures_and_break_lines() {
     let img = image::open(&png).unwrap().to_rgba8();
     assert!((0..img.height()).all(|y| img.get_pixel(10, y)[0] >= 128), "erased in the exported sheet");
 }
+
+/// A file that won't open says why in words, not in PDFium's names for it.
+#[test]
+fn files_that_wont_open_say_why() {
+    let env = Env::new("unreadable", true);
+    let junk = env.dir.join("junk.pdf");
+    std::fs::write(&junk, b"%PDF-1.7\nnot really").unwrap();
+    let said = env.fails(&["info", junk.to_str().unwrap()]);
+    assert!(said.contains("the file is damaged or isn't a PDF"), "{said}");
+    // Locked with a password to open it.
+    let mut lo = lopdf::Document::load(&env.pdf).unwrap();
+    let filter: std::sync::Arc<dyn lopdf::encryption::crypt_filters::CryptFilter> = std::sync::Arc::new(lopdf::encryption::crypt_filters::Aes128CryptFilter);
+    let version = lopdf::EncryptionVersion::V4 {
+        document: &lo,
+        encrypt_metadata: true,
+        crypt_filters: std::collections::BTreeMap::from([(b"StdCF".to_vec(), filter)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner",
+        user_password: "secret",
+        permissions: lopdf::Permissions::PRINTABLE,
+    };
+    let state = lopdf::EncryptionState::try_from(version).unwrap();
+    lo.encrypt(&state).unwrap();
+    let locked = env.dir.join("locked.pdf");
+    lo.save(&locked).unwrap();
+    let said = env.fails(&["info", locked.to_str().unwrap()]);
+    assert!(said.contains("needs a password") && !said.contains("Pdfium"), "{said}");
+}

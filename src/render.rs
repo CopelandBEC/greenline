@@ -279,6 +279,8 @@ fn run(
                     _ => None,
                 };
                 match held.and_then(|h| Ok((crate::pages::open_held(pdfium, &h, layout.as_ref())?, h))).and_then(|(d, h)| Ok((page_sizes(&d)?, d, h))) {
+                    // (Nothing to show: PDFium found no pages in what it could read.)
+                    Ok((pages, ..)) if pages.is_empty() => Resp::OpenFailed { generation, error: "it has no pages Greenline can read; the file may be damaged".into() },
                     Ok((pages, d, held)) => {
                         // Arranged: the source's own page count, for pages it has gained since.
                         let source = if layout.is_some() { source().unwrap_or(0) } else { pages.len() };
@@ -289,7 +291,7 @@ fn run(
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone(), filled: filled_pages(&form, &fields) });
                         Resp::Opened { generation, pages, source, carried, form }
                     }
-                    Err(e) => Resp::OpenFailed { generation, error: e.to_string() },
+                    Err(e) => Resp::OpenFailed { generation, error: crate::pdf::plain(&e.to_string()) },
                 }
             }
             Req::Relayout { from, generation, path, layout, fields } => {
@@ -309,7 +311,7 @@ fn run(
                         let _ = thumbs_tx.send(Msg::Doc { generation, path: path.clone(), layout: layout.clone(), sizes: pages.clone(), filled: filled_pages(&form, &fields) });
                         Resp::Relaid { generation, pages, form }
                     }
-                    Err(e) => Resp::RelayoutFailed { generation, error: e.to_string() },
+                    Err(e) => Resp::RelayoutFailed { generation, error: crate::pdf::plain(&e.to_string()) },
                 }
             }
             Req::Probe { path } => {
@@ -317,7 +319,7 @@ fn run(
                     let d = pdfium.load_pdf_from_file(&crate::pages::dir().join(&name), None).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     Ok((name, page_sizes(&d)?))
                 });
-                Resp::Probed(path, probed.map_err(|e| e.to_string()))
+                Resp::Probed(path, probed.map_err(|e| crate::pdf::plain(&e.to_string())))
             }
             Req::Render { generation, view, page, scale, origin, size, layer, flat, flat_key } => {
                 let Some(d) = docs.get(&generation) else { continue };
@@ -373,7 +375,7 @@ fn run(
                         }
                         continue;
                     }
-                    Err(e) => Resp::RenderFailed { generation, view, page, layer, error: e.to_string() },
+                    Err(e) => Resp::RenderFailed { generation, view, page, layer, error: crate::pdf::plain(&e.to_string()) },
                 }
             }
             Req::PageText { generation, page } => {

@@ -106,7 +106,7 @@ pub fn main(args: Vec<String>) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("greenline-cli: {e}");
+            eprintln!("greenline-cli: {}", crate::pdf::plain(&e.to_string()));
             1
         }
     }
