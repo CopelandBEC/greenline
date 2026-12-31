@@ -851,6 +851,10 @@ pub struct App {
     new_doc: Option<NewDoc>,
     /// A blank PDF being written: its path and the markups lock held for it.
     creating: Option<(PathBuf, std::fs::File)>,
+    /// A template being copied for a new document (from a team drive it can take
+    /// a while): how it went, where to (as chosen, and as opened), and that path's
+    /// markups lock.
+    copying: Option<(std::sync::mpsc::Receiver<std::io::Result<()>>, PathBuf, PathBuf, std::fs::File, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Images being stored for placing: (stored name, file name, pixels) or an error, the drop target, the document then.
     pictures: (mpsc::Sender<PictureDone>, mpsc::Receiver<PictureDone>),
     /// Images waiting to be placed after the one being placed now.
@@ -1210,6 +1214,7 @@ impl App {
             find: Find::default(),
             new_doc: None,
             creating: None,
+            copying: None,
             pictures: mpsc::channel(),
             queued_pictures: Default::default(),
             picture_epoch: 0,
@@ -1937,6 +1942,10 @@ impl App {
 
     /// Opens `path`, with its markups lock already held when `lock` is given.
     fn open_with(&mut self, path: PathBuf, lock: Option<std::fs::File>) {
+        // A new document still being copied from its template: opened once it's there.
+        if lock.is_none() && self.copying.as_ref().is_some_and(|c| dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()) == c.2) {
+            return self.toast("That document is still being copied from its template: it opens when it's ready".into());
+        }
         if self.worker.is_none() {
             return;
         }
@@ -2575,13 +2584,52 @@ impl App {
 
     /// A new document that's a copy of `template` (the template itself never changes), opened.
     fn create_from(&mut self, path: PathBuf, real: PathBuf, template: &std::path::Path) {
+        // One on its way is let go (its lock too, so the same name can be asked for again).
+        if let Some((.., dropped)) = self.copying.take() {
+            dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let lock = match sidecar::lock(&real) {
             Ok(Some(l)) => l,
             Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
             Err(e) => return self.toast(format!("Could not lock that path's markups: {e}")),
         };
-        match std::fs::copy(template, &path) {
-            Ok(_) => self.open_with(path, Some(lock)),
+        // Copied on a thread, the window kept going; opened once it's there
+        // (`poll_copying`). One asked for since takes its place (a copy stuck on a
+        // drive that's gone needn't hold up the next).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (from, to, gone) = (template.to_path_buf(), path.clone(), dropped.clone());
+        let started = std::thread::Builder::new().name("template".into()).spawn(move || {
+            let _ = tx.send(copy_new(&from, &to, &gone));
+        });
+        match started {
+            Ok(_) => {
+                self.copying = Some((rx, path, real, lock, dropped));
+                self.toast("Copying the template…".into());
+                // Said until it's done.
+                self.status_until = f64::INFINITY;
+            }
+            Err(e) => self.toast(format!("Could not create the document: {e}")),
+        }
+    }
+
+    /// The template copied for a new document: opened, or what went wrong said.
+    fn poll_copying(&mut self, ctx: &egui::Context) {
+        let Some((rx, ..)) = &self.copying else { return };
+        let done = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other("the copy stopped")),
+        };
+        let (_, path, _, lock, _) = self.copying.take().unwrap();
+        match done {
+            Ok(()) => {
+                self.status_until = 0.0;
+                self.open_with(path, Some(lock));
+            }
             Err(e) => self.toast(format!("Could not create the document: {e}")),
         }
     }
@@ -13129,6 +13177,7 @@ impl eframe::App for App {
         self.poll_patterns();
         self.poll_team();
         self.poll_cli();
+        self.poll_copying(&ctx);
         while let Ok((stored, target, generation, exact)) = self.pictures.1.try_recv() {
             self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
             self.picture_ready(stored, target, generation, exact);
@@ -13427,6 +13476,52 @@ fn page_in_middle(page_y: &[f32], offset: Vec2, canvas: Rect, zoom: f32) -> usiz
 fn trim_num(v: f32) -> String {
     let s = format!("{v:.1}");
     s.strip_suffix(".0").map(str::to_string).unwrap_or(s)
+}
+
+/// `from` copied to `to`, a path that mustn't exist: into a file of its own
+/// beside it first, then put in place without writing over anything that has
+/// come to be there since, so nothing already at `to` is touched (and, where
+/// the drive has hard links, `to` never holds part of a copy). Only what this
+/// made is ever taken away. Not put in place once `dropped` is set.
+fn copy_new(from: &std::path::Path, to: &std::path::Path, dropped: &std::sync::atomic::AtomicBool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let part = to.with_file_name(format!(".{name}.{}-{}.part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let mut ours = false;
+    let made = (|| {
+        let mut src = std::fs::File::open(from)?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
+        ours = true;
+        std::io::copy(&mut src, &mut out)?;
+        out.flush()?;
+        out.sync_all()?;
+        if dropped.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("another was asked for"));
+        }
+        Ok(())
+    })();
+    let placed = made.and_then(|()| match std::fs::hard_link(&part, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(std::io::Error::new(e.kind(), format!("{} has appeared since it was chosen", to.display()))),
+        // (No hard links there: a new file, still never over one.)
+        Err(_) => {
+            let mut done = std::fs::File::open(&part)?;
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+            let copied = std::io::copy(&mut done, &mut out).and_then(|_| out.sync_all());
+            if copied.is_err() {
+                drop(out);
+                // Made just now by this, and left part written.
+                let _ = std::fs::remove_file(to);
+            }
+            copied
+        }
+    });
+    if ours {
+        let _ = std::fs::remove_file(&part);
+    }
+    placed
 }
 
 /// The markups the list shows: those passing `filter`, in the list's order.
@@ -14493,6 +14588,53 @@ mod tests {
         let mut events = vec![egui::Event::WindowFocused(false)];
         app.capture_key(&mut events);
         assert!(app.swallowed.is_empty());
+    }
+
+    /// A new document from a template is copied off the UI thread, then opened;
+    /// a copy that fails leaves nothing behind.
+    #[test]
+    fn a_template_is_copied_on_a_thread() {
+        let dir = std::env::temp_dir().join(format!("greenline-template-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let template = dir.join("template.pdf");
+        std::fs::write(&template, b"%PDF-1.7 template").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let wait = |app: &mut App| {
+            for _ in 0..500 {
+                app.poll_copying(&ctx);
+                if app.copying.is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("still copying");
+        };
+        // One asked for while another's on its way takes its place: the first isn't put in place.
+        let first = dir.join("first.pdf");
+        assert!(copy_new(&template, &first, &std::sync::atomic::AtomicBool::new(true)).is_err());
+        assert!(!first.exists());
+        let new = dir.join("new.pdf");
+        app.create_from(first.clone(), first.clone(), &template);
+        app.create_from(new.clone(), new.clone(), &template);
+        assert!(app.copying.is_some());
+        wait(&mut app);
+        assert_eq!(std::fs::read(&new).unwrap(), b"%PDF-1.7 template");
+        let bad = dir.join("bad.pdf");
+        app.create_from(bad.clone(), bad.clone(), &dir.join("missing.pdf"));
+        wait(&mut app);
+        assert!(app.status.contains("Could not create the document"), "{}", app.status);
+        assert!(!bad.exists());
+        // Something put at the name meanwhile is neither written over nor taken away.
+        let taken = dir.join("taken.pdf");
+        std::fs::write(&taken, b"someone else's").unwrap();
+        assert!(copy_new(&template, &taken, &Default::default()).is_err());
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
+        // And nothing of the copy is left beside it.
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".taken.pdf") && n.ends_with(".part")).collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
