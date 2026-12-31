@@ -933,7 +933,7 @@ struct Drawn {
     /// page resources they were drawn under, in the order they were met.
     streams: HashSet<(lopdf::ObjectId, Option<ResAt>, Option<ResAt>)>,
     met: Vec<(lopdf::ObjectId, Option<ResAt>, Option<ResAt>)>,
-    /// Content operations and bytes read, all told.
+    /// Content operations and bytes read, for this page.
     ops: usize,
     bytes: usize,
     /// Something on this page couldn't be read through, or it went on too long.
@@ -987,18 +987,22 @@ fn res_sub<'a>(doc: &'a lopdf::Document, res: &'a lopdf::Dictionary, kind: &[u8]
 /// which PDFium falls back on): the pictures and forms it draws, the patterns
 /// it fills with, the soft masks it sets, and what its Type 3 fonts' glyphs draw.
 fn draw_through(doc: &lopdf::Document, content: Option<Vec<u8>>, res: Option<ResAt>, page: Option<ResAt>, drawn: &mut Drawn, depth: usize) {
-    if drawn.gave_up {
-        return;
-    }
     // (Strictly: a stream read only part way could hide what the rest draws.)
     let ops = content.filter(|c| {
         drawn.bytes += c.len();
         drawn.bytes <= DRAWN_BYTES
     });
-    let ops = ops.and_then(|c| lopdf::content::Content::decode_strict(&c).ok()).map(|c| c.operations);
-    let Some(ops) = ops.filter(|_| depth < 32) else {
+    let Some(content) = ops.filter(|_| depth < 32) else {
         drawn.gave_up = true;
         return;
+    };
+    let ops = match lopdf::content::Content::decode_strict(&content) {
+        Ok(c) => c.operations,
+        // As far as it reads, then: what it names is drawn, though maybe not all that is.
+        Err(_) => {
+            drawn.gave_up = true;
+            crate::redact::operations(&content)
+        }
     };
     drawn.ops += ops.len();
     if drawn.ops > DRAWN_OPS {
@@ -1112,6 +1116,7 @@ fn drawn_on(doc: &lopdf::Document, pages: &HashSet<lopdf::ObjectId>) -> (HashSet
     let mut ids: Vec<lopdf::ObjectId> = pages.iter().copied().collect();
     ids.sort();
     for &page in &ids {
+        (drawn.ops, drawn.bytes) = (0, 0);
         // Resources as the page has them, or takes them from the page tree.
         let mut res = None;
         let mut at = Some(page);
@@ -1182,7 +1187,37 @@ fn drawn_on(doc: &lopdf::Document, pages: &HashSet<lopdf::ObjectId>) -> (HashSet
     (drawn.ids, unread)
 }
 
-/// The pictures, forms and patterns resources name, anywhere in the file.
+/// Every object a page could draw with: what its resources (and those above it
+/// in the page tree) and its annotations' looks lead to.
+pub(crate) fn page_names(doc: &lopdf::Document, page: lopdf::ObjectId) -> HashSet<lopdf::ObjectId> {
+    use lopdf::Object;
+    let mut seen = HashSet::new();
+    let mut todo: Vec<&Object> = Vec::new();
+    let mut at = Some(page);
+    for _ in 0..64 {
+        let Some(d) = at.and_then(|id| doc.get_dictionary(id).ok()) else { break };
+        todo.extend(d.get(b"Resources").ok());
+        at = d.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
+    }
+    let annots = doc.get_dictionary(page).ok().and_then(|d| d.get_deref(b"Annots", doc).ok()).and_then(|a| a.as_array().ok());
+    todo.extend(annots.into_iter().flatten().filter_map(|a| deref_dict(doc, a)?.get(b"AP").ok()));
+    while let Some(o) = todo.pop() {
+        match o {
+            Object::Reference(r) => {
+                if seen.insert(*r) {
+                    todo.extend(doc.get_object(*r).ok());
+                }
+            }
+            Object::Array(a) => todo.extend(a),
+            Object::Dictionary(d) if !matches!(d.get(b"Type").ok().and_then(|t| t.as_name().ok()), Some(b"Page" | b"Pages")) => todo.extend(d.iter().map(|(_, v)| v)),
+            Object::Stream(s) => todo.extend(s.dict.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// The pictures, forms and patterns resources or tags name, anywhere in the file.
 fn named(doc: &lopdf::Document) -> HashSet<lopdf::ObjectId> {
     use lopdf::Object;
     fn look(o: &Object, doc: &lopdf::Document, out: &mut HashSet<lopdf::ObjectId>) {
@@ -1195,6 +1230,13 @@ fn named(doc: &lopdf::Document) -> HashSet<lopdf::ObjectId> {
         for k in [&b"XObject"[..], b"Pattern"] {
             out.extend(res_sub(doc, d, k).into_iter().flat_map(|x| x.iter()).filter_map(|(_, v)| v.as_reference().ok()));
         }
+        // (Tags name a form their content is in, and a picture that's one.)
+        for r in [&b"Stm"[..], b"Obj"].iter().filter_map(|k| d.get(k).ok()?.as_reference().ok()) {
+            let drawing = |s: &lopdf::Stream| matches!(s.dict.get(b"Subtype").ok().and_then(|t| t.as_name().ok()), Some(b"Form" | b"Image"));
+            if doc.get_object(r).ok().and_then(|o| o.as_stream().ok()).is_some_and(drawing) {
+                out.insert(r);
+            }
+        }
         d.iter().for_each(|(_, v)| look(v, doc, out));
     }
     let mut out = HashSet::new();
@@ -1205,16 +1247,18 @@ fn named(doc: &lopdf::Document) -> HashSet<lopdf::ObjectId> {
 /// Lets go of the pictures, forms and patterns no page draws, though something
 /// still names them (resources pages share, say): emptied, so whatever names them holds nothing. `look` draws pages (by place)
 /// of a PDF: where a page can't be read through, what it might draw is let
-/// go only if the page looks the same without.
-pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bool> {
+/// go only if the page looks the same without. `among`: only of these, what pages
+/// just changed used (so a page that has nothing to do with them needn't be read).
+pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look, among: Option<&HashSet<lopdf::ObjectId>>) -> anyhow::Result<bool> {
     use lopdf::{Object, ObjectId};
     let pages = doc.get_pages();
     let held = reachable(doc, doc.trailer.iter().filter_map(|(_, v)| v.as_reference().ok()).chain(pages.values().copied()));
-    let mut gone: Vec<ObjectId> = named(doc).into_iter().filter(|id| held.contains(id)).filter(|id| doc.get_object(*id).and_then(|o| o.as_stream()).is_ok()).collect();
+    let mut gone: Vec<ObjectId> = named(doc).into_iter().filter(|id| held.contains(id) && among.is_none_or(|a| a.contains(id))).filter(|id| doc.get_object(*id).and_then(|o| o.as_stream()).is_ok()).collect();
     if gone.is_empty() {
         return Ok(false);
     }
-    let (drawn, unread) = drawn_on(doc, &pages.values().copied().collect());
+    let some: HashSet<ObjectId> = gone.iter().copied().collect();
+    let (drawn, unread) = drawn_on(doc, &pages.values().copied().filter(|p| page_names(doc, *p).iter().any(|id| some.contains(id))).collect());
     gone.retain(|id| !drawn.contains(id));
     gone.sort();
     if gone.is_empty() {
@@ -1222,7 +1266,7 @@ pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bo
     }
     if !unread.is_empty() {
         let at: Vec<usize> = pages.iter().filter(|(_, id)| unread.contains(id)).map(|(n, _)| *n as usize - 1).collect();
-        let seen = |doc: &mut lopdf::Document| -> anyhow::Result<Vec<egui::ColorImage>> {
+        let seen = |doc: &mut lopdf::Document| -> anyhow::Result<Vec<u64>> {
             let mut bytes = Vec::new();
             doc.save_to(&mut bytes)?;
             look(&bytes, &at)
@@ -1230,7 +1274,10 @@ pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bo
         let before = seen(doc)?;
         // All of them at once, or those that may go found by halves.
         let mut todo = vec![std::mem::take(&mut gone)];
+        let mut rounds = 0;
         while let Some(some) = todo.pop() {
+            rounds += 1;
+            anyhow::ensure!(rounds <= 200, "couldn't tell what its pages draw");
             let was: Vec<Object> = some.iter().filter_map(|id| doc.objects.insert(*id, Object::Null)).collect();
             if seen(doc)? == before {
                 gone.extend(some);
@@ -1257,7 +1304,7 @@ pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bo
             Object::Array(a) => return a.iter_mut().for_each(|o| unname(o, gone)),
             _ => return,
         };
-        let dead: Vec<Vec<u8>> = d.iter().filter(|(_, v)| v.as_reference().is_ok_and(|r| gone.contains(&r))).map(|(k, _)| k.clone()).collect();
+        let dead: Vec<Vec<u8>> = d.iter().filter(|(k, v)| !matches!(k.as_slice(), b"Stm" | b"Obj") && v.as_reference().is_ok_and(|r| gone.contains(&r))).map(|(k, _)| k.clone()).collect();
         for k in dead {
             d.remove(&k);
         }
@@ -1269,18 +1316,21 @@ pub(crate) fn let_go(doc: &mut lopdf::Document, look: Look) -> anyhow::Result<bo
     Ok(!gone.is_empty())
 }
 
-/// Draws pages (by place) of a PDF, annotations and all, to see whether they've changed.
-pub(crate) type Look<'a> = &'a dyn Fn(&[u8], &[usize]) -> anyhow::Result<Vec<egui::ColorImage>>;
+/// Draws pages (by place) of a PDF, annotations and all, to see whether they've changed: a hash of each.
+pub(crate) type Look<'a> = &'a dyn Fn(&[u8], &[usize]) -> anyhow::Result<Vec<u64>>;
 
 /// `Look`, by PDFium.
-pub(crate) fn looks(pdfium: &Pdfium, bytes: &[u8], pages: &[usize]) -> anyhow::Result<Vec<egui::ColorImage>> {
+pub(crate) fn looks(pdfium: &Pdfium, bytes: &[u8], pages: &[usize]) -> anyhow::Result<Vec<u64>> {
     let doc = pdfium.load_pdf_from_byte_slice(bytes, None)?;
     let mut out = Vec::new();
     for &p in pages {
         let page = doc.pages().get(p as PdfPageIndex)?;
         let s = vec2(page.width().value, page.height().value);
         let k = (2400.0 / s.x.max(s.y)).min(2.0);
-        out.push(crate::render::render_page_region(&page, k, [0, 0], [((s.x * k).round() as usize).max(1), ((s.y * k).round() as usize).max(1)])?);
+        let look = crate::render::render_page_region(&page, k, [0, 0], [((s.x * k).round() as usize).max(1), ((s.y * k).round() as usize).max(1)])?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&(look.size, &look.pixels), &mut h);
+        out.push(std::hash::Hasher::finish(&h));
     }
     Ok(out)
 }
@@ -1598,7 +1648,7 @@ fn prune_dropped(bytes: &[u8], look: Look) -> anyhow::Result<Option<Vec<u8>>> {
     // Pictures and drawings (XObjects) named in resources the kept pages share
     // with left-out ones, but drawn by none of the kept pages: named no longer,
     // so they go with the left-out pages.
-    changed |= let_go(&mut doc, look)?;
+    changed |= let_go(&mut doc, look, None)?;
     if !changed {
         return Ok(None);
     }
@@ -1644,7 +1694,7 @@ mod tests {
     #[test]
     fn left_out_pages_pictures_go_from_shared_resources() {
         use lopdf::{dictionary, Document, Object, Stream};
-        let same = |_: &[u8], _: &[usize]| -> anyhow::Result<Vec<egui::ColorImage>> { panic!("all read through") };
+        let same = |_: &[u8], _: &[usize]| -> anyhow::Result<Vec<u64>> { panic!("all read through") };
         let make = |content: &[u8], noted: bool| {
             let mut doc = Document::with_version("1.7");
             let pages_id = doc.new_object_id();
@@ -1687,7 +1737,7 @@ mod tests {
         let look = |b: &[u8], p: &[usize]| {
             assert_eq!(p, [0]);
             let there = Document::load_mem(b).unwrap().get_object(im1).is_ok_and(|o| o.as_stream().is_ok());
-            Ok(vec![egui::ColorImage::filled([1, 1], if there { egui::Color32::BLACK } else { egui::Color32::WHITE })])
+            Ok(vec![there as u64])
         };
         assert_eq!(names(&prune_dropped(&bytes, &look).unwrap().unwrap(), res), ["Im1"]);
         // A left-out page's picture goes though a form drawn here has one of that name.

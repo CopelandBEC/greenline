@@ -3,8 +3,7 @@
 //!
 //! `erase` rewrites the content of each page with an erased area, going
 //! through everything it draws (forms, patterns, soft masks and all) and
-//! leaving out what's inside: glyphs (the text after them placed afresh, so not
-//! even their widths are left), lines cut where they cross the outline, fills
+//! leaving out what's inside: glyphs (the text after them placed afresh), lines cut where they cross the outline, fills
 //! and clips with the area cut out of them, pictures with those pixels blank.
 //! Anything the area doesn't touch is copied byte for byte. PDFium then checks
 //! the result: nothing drawn or readable inside, nothing changed outside. A
@@ -142,14 +141,16 @@ fn convex(p: &[P]) -> bool {
     !(pos && neg) && turn.abs() < 7.0
 }
 
-/// An outline, any shape (filled as PDFium fills it, by winding), as convex pieces.
-fn hulls(p: &[P]) -> Vec<Hull> {
+/// An outline, any shape (filled as PDFium fills it, by winding), as convex pieces,
+/// and whether its sides nowhere cross.
+fn hulls(p: &[P]) -> (Vec<Hull>, bool) {
     if p.len() < 3 || p.iter().flatten().any(|v| !v.is_finite()) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     if convex(p) {
-        return Hull::new(p.to_vec()).into_iter().collect();
+        return (Hull::new(p.to_vec()).into_iter().collect(), true);
     }
+    let mut simple = true;
     let n = p.len();
     let edge = |i: usize| (p[i], p[(i + 1) % n]);
     let mut ys: Vec<f64> = p.iter().map(|q| q[1]).collect();
@@ -159,12 +160,16 @@ fn hulls(p: &[P]) -> Vec<Hull> {
             let (r, s) = ([b[0] - a[0], b[1] - a[1]], [d[0] - c[0], d[1] - c[1]]);
             let det = r[0] * s[1] - r[1] * s[0];
             if det.abs() < 1e-12 {
+                // (Side by side: apart, unless on one line.)
+                let on = (c[0] - a[0]) * r[1] - (c[1] - a[1]) * r[0];
+                simple &= on.abs() > 1e-6 || j == i + 1 || (i == 0 && j == n - 1) || !meet(&box_of([a, b]), &box_of([c, d]), 1e-6);
                 continue;
             }
             let t = ((c[0] - a[0]) * s[1] - (c[1] - a[1]) * s[0]) / det;
             let u = ((c[0] - a[0]) * r[1] - (c[1] - a[1]) * r[0]) / det;
             if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
                 ys.push(a[1] + t * r[1]);
+                simple &= j == i + 1 || (i == 0 && j == n - 1);
             }
         }
     }
@@ -203,24 +208,132 @@ fn hulls(p: &[P]) -> Vec<Hull> {
             }
         }
     }
-    out
+    (out, simple)
 }
 
 /// Everything erased on one page.
 struct Zone {
     hulls: Vec<Hull>,
+    /// The outlines as they are, if none crosses itself; and whether they're clear of each other.
+    whole: Option<Vec<Vec<P>>>,
+    apart: bool,
     bb: Box4,
 }
 
 impl Zone {
     fn new(outlines: &[Vec<P>]) -> Zone {
-        let hulls: Vec<Hull> = outlines.iter().flat_map(|p| hulls(p)).collect();
+        let mut whole = Vec::new();
+        let (mut simple, mut apart) = (true, true);
+        let mut all: Vec<Hull> = Vec::new();
+        for p in outlines {
+            let (h, one) = hulls(p);
+            if h.is_empty() {
+                continue;
+            }
+            simple &= one;
+            apart &= !whole.iter().any(|w: &Vec<P>| meet(&box_of(w.iter().copied()), &box_of(p.iter().copied()), 0.01));
+            let mut p = p.clone();
+            if area(&p) < 0.0 {
+                p.reverse();
+            }
+            whole.push(p);
+            all.extend(h);
+        }
+        let hulls = all;
         let bb = box_of(hulls.iter().flat_map(|h| [[h.bb[0], h.bb[1]], [h.bb[2], h.bb[3]]]));
-        Zone { hulls, bb }
+        Zone { hulls, whole: Some(whole).filter(|_| simple), apart, bb }
     }
     fn off(&self, p: P) -> f64 {
-        self.hulls.iter().map(|h| h.off(p)).fold(f64::MAX, f64::min)
+        let mut off = f64::MAX;
+        for h in &self.hulls {
+            // (As far as its box is, at least.)
+            let far = (h.bb[0] - p[0]).max(p[0] - h.bb[2]).max(h.bb[1] - p[1]).max(p[1] - h.bb[3]);
+            if far.max(0.0) < off || (far <= 0.0 && off <= 0.0) {
+                off = off.min(h.off(p));
+            }
+        }
+        off
     }
+    /// Whether `p` and all `by` round it is inside, whichever pieces it's in.
+    fn deep(&self, p: P, by: f64) -> bool {
+        let off = self.off(p);
+        off <= -by
+            || off <= 0.0
+                && (0..12).map(|i| (i as f64 * std::f64::consts::TAU / 12.0).sin_cos()).all(|(s, c)| self.off([p[0] + by * c, p[1] + by * s]) <= 0.0)
+    }
+    /// The pixels, row by row, of a picture `[w, h]` under `ctm` that are all in the zone
+    /// (one partly outside is seen there), whichever of its pieces they're in.
+    fn blank(&self, [w, h]: [usize; 2], ctm: &M) -> Vec<Vec<std::ops::Range<usize>>> {
+        // Each row is looked at along this many lines.
+        const LINES: usize = 4;
+        let to = |x: f64, y: f64| ctm.at([x / w as f64, 1.0 - y / h as f64]);
+        let step = [ctm.0[0] / w as f64, ctm.0[1] / w as f64];
+        // Which rows a piece can be in.
+        let rows: Vec<[f64; 2]> = self
+            .hulls
+            .iter()
+            .map(|hull| {
+                let Some(inv) = ctm.inverse() else { return [0.0, h as f64] };
+                let v = |p: &P| (1.0 - inv.at(*p)[1]) * h as f64;
+                hull.pts.iter().map(v).fold([f64::MAX, f64::MIN], |a, y| [a[0].min(y), a[1].max(y)])
+            })
+            .collect();
+        let mut runs: Vec<[f64; 2]> = Vec::new();
+        (0..h)
+            .map(|j| {
+                let mut row: Vec<std::ops::Range<usize>> = Vec::new();
+                for l in 0..LINES {
+                    let y = j as f64 + (l as f64 + 0.5) / LINES as f64;
+                    let p = to(0.0, y);
+                    runs.clear();
+                    for (hull, at) in self.hulls.iter().zip(&rows) {
+                        if y < at[0] - 0.1 || y > at[1] + 0.1 {
+                            continue;
+                        }
+                        let (mut a, mut b) = (0.0f64, w as f64);
+                        for n in &hull.planes {
+                            let d = n[0] * p[0] + n[1] * p[1] - n[2];
+                            let k = n[0] * step[0] + n[1] * step[1];
+                            if k.abs() < 1e-12 {
+                                if d > 0.0 {
+                                    b = -1.0;
+                                }
+                            } else if k > 0.0 {
+                                b = b.min(-d / k);
+                            } else {
+                                a = a.max(-d / k);
+                            }
+                        }
+                        if a < b {
+                            runs.push([a, b]);
+                        }
+                    }
+                    runs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    let mut line: Vec<std::ops::Range<usize>> = Vec::new();
+                    let mut add = |[a, b]: [f64; 2]| {
+                        let (a, b) = ((a - 0.02).ceil().max(0.0) as usize, (b + 0.02).floor().max(0.0) as usize);
+                        if a < b.min(w) {
+                            line.push(a..b.min(w));
+                        }
+                    };
+                    let mut on: Option<[f64; 2]> = None;
+                    for r in &runs {
+                        match &mut on {
+                            Some(o) if r[0] <= o[1] + 0.02 => o[1] = o[1].max(r[1]),
+                            _ => on.replace(*r).into_iter().for_each(&mut add),
+                        }
+                    }
+                    on.into_iter().for_each(&mut add);
+                    row = if l == 0 { line } else { both(&row, &line) };
+                    if row.is_empty() {
+                        break;
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
     /// Whether any of a convex outline may be inside.
     fn meets(&self, q: &[P]) -> bool {
         let b = box_of(q.iter().copied());
@@ -275,6 +388,55 @@ fn flat(poly: &[P], m: &M) -> Option<[P; 2]> {
     (len > 0.0 && on.iter().all(|p| ((p[0] - on[a][0]) * dy - (p[1] - on[a][1]) * dx).abs() <= 1e-4 * len)).then(|| [poly[a], poly[b]])
 }
 
+/// A box as thin as a line, cut across whichever way the zone's edge slants: its pieces are
+/// boxes too, or they'd be drawn fainter. `None`: it isn't one.
+fn cut_bar(poly: &[P], m: &M, zone: &Zone) -> Option<Vec<Vec<P>>> {
+    let &[a, b, c, d] = poly else { return None };
+    let [a, b, c, d] = [a, b, c, d].map(|p| m.at(p));
+    let square = |p: P, q: P| (p[0] - q[0]).abs() < 1e-6 || (p[1] - q[1]).abs() < 1e-6;
+    let long = |p: P, q: P| (p[0] - q[0]).hypot(p[1] - q[1]);
+    if !(square(a, b) && square(b, c) && square(c, d) && square(d, a)) || long(a, b).min(long(b, c)) >= 1.5 {
+        return None;
+    }
+    // Along its two long sides (and between them): what's clear of the zone on all.
+    let sides = if long(a, b) >= long(b, c) { [poly[0], poly[1], poly[3], poly[2]] } else { [poly[1], poly[2], poly[0], poly[3]] };
+    let on = |p: P, q: P, t: f64| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+    let mut left: Vec<[f64; 2]> = vec![[0.0, 1.0]];
+    for t in [0.0, 0.5, 1.0] {
+        let (p, q) = (on(sides[0], sides[2], t), on(sides[1], sides[3], t));
+        let l = long(p, q);
+        let clear: Vec<[f64; 2]> = cut_line(&[p, q], false, true, m, zone).iter().map(|r| [long(p, r.0[0]) / l, long(p, r.0[r.0.len() - 1]) / l]).collect();
+        left = left.iter().flat_map(|a| clear.iter().map(|b| [a[0].max(b[0]), a[1].min(b[1])])).filter(|r| r[1] - r[0] > 1e-9).collect();
+    }
+    if left.len() == 1 && left[0] == [0.0, 1.0] {
+        return Some(vec![poly.to_vec()]);
+    }
+    Some(left.iter().map(|r| vec![on(sides[0], sides[1], r[0]), on(sides[0], sides[1], r[1]), on(sides[2], sides[3], r[1]), on(sides[2], sides[3], r[0])]).collect())
+}
+
+/// `poly` with the zone as holes in it, wound the other way, to be filled on its own:
+/// one shape still, with no seams. Only where all of the zone that meets it is well inside.
+fn holed(poly: &[P], m: &M, zone: &Zone) -> Option<Vec<Vec<P>>> {
+    let (whole, inv) = (zone.whole.as_ref().filter(|_| zone.apart)?, m.inverse()?);
+    let on: Vec<P> = poly.iter().map(|p| m.at(*p)).collect();
+    if !convex(&on) {
+        return None;
+    }
+    let (hull, b) = (Hull::new(on.clone())?, box_of(on.iter().copied()));
+    let mut out = vec![poly.to_vec()];
+    for w in whole.iter().filter(|w| meet(&box_of(w.iter().copied()), &b, 0.0)) {
+        if w.iter().any(|p| hull.off(*p) > -0.01) {
+            return None;
+        }
+        let mut hole: Vec<P> = w.iter().map(|p| inv.at(*p)).collect();
+        if (area(&hole) > 0.0) == (area(poly) > 0.0) {
+            hole.reverse();
+        }
+        out.push(hole);
+    }
+    (out.len() > 1).then_some(out)
+}
+
 /// A closed outline without what's in the zone: pieces that wind as it did
 /// (filled together, either rule, they look like it with the zone cut out).
 fn cut_fill(poly: Vec<P>, m: &M, zone: &Zone) -> Vec<Vec<P>> {
@@ -283,21 +445,33 @@ fn cut_fill(poly: Vec<P>, m: &M, zone: &Zone) -> Vec<Vec<P>> {
         let pieces = cut_line(&[a, b], false, true, m, zone);
         return if pieces.len() == 1 && pieces[0].0 == [a, b] { vec![poly] } else { pieces.into_iter().map(|p| if poly.len() == 4 { vec![p.0[0], p.0[1], p.0[1], p.0[0]] } else { p.0 }).collect() };
     }
-    let mut left = vec![poly];
+    // (Each piece with where it is on the page.)
+    let placed = |poly: Vec<P>| {
+        let b = box_of(poly.iter().map(|p| m.at(*p)));
+        (poly, b)
+    };
+    let mut left = vec![placed(poly)];
+    let mut next = Vec::new();
     for h in &zone.hulls {
-        let mut next = Vec::new();
-        for poly in left {
-            let on: Vec<P> = poly.iter().map(|p| m.at(*p)).collect();
-            let clear = !meet(&box_of(on.iter().copied()), &h.bb, 0.0) || h.planes.iter().any(|n| on.iter().all(|p| n[0] * p[0] + n[1] * p[1] >= n[2]));
-            if clear {
-                next.push(poly);
+        if !left.iter().any(|(_, b)| meet(b, &h.bb, 0.0)) {
+            continue;
+        }
+        for (poly, b) in left.drain(..) {
+            let beside = |n: &[f64; 3]| {
+                poly.iter().all(|p| {
+                    let p = m.at(*p);
+                    n[0] * p[0] + n[1] * p[1] >= n[2]
+                })
+            };
+            if !meet(&b, &h.bb, 0.0) || h.planes.iter().any(beside) {
+                next.push((poly, b));
                 continue;
             }
             let mut rest = poly;
             for n in &h.planes {
                 let out = half(&rest, m, n, false);
                 if !out.is_empty() {
-                    next.push(out);
+                    next.push(placed(out));
                 }
                 rest = half(&rest, m, n, true);
                 if rest.is_empty() {
@@ -305,9 +479,12 @@ fn cut_fill(poly: Vec<P>, m: &M, zone: &Zone) -> Vec<Vec<P>> {
                 }
             }
         }
-        left = next;
+        std::mem::swap(&mut left, &mut next);
+        if left.is_empty() {
+            break;
+        }
     }
-    left
+    left.into_iter().map(|p| p.0).collect()
 }
 
 /// A line's pieces outside the zone, each with how far along it starts. A
@@ -666,6 +843,19 @@ impl Iterator for Ops<'_> {
     }
 }
 
+/// The operations `content` holds that name something, as far as it can be read, however broken.
+pub(crate) fn operations(content: &[u8]) -> Vec<lopdf::content::Operation> {
+    let object = |t: Tok| match t {
+        Tok::Name(n) => Object::Name(n),
+        Tok::Num(n) => Object::Real(n),
+        _ => Object::Null,
+    };
+    Ops(Lexer { s: content, i: 0 })
+        .filter(|o| matches!(o.name.as_slice(), b"Do" | b"scn" | b"SCN" | b"gs" | b"Tf"))
+        .map(|o| lopdf::content::Operation::new(&String::from_utf8_lossy(&o.name), o.args.into_iter().map(object).collect()))
+        .collect()
+}
+
 fn inline_key<'a>(d: &'a [(Vec<u8>, Tok)], long: &str, short: &str) -> Option<&'a Tok> {
     d.iter().find(|(k, _)| k == long.as_bytes() || k == short.as_bytes()).map(|(_, v)| v)
 }
@@ -924,9 +1114,14 @@ fn names_in(content: &[u8]) -> HashSet<Vec<u8>> {
 /// Why a page can't be done: it's made a picture.
 type Undone = String;
 
+/// A pattern set: its name, the color it's used with, and which of those set it is.
+type Ink = (Vec<u8>, Vec<Tok>, usize);
+
 #[derive(Clone)]
 struct State {
     ctm: M,
+    /// What's drawn stays in here, on the page (about: at least what shows).
+    clip: Box4,
     width: f64,
     cap: i64,
     join: i64,
@@ -934,9 +1129,10 @@ struct State {
     dash: (Vec<f64>, f64),
     /// The color operations lines and fills were last given, to say again.
     line_color: Vec<Vec<u8>>,
-    /// The pattern set for fills, its colors, and which of those set it is.
-    fill_pattern: Option<(Vec<u8>, Vec<Tok>, usize)>,
-    line_pattern: bool,
+    /// The pattern set for fills.
+    fill_pattern: Option<Ink>,
+    /// The same for lines.
+    line_pattern: Option<Ink>,
     alphas: [f64; 2],
     font: Option<std::rc::Rc<Font>>,
     size: f64,
@@ -952,6 +1148,7 @@ impl State {
     fn new(ctm: M) -> State {
         State {
             ctm,
+            clip: [f64::MIN, f64::MIN, f64::MAX, f64::MAX],
             width: 1.0,
             cap: 0,
             join: 0,
@@ -959,7 +1156,7 @@ impl State {
             dash: (Vec::new(), 0.0),
             line_color: Vec::new(),
             fill_pattern: None,
-            line_pattern: false,
+            line_pattern: None,
             alphas: [1.0; 2],
             font: None,
             size: 0.0,
@@ -1030,6 +1227,8 @@ type Reader<'a> = &'a dyn Fn(&Document, &Stream) -> anyhow::Result<Pixels>;
 struct Walk<'a> {
     doc: &'a mut Document,
     zone: &'a Zone,
+    /// Characters whose ink is mostly in the zone, by the middle of it.
+    inked: &'a [P],
     read: Reader<'a>,
     fonts: HashMap<ObjectId, std::rc::Rc<Font>>,
     /// Forms gone through, by where they were drawn: what stands for each now (`None`: itself).
@@ -1246,7 +1445,15 @@ impl Walk<'_> {
                 }
             };
         }
-        for op in Ops(Lexer { s: content, i: 0 }) {
+        macro_rules! lined {
+            () => {
+                if let Some(s) = st.line_pattern.as_ref().and_then(|p| sets.get_mut(p.2)) {
+                    s.1 = true;
+                }
+            };
+        }
+        let mut ops = Ops(Lexer { s: content, i: 0 });
+        while let Some(op) = ops.next() {
             self.ops += 1;
             if self.ops > MAX_OPS {
                 return Err("too much drawn".into());
@@ -1331,10 +1538,37 @@ impl Walk<'_> {
                         }
                     }
                     let clip = clip.take();
+                    if clip.is_some() {
+                        let (a, b) = (st.clip, over(&path, &st));
+                        st.clip = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+                    }
                     let half_w = if line { (st.width * st.ctm.stretch() / 2.0).max(0.05) } else { 0.0 };
                     let near = |s: &Sub, by: f64| meet(&box_of(s.points().map(|p| st.ctm.at(p))), &self.zone.bb, by);
                     let reach = if line && st.join == 0 { half_w * st.miter.clamp(1.0, 4.0) } else { half_w };
                     if !path.iter().any(|s| near(s, reach)) {
+                        // (What it's filled with may reach into the zone all the same, and be all in the file.)
+                        let pattern = match st.fill_pattern.as_ref().filter(|_| fill) {
+                            Some(p) => self.pattern((&p.0, &p.1), over(&path, &st), false, res, ctm, depth)?,
+                            None => None,
+                        };
+                        if line {
+                            self.drawn_with(st.line_pattern.as_ref(), false, res, ctm, depth)?;
+                            lined!();
+                        }
+                        if let Some(p) = pattern {
+                            if line || clip.is_some() {
+                                return Err("a shape filled with a picture, and more".into());
+                            }
+                            self.set_pattern(&mut out, p, res);
+                            for r in raws {
+                                out.extend_from_slice(&content[r]);
+                                out.push(b' ');
+                            }
+                            copy!();
+                            out.extend_from_slice(b"Q\n");
+                            (drew, touched) = (true, true);
+                            continue;
+                        }
                         for r in raws {
                             out.extend_from_slice(&content[r]);
                             out.push(b' ');
@@ -1348,9 +1582,16 @@ impl Walk<'_> {
                     }
                     let was = out.len();
                     let mut went = false;
+                    if line {
+                        self.drawn_with(st.line_pattern.as_ref(), true, res, ctm, depth)?;
+                    }
                     if fill {
                         let mut as_is = true;
-                        let pattern = if path.iter().any(|s| near(s, 0.0)) { self.pattern(&st, &path, res, ctm, depth)? } else { None };
+                        let inside = path.iter().any(|s| near(s, 0.0));
+                        let pattern = match &st.fill_pattern {
+                            Some(p) => self.pattern((&p.0, &p.1), over(&path, &st), inside, res, ctm, depth)?,
+                            None => None,
+                        };
                         let mut body = Vec::new();
                         let mut thin = Vec::new();
                         // A lone box is drawn on whole dots, never fainter (tables' lines often are such,
@@ -1365,7 +1606,15 @@ impl Walk<'_> {
                                 continue;
                             }
                             let poly = s.straight(&st.ctm);
-                            let pieces = cut_fill(poly.clone(), &st.ctm, self.zone);
+                            if path.len() == 1 {
+                                if let Some(shape) = holed(&poly, &st.ctm, self.zone) {
+                                    as_is = false;
+                                    shape.iter().for_each(|p| write_poly(&mut body, p, true));
+                                    continue;
+                                }
+                            }
+                            let pieces = if lone { cut_bar(&poly, &st.ctm, self.zone) } else { None };
+                            let pieces = pieces.unwrap_or_else(|| cut_fill(poly.clone(), &st.ctm, self.zone));
                             if pieces.len() == 1 && pieces[0] == poly {
                                 write_sub(&mut body, s);
                             } else {
@@ -1393,18 +1642,19 @@ impl Walk<'_> {
                             if pattern.is_none() {
                                 filled!();
                             }
-                            if let Some(p) = &pattern {
-                                out.extend_from_slice(b"q /Pattern cs ");
-                                out.extend_from_slice(p);
+                            let own = pattern.is_some();
+                            if let Some(p) = pattern {
+                                self.set_pattern(&mut out, p, res);
                             }
                             out.extend_from_slice(&body);
-                            if pattern.is_some() {
+                            if own {
                                 out.extend_from_slice(b"Q\n");
                             }
                             drew = true;
                         }
                     }
                     if line {
+                        lined!();
                         went |= self.line(&mut out, &st, &path, res, half_w, reach);
                         drew |= out.len() > was;
                     }
@@ -1451,6 +1701,14 @@ impl Walk<'_> {
                     }
                 }
                 b"sh" => {
+                    if !meet(&st.clip, &self.zone.bb, 1.0) {
+                        copy!();
+                        drew = true;
+                        continue;
+                    }
+                    if name.as_ref().and_then(|n| res.get("Shading", n)).is_some_and(|s| self.mesh(s, &st.ctm)) {
+                        return Err("a shading drawn point by point".into());
+                    }
                     // Shading fills the clip: the zone clipped out of it.
                     if !self.clip_out(&mut out, &st.ctm) {
                         continue;
@@ -1505,12 +1763,17 @@ impl Walk<'_> {
                     }
                 }
                 b"Tj" | b"TJ" | b"'" | b"\"" => {
+                    // (0, fill; 1, line; 2, both; 3, none; 4 to 7 the same, clipping too.)
+                    let (filled, lined) = (matches!(st.render & 3, 0 | 2), matches!(st.render & 3, 1 | 2));
+                    self.drawn_with(st.fill_pattern.as_ref().filter(|_| filled), true, res, ctm, depth)?;
+                    self.drawn_with(st.line_pattern.as_ref().filter(|_| lined), true, res, ctm, depth)?;
                     let went = self.show(&op, raw, &mut out, &mut st, &mut text)?;
                     touched |= went.1;
                     cut |= went.1;
                     drew |= went.0;
                     if went.0 {
                         filled!();
+                        lined!();
                     }
                 }
                 b"Tf" => {
@@ -1607,8 +1870,12 @@ impl Walk<'_> {
                     let mut low = raw[..raw.len() - op.name.len()].to_vec();
                     low.extend(op.name.iter().map(u8::to_ascii_lowercase));
                     st.line_color.push(low);
-                    st.line_pattern = op.name == b"SCN" && name.is_some();
+                    st.line_pattern = name.filter(|_| op.name == b"SCN").map(|n| (n, op.args[..op.args.len() - 1].to_vec(), sets.len()));
+                    let from = out.len();
                     copy!();
+                    if st.line_pattern.is_some() {
+                        sets.push((from..out.len(), false));
+                    }
                 }
                 b"cs" | b"sc" | b"scn" | b"g" | b"rg" | b"k" => {
                     st.fill_pattern = name.filter(|_| op.name == b"scn").map(|n| (n, op.args[..op.args.len() - 1].to_vec(), sets.len()));
@@ -1660,12 +1927,18 @@ impl Walk<'_> {
                     copy!();
                 }
                 b"Do" => {
-                    // (A stencil's or a form's color may be this.)
-                    filled!();
                     let Some(Object::Reference(id)) = name.as_ref().and_then(|n| res.get("XObject", n)).cloned() else {
                         copy!();
                         continue;
                     };
+                    let stencil = |s: &Stream| matches!(s.dict.get_deref(b"ImageMask", self.doc), Ok(Object::Boolean(true)));
+                    if self.doc.get_object(id).ok().and_then(|o| o.as_stream().ok()).is_some_and(|s| name_of(&s.dict, b"Subtype", self.doc) != b"Image" || stencil(s)) {
+                        // (A stencil's or a form's color may be this.)
+                        self.drawn_with(st.fill_pattern.as_ref(), true, res, ctm, depth)?;
+                        self.drawn_with(st.line_pattern.as_ref(), true, res, ctm, depth)?;
+                        filled!();
+                        lined!();
+                    }
                     let sub = self.doc.get_object(id).ok().and_then(|o| o.as_stream().ok()).map(|s| name_of(&s.dict, b"Subtype", self.doc)).unwrap_or_default();
                     let new = if sub == b"Image" {
                         self.picture(id, &st.ctm)?
@@ -1700,6 +1973,7 @@ impl Walk<'_> {
                     }
                 }
                 b"BI" => {
+                    self.drawn_with(st.fill_pattern.as_ref(), true, res, ctm, depth)?;
                     filled!();
                     let quad = corners([0.0, 0.0, 1.0, 1.0]).map(|p| st.ctm.at(p));
                     if !self.zone.meets(&quad) {
@@ -1728,6 +2002,9 @@ impl Walk<'_> {
                 }
                 _ => copy!(),
             }
+        }
+        if ops.0.i < content.len() {
+            return Err("an inline picture that doesn't end".into());
         }
         if !touched {
             return Ok(None);
@@ -1797,11 +2074,20 @@ impl Walk<'_> {
         out
     }
 
+    /// Writes `q` and sets a pattern made again (the color space is as it was).
+    fn set_pattern(&mut self, out: &mut Vec<u8>, (id, colors): (ObjectId, Vec<Tok>), res: &mut Res) {
+        let n = self.fresh("Pattern", res, Object::Reference(id));
+        out.extend_from_slice(b"q ");
+        colors.iter().for_each(|c| write_tok(out, c));
+        write_name(out, &n);
+        out.extend_from_slice(b"scn\n");
+    }
+
     /// A line drawn along `path`, without what's in the zone. Whether anything went.
     fn line(&mut self, out: &mut Vec<u8>, st: &State, path: &[Sub], res: &mut Res, half_w: f64, reach: f64) -> bool {
         let solid = !st.dash.0.iter().any(|d| *d > 0.0);
         // A wide line is cut as the shape it makes, so its edges stay where they were.
-        let wide = half_w > 0.6 && solid && !st.line_pattern && st.ctm.inverse().is_some();
+        let wide = half_w > 0.6 && solid && st.line_pattern.is_none() && st.ctm.inverse().is_some();
         let mut whole = Vec::new();
         let mut shapes: Vec<Vec<P>> = Vec::new();
         let mut went = false;
@@ -1960,11 +2246,18 @@ impl Walk<'_> {
                         if self.zone.meets(&ink) {
                             let body = place(st, &here, b);
                             let share = self.zone.share(&body);
-                            stays = share < GLYPH_SHARE;
+                            // (What there is of it may be all in the zone though its box isn't: a dot, a dash.)
+                            let column = Hull::new(place(st, &here, [b[0], b[1] - 0.3, b[2], b[3] + 0.3]).to_vec());
+                            stays = share < GLYPH_SHARE && !column.is_some_and(|b| self.inked.iter().any(|p| b.off(*p) <= 0.0));
                             let size = box_of(body);
-                            if stays && share > 0.0 && f.drawn && (size[2] - size[0]).max(size[3] - size[1]) > 30.0 {
-                                // (Not a letter, for all that's known: a drawing.)
-                                return Err("a drawing in a font, partly in there".into());
+                            let big = (size[2] - size[0]).max(size[3] - size[1]);
+                            if share > 0.0 && f.drawn && big > 30.0 {
+                                // (Not a letter, for all that's known: a drawing, which the font would keep.)
+                                return Err("a drawing in a font".into());
+                            }
+                            if share > 0.02 && share < 0.98 && big > 48.0 {
+                                // (Whole or gone is for letters of a usual size.)
+                                return Err("big letters partly in there".into());
                             }
                             if stays {
                                 self.kept.push(ink);
@@ -2101,44 +2394,85 @@ impl Walk<'_> {
         Ok(Some(self.doc.add_object(st)))
     }
 
-    /// The fill's pattern where it draws a picture (as some programs place
-    /// them), made again if the zone takes any of it: what sets the new one.
-    fn pattern(&mut self, st: &State, path: &[Sub], res: &mut Res, base: M, depth: usize) -> Result<Option<Vec<u8>>, Undone> {
-        let Some((name, colors, _)) = &st.fill_pattern else { return Ok(None) };
-        let Some(s) = res.get("Pattern", name).and_then(|p| self.doc.dereference(p).ok()).and_then(|(_, p)| p.as_stream().ok()).cloned() else { return Ok(None) };
-        let content = s.get_plain_content_with_limit(MAX_CONTENT).map_err(|e| format!("a pattern couldn't be read: {e}"))?;
-        if !Ops(Lexer { s: &content, i: 0 }).any(|o| matches!(o.name.as_slice(), b"Do" | b"BI" | b"Tj" | b"TJ" | b"'" | b"\"")) {
-            // Only lines: a hatch, the same all over.
+    /// A pattern (its name, and the color it's used with) drawn over `on` (page space): what sets
+    /// the one to use instead, if any of what it shows is in the zone. `near`: what it fills is.
+    fn pattern(&mut self, (name, colors): (&[u8], &[Tok]), on: Box4, near: bool, res: &Res, base: M, depth: usize) -> Result<Option<(ObjectId, Vec<Tok>)>, Undone> {
+        let Some(p) = res.get("Pattern", name).cloned() else { return Ok(None) };
+        let Ok((id, p)) = self.doc.dereference(&p) else { return Ok(None) };
+        let place = |d: &Dictionary| {
+            let m = nums(d.get(b"Matrix").ok(), self.doc);
+            if let [a, b, c, d, e, f] = m[..] { M([a, b, c, d, e, f]) } else { ID }.then(&base)
+        };
+        if let Ok(d) = p.as_dict() {
+            if near && d.get(b"Shading").is_ok_and(|s| self.mesh(s, &place(d))) {
+                return Err("a shading drawn point by point".into());
+            }
             return Ok(None);
         }
-        let m = nums(s.dict.get(b"Matrix").ok(), self.doc);
-        let m = if let [a, b, c, d, e, f] = m[..] { M([a, b, c, d, e, f]) } else { ID }.then(&base);
+        let Ok(s) = p.as_stream().cloned() else { return Ok(None) };
+        let content = s.get_plain_content_with_limit(MAX_CONTENT).map_err(|e| format!("a pattern couldn't be read: {e}"))?;
+        let lines = !Ops(Lexer { s: &content, i: 0 }).any(|o| matches!(o.name.as_slice(), b"Do" | b"BI" | b"Tj" | b"TJ" | b"'" | b"\"" | b"sh"));
+        let m = place(&s.dict);
         let bb = nums(s.dict.get(b"BBox").ok(), self.doc);
         let step = |k: &[u8]| s.dict.get_deref(k, self.doc).ok().and_then(|v| v.as_float_f64().ok()).map(f64::abs).filter(|v| *v > 1e-6);
         let (Some(inv), &[x0, y0, x1, y1], Some(xs), Some(ys)) = (m.inverse(), &bb[..], step(b"XStep"), step(b"YStep")) else { return Err("a pattern couldn't be placed".into()) };
-        let on = box_of(path.iter().flat_map(|s| s.points()).map(|p| inv.at(st.ctm.at(p))));
+        let on = box_of(corners(on).map(|p| inv.at(p)));
         // The tiles that show.
         let tiles = |lo: f64, hi: f64, a: f64, b: f64, step: f64| ((a - hi) / step + 1e-3).ceil() as i64..=((b - lo) / step - 1e-3).floor() as i64;
         let (tx, ty) = (tiles(x0.min(x1), x0.max(x1), on[0], on[2], xs), tiles(y0.min(y1), y0.max(y1), on[1], on[3], ys));
-        match (tx.clone().count(), ty.clone().count()) {
+        let count = |r: &std::ops::RangeInclusive<i64>| (r.end().saturating_sub(*r.start())).saturating_add(1).max(0);
+        match (count(&tx), count(&ty)) {
             (0, _) | (_, 0) => Ok(None),
             (1, 1) => {
-                let by = M([1.0, 0.0, 0.0, 1.0, *tx.start() as f64 * xs, *ty.start() as f64 * ys]);
-                let Some(new) = self.stream(&s, by.then(&m), &res.page, depth)? else { return Ok(None) };
-                let n = self.fresh("Pattern", res, Object::Reference(new));
-                let mut set = Vec::new();
-                colors.iter().for_each(|c| write_tok(&mut set, c));
-                write_name(&mut set, &n);
-                set.extend_from_slice(b"scn\n");
-                if !colors.is_empty() {
-                    return Err("a pattern colored where it's used".into());
-                }
-                Ok(Some(set))
+                let by = M([1.0, 0.0, 0.0, 1.0, *tx.start() as f64 * xs, *ty.start() as f64 * ys]).then(&m);
+                let key = (id.unwrap_or_default(), by.0.map(f64::to_bits));
+                let new = match self.forms.get(&key).filter(|_| id.is_some()) {
+                    Some(done) => *done,
+                    None => {
+                        let new = self.stream(&s, by, &res.page, depth)?;
+                        self.forms.insert(key, new);
+                        new
+                    }
+                };
+                Ok(new.map(|n| (n, colors.to_vec())))
             }
-            // Over and over: what's inside is there outside too.
-            (a, b) if a * b > 8 => Ok(None),
+            _ if !near => Ok(None),
+            // Over and over (or a hatch): what's inside is there outside too.
+            (a, b) if a.saturating_mul(b) > 8 => Ok(None),
+            _ if lines && (xs * m.0[0].hypot(m.0[1]) < 36.0 || ys * m.0[2].hypot(m.0[3]) < 36.0) => Ok(None),
             _ => Err("a pattern shown a few times".into()),
         }
+    }
+
+    /// Whether what a line or text is drawn with has anything in the zone. (Such a page becomes a picture.)
+    fn drawn_with(&mut self, p: Option<&Ink>, near: bool, res: &Res, base: M, depth: usize) -> Result<(), Undone> {
+        let Some(p) = p else { return Ok(()) };
+        if self.pattern((&p.0, &p.1), self.zone.bb, near, res, base, depth)?.is_some() {
+            return Err("lines or text drawn with a picture".into());
+        }
+        Ok(())
+    }
+
+    /// Whether a shading holds colors point by point (as a picture does) and reaches into the zone.
+    fn mesh(&self, s: &Object, m: &M) -> bool {
+        let Ok((_, s)) = self.doc.dereference(s) else { return false };
+        let d = match s {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &s.dict,
+            _ => return false,
+        };
+        let (on, m) = match d.get_deref(b"ShadingType", self.doc).ok().and_then(|t| t.as_i64().ok()) {
+            Some(4..=7) => (nums(d.get(b"Decode").ok(), self.doc), *m),
+            Some(1) => {
+                let own = nums(d.get(b"Matrix").ok(), self.doc);
+                let own = if let [a, b, c, d, e, f] = own[..] { M([a, b, c, d, e, f]) } else { ID };
+                let on = nums(d.get(b"Domain").ok(), self.doc);
+                (if on.len() == 4 { on } else { vec![0.0, 1.0, 0.0, 1.0] }, own.then(m))
+            }
+            _ => return false,
+        };
+        let [x0, x1, y0, y1, ..] = on[..] else { return true };
+        self.zone.meets(&corners([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]).map(|p| m.at(p)))
     }
 
     /// A picture drawn under `ctm`. `None`: clear of the zone; else the one to draw instead, if any's left.
@@ -2154,7 +2488,7 @@ impl Walk<'_> {
         }
         let pitch = |[w, h]: [usize; 2]| (ctm.0[0].hypot(ctm.0[1]) / w as f64).max(ctm.0[2].hypot(ctm.0[3]) / h as f64);
         let some = |g: &[Vec<std::ops::Range<usize>>]| g.iter().any(|r| !r.is_empty());
-        let gone = self.blank(size, ctm);
+        let gone = self.zone.blank(size, ctm);
         if gone.iter().flatten().map(|r| r.len()).sum::<usize>() == size[0] * size[1] {
             return Ok(Some(None));
         }
@@ -2166,7 +2500,7 @@ impl Walk<'_> {
             let at = |n: &[u8]| m.dict.get_deref(n, self.doc).ok().and_then(|v| v.as_i64().ok()).filter(|v| (1..100_000).contains(v)).map(|v| v as usize);
             let (Some(w), Some(h)) = (at(b"Width"), at(b"Height")) else { return Err("a mask without a size".into()) };
             finest = finest.min(pitch([w, h]));
-            let gone = self.blank([w, h], ctm);
+            let gone = self.zone.blank([w, h], ctm);
             if some(&gone) {
                 masks.push((k, m, gone));
             }
@@ -2216,57 +2550,17 @@ impl Walk<'_> {
         let Some(inv) = ctm.inverse() else { return false };
         out.extend_from_slice(b"q\n");
         let b = self.zone.bb;
-        for h in &self.zone.hulls {
+        let pieces: Vec<&Vec<P>> = match &self.zone.whole {
+            Some(w) => w.iter().collect(),
+            None => self.zone.hulls.iter().map(|h| &h.pts).collect(),
+        };
+        for pts in pieces {
             let big = [b[0] - 30000.0, b[1] - 30000.0, b[2] + 30000.0, b[3] + 30000.0];
             write_poly(out, &corners(big).map(|p| inv.at(p)), true);
-            write_poly(out, &h.pts.iter().map(|p| inv.at(*p)).collect::<Vec<_>>(), true);
+            write_poly(out, &pts.iter().map(|p| inv.at(*p)).collect::<Vec<_>>(), true);
             out.extend_from_slice(b"W* n\n");
         }
         true
-    }
-
-    /// The pixels, row by row, of a picture `[w, h]` under `ctm` that are all in the zone
-    /// (one partly outside is seen there).
-    fn blank(&self, [w, h]: [usize; 2], ctm: &M) -> Vec<Vec<std::ops::Range<usize>>> {
-        let c = &ctm.0;
-        let (sx, sy) = ([c[0] / w as f64, c[1] / w as f64], [c[2] / h as f64, c[3] / h as f64]);
-        (0..h)
-            .map(|j| {
-                let mut row: Vec<std::ops::Range<usize>> = Vec::new();
-                // The middle of the row's first pixel.
-                let p = ctm.at([0.5 / w as f64, 1.0 - (j as f64 + 0.5) / h as f64]);
-                for hull in &self.zone.hulls {
-                    let (mut a, mut b) = (0.0f64, w as f64 - 1.0);
-                    for n in &hull.planes {
-                        let reach = 0.5 * ((n[0] * sx[0] + n[1] * sx[1]).abs() + (n[0] * sy[0] + n[1] * sy[1]).abs());
-                        let d = n[0] * p[0] + n[1] * p[1] - n[2] + reach;
-                        let k = n[0] * sx[0] + n[1] * sx[1];
-                        if k.abs() < 1e-12 {
-                            if d > 0.0 {
-                                b = -1.0;
-                            }
-                        } else if k > 0.0 {
-                            b = b.min(-d / k);
-                        } else {
-                            a = a.max(-d / k);
-                        }
-                    }
-                    let (a, b) = (a.ceil(), b.floor());
-                    if a <= b {
-                        row.push(a as usize..b as usize + 1);
-                    }
-                }
-                row.sort_by_key(|r| r.start);
-                let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
-                for r in row {
-                    match merged.last_mut() {
-                        Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
-                        _ => merged.push(r),
-                    }
-                }
-                merged
-            })
-            .collect()
     }
 
     /// A picture stored afresh with pixels blank: white, or black in a soft mask (nothing shows).
@@ -2284,6 +2578,29 @@ impl Walk<'_> {
         let photo = s.filters().is_ok_and(|f| f.iter().any(|f| matches!(*f, b"DCTDecode" | b"DCT" | b"JPXDecode")));
         Ok(store(&px, is_mask, soft, photo))
     }
+}
+
+/// What two lists of ranges, each in order, have in common.
+fn both(a: &[std::ops::Range<usize>], b: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        let r = x.start.max(y.start)..x.end.min(y.end);
+        if r.start < r.end {
+            out.push(r);
+        }
+        if x.end < y.end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Where a path is on the page.
+fn over(path: &[Sub], st: &State) -> Box4 {
+    box_of(path.iter().flat_map(|s| s.points()).map(|p| st.ctm.at(p)))
 }
 
 fn write_spacing(out: &mut Vec<u8>, st: &State) {
@@ -2668,9 +2985,9 @@ fn set_page(doc: &mut Document, page: ObjectId, content: Vec<u8>, res: Dictionar
 }
 
 /// A page's content rewritten without what's in `zone`.
-fn redo_page(doc: &mut Document, page: ObjectId, zone: &Zone, read: Reader) -> Result<Report, Undone> {
+fn redo_page(doc: &mut Document, page: ObjectId, zone: &Zone, inked: &[P], read: Reader) -> Result<Report, Undone> {
     let (content, res) = page_parts(doc, page)?;
-    let mut w = Walk { doc, zone, read, fonts: HashMap::new(), forms: HashMap::new(), fresh: 0, ops: 0, lost: Vec::new(), kept: Vec::new(), bleed: 0.0, coarse: false, drift: 0.0 };
+    let mut w = Walk { doc, zone, inked, read, fonts: HashMap::new(), forms: HashMap::new(), fresh: 0, ops: 0, lost: Vec::new(), kept: Vec::new(), bleed: 0.0, coarse: false, drift: 0.0 };
     let mut res = Res { page: res.clone(), own: res };
     let done = w.content(&content, &mut res, ID, 0)?;
     let report = Report { lost: std::mem::take(&mut w.lost), kept: std::mem::take(&mut w.kept), bleed: w.bleed, drift: w.drift };
@@ -2685,10 +3002,7 @@ fn redo_page(doc: &mut Document, page: ObjectId, zone: &Zone, read: Reader) -> R
 fn tidy(doc: &mut Document, page: ObjectId, zone: &Zone) {
     let list = doc.get_dictionary(page).ok().and_then(|d| d.get_deref(b"Annots", doc).ok()).and_then(|a| a.as_array().ok()).cloned();
     if let Some(list) = list {
-        let had = list.len();
-        let left: Vec<Object> = list
-            .into_iter()
-            .filter(|a| {
+        let (left, gone): (Vec<Object>, Vec<Object>) = list.into_iter().partition(|a| {
                 let Some(d) = doc.dereference(a).ok().and_then(|(_, a)| a.as_dict().ok()) else { return true };
                 let hidden = d.get_deref(b"F", doc).ok().and_then(|f| f.as_i64().ok()).unwrap_or(0) & 0b10_0010 != 0;
                 if name_of(d, b"Subtype", doc) != b"Link" && !hidden {
@@ -2697,11 +3011,27 @@ fn tidy(doc: &mut Document, page: ObjectId, zone: &Zone) {
                 let r = nums(d.get(b"Rect").ok(), doc);
                 let [x0, y0, x1, y1] = r[..] else { return true };
                 zone.share(&corners([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])) < 0.15
-            })
-            .collect();
-        if left.len() != had {
+        });
+        if !gone.is_empty() {
             if let Ok(d) = doc.get_dictionary_mut(page) {
                 d.set("Annots", left);
+            }
+        }
+        // Emptied, should anything else name them (tags do); a form field keeps what it is, not what it held.
+        for id in gone.iter().filter_map(|a| a.as_reference().ok()) {
+            let mut at = Some(id);
+            for _ in 0..32 {
+                let Some(d) = at.and_then(|id| doc.get_dictionary_mut(id).ok()) else { break };
+                if at == Some(id) && !matches!(d.get(b"Subtype").ok().and_then(|s| s.as_name().ok()), Some(b"Widget")) {
+                    *d = Dictionary::new();
+                    break;
+                }
+                for k in [&b"V"[..], b"DV", b"RV", b"AP", b"MK", b"TU", b"Contents", b"RC", b"Opt", b"A", b"AA"] {
+                    d.remove(k);
+                }
+                // (Its field too, if it's all there is of it.)
+                let up = d.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
+                at = up.filter(|p| doc.get_dictionary(*p).ok().and_then(|d| d.get_deref(b"Kids", doc).ok()).and_then(|k| k.as_array().ok()).is_some_and(|k| k.iter().all(|k| gone.contains(k) || k.as_reference().ok() == at)));
             }
         }
     }
@@ -2710,19 +3040,63 @@ fn tidy(doc: &mut Document, page: ObjectId, zone: &Zone) {
             d.remove(k);
         }
     }
-    // Tags: those on the page, and those above them.
+    // Tags: those on the page, those under them that don't say where they are, and those above.
+    const TAG_WORDS: [&[u8]; 5] = [b"Alt", b"ActualText", b"E", b"T", b"A"];
     let on = |d: &Dictionary| d.get(b"Pg").ok().and_then(|p| p.as_reference().ok()) == Some(page);
+    // What's right under one: written in it, or (by whichever way) an object of its own.
+    fn kids(doc: &Document, d: &Dictionary) -> Vec<(Option<ObjectId>, Dictionary)> {
+        let Some((_, k)) = d.get(b"K").ok().and_then(|k| doc.dereference(k).ok()) else { return Vec::new() };
+        let of = |o: &Object| doc.dereference(o).ok().and_then(|(id, k)| Some((id, k.as_dict().ok()?.clone())));
+        match k {
+            Object::Array(a) => a.iter().filter_map(of).collect(),
+            _ => d.get(b"K").ok().and_then(of).into_iter().collect(),
+        }
+    }
     let mut todo: Vec<ObjectId> = Vec::new();
+    let mut under: Vec<ObjectId> = Vec::new();
     for (id, o) in &doc.objects {
         let Object::Dictionary(d) = o else { continue };
-        let kid = |k: &Object| k.as_dict().is_ok_and(on);
-        let kids = match d.get(b"K") {
-            Ok(Object::Array(a)) => a.iter().any(kid),
-            Ok(k) => kid(k),
-            _ => false,
-        };
-        if on(d) || kids {
+        if !d.has(b"S") || !d.has(b"K") && !on(d) {
+            continue;
+        }
+        if on(d) {
+            under.push(*id);
+        }
+        // (An element written into this one counts as it.)
+        let mut in_it = kids(doc, d);
+        let mut here = on(d);
+        for _ in 0..32 {
+            here |= in_it.iter().any(|k| (k.0.is_none() || !k.1.has(b"S")) && on(&k.1));
+            in_it = in_it.iter().filter(|k| k.0.is_none() && k.1.has(b"S")).flat_map(|k| kids(doc, &k.1)).collect();
+            if here || in_it.is_empty() {
+                break;
+            }
+        }
+        if here {
             todo.push(*id);
+        }
+    }
+    let mut seen: HashSet<ObjectId> = under.iter().copied().collect();
+    while let Some(id) = under.pop() {
+        todo.push(id);
+        let Ok(d) = doc.get_dictionary(id) else { continue };
+        for (k, d) in kids(doc, d) {
+            if let Some(k) = k.filter(|k| d.has(b"S") && !d.has(b"Pg") && seen.insert(*k)) {
+                under.push(k);
+            }
+        }
+    }
+    fn hush(d: &mut Dictionary, depth: usize) {
+        TAG_WORDS.iter().for_each(|k| drop(d.remove(k)));
+        let below: Vec<&mut Object> = match d.get_mut(b"K") {
+            Ok(Object::Array(a)) => a.iter_mut().collect(),
+            Ok(k) => vec![k],
+            _ => Vec::new(),
+        };
+        for k in below.into_iter().filter_map(|k| k.as_dict_mut().ok()).filter(|k| k.has(b"S")) {
+            if depth < 32 {
+                hush(k, depth + 1);
+            }
         }
     }
     let mut seen = HashSet::new();
@@ -2730,24 +3104,29 @@ fn tidy(doc: &mut Document, page: ObjectId, zone: &Zone) {
         if !seen.insert(id) {
             continue;
         }
+        // (Its kids may be a list of their own.)
+        let list = doc.get_dictionary(id).ok().and_then(|d| d.get(b"K").ok()).and_then(|k| k.as_reference().ok());
+        if let Some(Object::Array(a)) = list.and_then(|l| doc.objects.get_mut(&l)) {
+            a.iter_mut().filter_map(|k| k.as_dict_mut().ok()).filter(|k| k.has(b"S")).for_each(|k| hush(k, 0));
+        }
         let Ok(d) = doc.get_dictionary_mut(id) else { continue };
-        if !d.has(b"S") {
-            // (A marked-content reference of its own: its element is above.)
-            todo.extend(d.get(b"P").ok().and_then(|p| p.as_reference().ok()));
-            continue;
-        }
-        for k in [&b"Alt"[..], b"ActualText", b"E", b"T", b"A"] {
-            d.remove(k);
-        }
-        if let Ok(Object::Array(a)) = d.get_mut(b"K") {
-            for k in a.iter_mut().filter_map(|k| k.as_dict_mut().ok()).filter(|k| k.has(b"S")) {
-                for w in [&b"Alt"[..], b"ActualText", b"E", b"T", b"A"] {
-                    k.remove(w);
-                }
-            }
-        }
+        hush(d, 0);
         todo.extend(d.get(b"P").ok().and_then(|p| p.as_reference().ok()));
     }
+}
+
+/// The middles of the characters whose ink is mostly in the zone.
+fn inked(page: &PdfPage, zone: &Zone) -> anyhow::Result<Vec<P>> {
+    let text = page.text()?;
+    let mut out = Vec::new();
+    for c in text.chars().iter() {
+        let Ok(b) = c.tight_bounds() else { continue };
+        let [l, r, t, u] = [b.left(), b.right(), b.top(), b.bottom()].map(|v| v.value as f64);
+        if r - l > 0.05 && t - u > 0.05 && meet(&[l, u, r, t], &zone.bb, 0.0) && zone.share(&corners([l, u, r, t])) > 0.6 {
+            out.push([(l + r) / 2.0, (t + u) / 2.0]);
+        }
+    }
+    Ok(out)
 }
 
 fn apart(a: [u8; 3], b: [u8; 3]) -> bool {
@@ -2757,7 +3136,7 @@ fn apart(a: [u8; 3], b: [u8; 3]) -> bool {
 /// Whether `c` is at dot `i` of a picture, or lies between what's right round it:
 /// PDFium puts characters and edges on whole dots, so what's written afresh can come out one over
 /// (text more: `Walk::drift`).
-fn beside(v: &[[u8; 3]], size: [usize; 2], i: usize, c: [u8; 3], by: usize) -> bool {
+fn beside(v: &[[u8; 3]], size: [usize; 2], i: usize, c: [u8; 3], by: usize, soft: bool) -> bool {
     let (x, y) = (i % size[0], i / size[0]);
     let (mut lo, mut hi) = ([255u8; 3], [0u8; 3]);
     for y in y.saturating_sub(by)..(y + by + 1).min(size[1]) {
@@ -2767,8 +3146,8 @@ fn beside(v: &[[u8; 3]], size: [usize; 2], i: usize, c: [u8; 3], by: usize) -> b
             }
         }
     }
-    // (A line there may be drawn fainter or darker.)
-    let by = if (0..3).any(|k| hi[k] - lo[k] > 40) { 100 } else { 56 };
+    // (A line there may be drawn fainter or darker, more so if it's a `soft` picture of one now.)
+    let by = if (0..3).any(|k| hi[k] - lo[k] > 40) { if soft { 170 } else { 100 } } else { 56 };
     (0..3).all(|k| c[k] as i32 >= lo[k] as i32 - by && c[k] as i32 <= hi[k] as i32 + by)
 }
 
@@ -2792,17 +3171,13 @@ fn check(before: &PdfPage, after: &PdfPage, m: &ViewToUser, zone: &Zone, r: &Rep
         }
         let q = user(b.center().x as f64, b.center().y as f64);
         let all = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()].map(|p| user(p.x as f64, p.y as f64));
-        if zone.off(q) < -0.5 && (zone.share(&all) > 0.6 || !within(&kept, q, 1.0)) {
+        if zone.deep(q, 0.5) && (zone.share(&all) > 0.6 || !within(&kept, q, 1.0)) {
             return Ok(Err("text is left".into()));
         }
     }
     // And by where its ink is.
-    for c in after.text()?.chars().iter() {
-        let Ok(b) = c.tight_bounds() else { continue };
-        let [l, r, t, u] = [b.left(), b.right(), b.top(), b.bottom()].map(|v| v.value as f64);
-        if r - l > 0.05 && t - u > 0.05 && zone.share(&corners([l, u, r, t])) > 0.6 {
-            return Ok(Err("a character is left".into()));
-        }
+    if !inked(after, zone)?.is_empty() {
+        return Ok(Err("a character is left".into()));
     }
     // The zone in view points.
     let view = box_of(corners(zone.bb).map(|p| {
@@ -2816,7 +3191,8 @@ fn check(before: &PdfPage, after: &PdfPage, m: &ViewToUser, zone: &Zone, r: &Rep
     let mut parts = vec![(far, [0.0, 0.0, w, h]), (close, near)];
     if let Some(k) = picture {
         let band = (6e6 / (k * k * w)).max(8.0);
-        parts = (0..(h / band).ceil() as usize).map(|i| (k, [0.0, i as f64 * band, w, ((i + 1) as f64 * band).min(h)])).collect();
+        // (Each running on a little into the next, to see what's beside a dot.)
+        parts = (0..(h / band).ceil() as usize).map(|i| (k, [0.0, (i as f64 * band - 8.0 / k).max(0.0), w, ((i + 1) as f64 * band + 8.0 / k).min(h)])).collect();
     }
     let (mut changed, mut shown) = (0, 0);
     for (k, part) in parts {
@@ -2834,26 +3210,41 @@ fn check(before: &PdfPage, after: &PdfPage, m: &ViewToUser, zone: &Zone, r: &Rep
         if picture.is_none() {
             (changed, shown) = (0, 0);
         }
+        // Which of these dots are all in the zone.
+        let to = |x: usize, y: usize| user((at[0] + x) as f64 * w / full[0] as f64, (at[1] + y) as f64 * h / full[1] as f64);
+        let (bl, br, tl) = (to(0, size[1]), to(size[0], size[1]), to(0, 0));
+        let inside = zone.blank(size, &M([br[0] - bl[0], br[1] - bl[1], tl[0] - bl[0], tl[1] - bl[1], bl[0], bl[1]]));
         for (i, (&pa, &pb)) in a.iter().zip(&b).enumerate() {
-            let white = pb.iter().all(|c| *c > 235);
-            let apart = apart(pa, pb) && !(beside(&b, size, i, pa, over) && beside(&a, size, i, pb, over));
+            // (A picture's dots, blanked one by one, run into the next a little where it's drawn.)
+            let white = pb.iter().all(|c| *c > if picture.is_some() { 215 } else { 235 });
+            let apart = apart(pa, pb) && !(beside(&b, size, i, pa, over, picture.is_some()) && beside(&a, size, i, pb, over, picture.is_some()));
             if white && !apart {
                 continue;
             }
             let p = user((at[0] as f64 + (i % size[0]) as f64 + 0.5) * w / full[0] as f64, (at[1] as f64 + (i / size[0]) as f64 + 0.5) * h / full[1] as f64);
+            if inside[i / size[0]].iter().any(|r| r.contains(&(i % size[0]))) {
+                if !white && zone.deep(p, bleed + 2.0 * px) && !within(&kept, p, px) {
+                    // (Edges are put on whole dots: one or two may stray in, not far.)
+                    left += if zone.deep(p, bleed + 4.0 * px) { 8 } else { 1 };
+                    if left > 16 {
+                        return Ok(Err("something is still drawn".into()));
+                    }
+                }
+                continue;
+            }
+            if !apart {
+                continue;
+            }
             let off = zone.off(p);
-            if !white && off < -(bleed + 2.0 * px) && !within(&kept, p, px) {
-                // (Edges are put on whole dots: one or two may stray in, not far.)
-                left += if off < -(bleed + 4.0 * px) { 8 } else { 1 };
+            let row = i / size[0];
+            if picture.is_some() && (row < 4 && at[1] > 0 || row + 4 >= size[1] && at[1] + size[1] < full[1]) {
+                continue;
             }
             // (A picture may end a dot short of the page's edge.)
             let edge = picture.is_some() && (i % size[0] < 2 || i % size[0] + 2 >= size[0] || (at[1] + i / size[0]) < 2 || at[1] + i / size[0] + 2 >= full[1]);
-            if apart && !edge && off > bleed + (if picture.is_some() { 4.0 } else { 2.0 }) * px && !within(&lost, p, px) {
+            if !edge && off > bleed + (if picture.is_some() { 4.0 } else { 2.0 }) * px && !within(&lost, p, px) {
                 changed += 1;
             }
-        }
-        if left > 16 {
-            return Ok(Err(format!("something is still drawn ({left})")));
         }
         // (On a page drawn full, more edges meet and come out a shade off. A picture is what was
         // seen already, a little softer.)
@@ -2911,11 +3302,7 @@ fn make_picture(doc: &mut Document, page: ObjectId, look: &PdfPage, m: &ViewToUs
     };
     let (bl, br, tl) = (at(0.0, 1.0), at(1.0, 1.0), at(0.0, 0.0));
     let place = M([br[0] - bl[0], br[1] - bl[1], tl[0] - bl[0], tl[1] - bl[1], bl[0], bl[1]]);
-    let gone = {
-        let read = |_: &Document, _: &Stream| -> anyhow::Result<Pixels> { anyhow::bail!("not read") };
-        let w = Walk { doc, zone, read: &read, fonts: HashMap::new(), forms: HashMap::new(), fresh: 0, ops: 0, lost: Vec::new(), kept: Vec::new(), bleed: 0.0, coarse: false, drift: 0.0 };
-        w.blank(size, &place)
-    };
+    let gone = zone.blank(size, &place);
     // (With the dots partly inside: drawn again, a dot may land one over.)
     for (y, row) in gone.iter().enumerate() {
         for y in y.saturating_sub(1)..(y + 2).min(size[1]) {
@@ -2954,16 +3341,19 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
         /// Made a picture (or to be): how many dots a point.
         picture: Option<f64>,
     }
+    // What the pages to be changed draw with.
+    let used: HashSet<ObjectId> = areas.keys().filter_map(|p| ids.get(&(*p as u32 + 1))).flat_map(|id| crate::pages::page_names(&doc, *id)).collect();
     let mut jobs = Vec::new();
     for (&page, outlines) in areas {
         let Some(&id) = ids.get(&(page as u32 + 1)) else { continue };
-        let m = ViewToUser::for_page(&was.pages().get(page as PdfPageIndex)?)?;
+        let look = was.pages().get(page as PdfPageIndex)?;
+        let m = ViewToUser::for_page(&look)?;
         let user: Vec<Vec<P>> = outlines.iter().map(|o| o.iter().map(|p| m.map(*p)).map(|p| [p.x as f64, p.y as f64]).collect()).collect();
         let zone = Zone::new(&user);
         if zone.hulls.is_empty() {
             continue;
         }
-        let (report, picture) = match redo_page(&mut doc, id, &zone, &read) {
+        let (report, picture) = match redo_page(&mut doc, id, &zone, &inked(&look, &zone)?, &read) {
             Ok(r) => (r, None),
             Err(why) => {
                 eprintln!("greenline: page {} is exported as a picture: {why}", page + 1);
@@ -2991,7 +3381,7 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
         }
     }
     let look = |b: &[u8], p: &[usize]| crate::pages::looks(pdfium, b, p);
-    crate::pages::let_go(&mut doc, &look)?;
+    crate::pages::let_go(&mut doc, &look, Some(&used))?;
     let write = |doc: &Document| -> anyhow::Result<()> {
         let prev = crate::native::load_light(&bytes)?;
         let mut inc = lopdf::IncrementalDocument::create_from(bytes.clone(), prev);
@@ -3026,7 +3416,7 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
     }
     if redo {
         drop(now);
-        crate::pages::let_go(&mut doc, &look)?;
+        crate::pages::let_go(&mut doc, &look, Some(&used))?;
         write(&doc)?;
         let now = pdfium.load_pdf_from_file(out, None)?;
         for j in jobs.iter().filter(|j| j.picture.is_some()) {
@@ -3088,6 +3478,7 @@ mod tests {
 
     struct Out {
         done: Exported,
+        bytes: Vec<u8>,
         /// Every stream in the file, as it reads, and the rest of its objects.
         all: Vec<u8>,
         text: Vec<String>,
@@ -3144,7 +3535,7 @@ mod tests {
         };
         let d = pdfium.load_pdf_from_byte_slice(&bytes, None).unwrap();
         let text = pages.iter().map(|p| d.pages().get(*p as i32).unwrap().text().unwrap().all()).collect();
-        let r = Out { done, all, text, looks: look(&bytes), was: look(&pdf) };
+        let r = Out { done, all, text, looks: look(&bytes), was: look(&pdf), bytes: bytes.clone() };
         drop(d);
         let _ = std::fs::remove_dir_all(&dir);
         r
@@ -3276,6 +3667,101 @@ mod tests {
             }
             o.same_but(0, &[[165.0, 165.0, 335.0, 235.0]]);
         }
+    }
+
+    /// A box (150, 150, 250, 250) with ragged sides: many pieces, none as tall as a dot.
+    fn ragged() -> Annot {
+        let mut pts: Vec<(f32, f32)> = (0..=200).map(|i| (150.0 - 4.0 * (i % 2) as f32, 150.0 + 0.5 * i as f32)).collect();
+        pts.extend((0..=200).rev().map(|i| (250.0 + 4.0 * (i % 2) as f32, 150.13 + 0.499 * i as f32)));
+        erased(&pts)
+    }
+
+    /// A 400 x 400 gray picture, a page's size, with a square (180..220) of 7s in it.
+    fn seven(doc: &mut Document) -> ObjectId {
+        let px: Vec<u8> = (0..400 * 400).map(|i| if (180..220).contains(&(i % 400)) && (180..220).contains(&(i / 400)) { 7 } else { 200 }).collect();
+        doc.add_object(Stream::new(dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => 400, "Height" => 400, "BitsPerComponent" => 8, "ColorSpace" => "DeviceGray" }, px))
+    }
+
+    #[test]
+    fn a_ragged_outline_hides_all_of_a_picture() {
+        let res = |doc: &mut Document| dictionary! { "XObject" => dictionary! { "Im" => seven(doc) }, "Font" => dictionary! { "Odd" => dictionary! { "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "NoSuchFont" } } };
+        // As it is, then made a picture (for a font whose characters can't be placed).
+        for (c, picture) in [("q 400 0 0 400 0 0 cm /Im Do Q", false), ("q 400 0 0 400 0 0 cm /Im Do Q BT /Odd 12 Tf 190 200 Td (x) Tj ET", true)] {
+            let o = exported("ragged", made(&[c], res, |_, _| ()), &[ragged()], ExportMode::Flatten);
+            assert_eq!(!o.done.pictures.is_empty(), picture, "{:?}", o.done);
+            assert!(!o.all.windows(6).any(|w| w.iter().all(|b| *b < 60 && *b > 0 && *b == w[0])), "dots of it are left");
+            assert!(o.at(0, 200.0, 200.0).r() > 250 && o.at(0, 100.0, 100.0).r() < 210);
+        }
+    }
+
+    #[test]
+    fn patterns_keep_nothing_of_it() {
+        let res = |doc: &mut Document| {
+            let im = seven(doc);
+            let mut tile = |c: &[u8]| {
+                doc.add_object(Stream::new(
+                    dictionary! {
+                        "Type" => "Pattern", "PatternType" => 1, "PaintType" => 1, "TilingType" => 1, "XStep" => 400, "YStep" => 400,
+                        "BBox" => vec![0.into(), 0.into(), 400.into(), 400.into()], "Resources" => dictionary! { "XObject" => dictionary! { "Im" => im } }
+                    },
+                    c.to_vec(),
+                ))
+            };
+            dictionary! { "Pattern" => dictionary! { "Lines" => tile(b"0 g 2 w 181.125 201.375 m 219 201.375 l S"), "Picture" => tile(b"q 400 0 0 400 0 0 cm /Im Do Q") } }
+        };
+        for c in [
+            "/Pattern cs /Lines scn 0 0 400 400 re f",
+            "/Pattern cs /Picture scn 0 0 400 400 re f",
+            // (Filled clear of the area, the pattern still has all of it.)
+            "/Pattern cs /Picture scn 10 10 50 50 re f",
+            "/Pattern CS /Picture SCN 90 w 0 200 m 400 200 l S",
+            "/Pattern cs /Picture scn BT /F 40 Tf 160 190 Td (WWWW) Tj ET",
+        ] {
+            let o = exported("pattern", made(&[c], res, |_, _| ()), &[boxed(150.0, 150.0, 250.0, 250.0)], ExportMode::Flatten);
+            assert!(!o.holds("181.125") && !o.all.windows(20).any(|w| w == [7; 20]), "{c}: it's in the pattern still");
+        }
+    }
+
+    #[test]
+    fn tags_and_hidden_fields_keep_nothing_of_it() {
+        let res = |doc: &mut Document| {
+            let form = doc.add_object(Stream::new(
+                dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 400.into(), 400.into()] },
+                b"/P <</MCID 0>> BDC BT /F 12 Tf 170 200 Td (FORMWORD) Tj ET EMC".to_vec(),
+            ));
+            dictionary! { "XObject" => dictionary! { "Fm" => form } }
+        };
+        let mut doc = Document::load_mem(&made(&["/Fm Do"], res, |_, _| ())).unwrap();
+        let page = doc.get_pages()[&1];
+        let form = doc.objects.iter().find(|(_, o)| o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").is_ok_and(|t| *t == Object::Name(b"Form".to_vec())))).map(|(id, _)| *id).unwrap();
+        // One names the form, one its place by an object of its own, one is under it and says nothing.
+        let root = doc.new_object_id();
+        let place = doc.add_object(dictionary! { "Type" => "MCR", "Pg" => page, "Stm" => form, "MCID" => 0 });
+        let list = doc.add_object(vec![Object::Reference(place)]);
+        let first = doc.new_object_id();
+        let under = doc.add_object(dictionary! { "S" => "Span", "P" => first, "ActualText" => Object::string_literal("TAGWORD1") });
+        doc.set_object(first, dictionary! { "S" => "P", "P" => root, "Pg" => page, "K" => under, "Alt" => Object::string_literal("TAGWORD2") });
+        let second = doc.add_object(dictionary! { "S" => "P", "P" => root, "K" => list, "ActualText" => Object::string_literal("TAGWORD3") });
+        doc.set_object(root, dictionary! { "Type" => "StructTreeRoot", "K" => vec![first.into(), second.into()] });
+        let field = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "T" => Object::string_literal("f"), "V" => Object::string_literal("FIELDWORD"), "F" => 2, "Rect" => vec![170.into(), 190.into(), 230.into(), 210.into()] });
+        doc.get_dictionary_mut(page).unwrap().set("Annots", vec![Object::Reference(field)]);
+        let c = doc.catalog_mut().unwrap();
+        c.set("StructTreeRoot", root);
+        c.set("AcroForm", dictionary! { "Fields" => vec![Object::Reference(field)] });
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let o = exported("tags", pdf, &[boxed(150.0, 150.0, 250.0, 250.0)], ExportMode::Flatten);
+        for w in ["FORMWORD", "TAGWORD", "FIELDWORD"] {
+            assert!(!o.holds(w) && !o.bytes.windows(w.len()).any(|b| b == w.as_bytes()), "{w} is left");
+        }
+    }
+
+    #[test]
+    fn a_big_letter_is_cut_at_the_edge() {
+        let c = "BT /F 300 Tf 60 90 Td (H) Tj ET";
+        let o = exported("letter", made(&[c], plain, |_, _| ()), &[boxed(80.0, 80.0, 140.0, 140.0)], ExportMode::Flatten);
+        assert_eq!(o.done.pictures, [0]);
+        assert!(o.at(0, 110.0, 250.0).r() < 60, "the rest of it stays");
     }
 
     #[test]
