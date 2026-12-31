@@ -695,6 +695,17 @@ const PAGE_SIZES: [(&str, Vec2); 9] = [
     ("A1  594 × 841 mm", Vec2::new(1683.8, 2383.9)),
 ];
 
+/// A new document waiting on what to do with the work saved for a PDF that was
+/// at its path before and isn't there now (`App::leftover_window`).
+struct Leftover {
+    /// What was being made (`Pick::NewDoc` or `Pick::NewFrom`).
+    pick: Pick,
+    path: PathBuf,
+    /// What's saved, in words, and when it last was.
+    what: String,
+    when: Option<i64>,
+}
+
 /// The New document window's choices.
 struct NewDoc {
     size: usize,
@@ -849,12 +860,14 @@ pub struct App {
     find: Find,
     /// The New document window, while open.
     new_doc: Option<NewDoc>,
+    /// Asking about markups left from an earlier PDF at the name chosen for a new one.
+    leftover: Option<Leftover>,
     /// A blank PDF being written: its path and the markups lock held for it.
-    creating: Option<(PathBuf, std::fs::File)>,
+    creating: Option<(PathBuf, sidecar::Claim)>,
     /// A template being copied for a new document (from a team drive it can take
     /// a while): how it went, where to (as chosen, and as opened), and that path's
     /// markups lock.
-    copying: Option<(std::sync::mpsc::Receiver<std::io::Result<()>>, PathBuf, PathBuf, std::fs::File, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    copying: Option<(std::sync::mpsc::Receiver<std::io::Result<()>>, PathBuf, PathBuf, sidecar::Claim, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Images being stored for placing: (stored name, file name, pixels) or an error, the drop target, the document then.
     pictures: (mpsc::Sender<PictureDone>, mpsc::Receiver<PictureDone>),
     /// Images waiting to be placed after the one being placed now.
@@ -1213,6 +1226,7 @@ impl App {
             scale_win: ScaleWin::default(),
             find: Find::default(),
             new_doc: None,
+            leftover: None,
             creating: None,
             copying: None,
             pictures: mpsc::channel(),
@@ -2401,6 +2415,11 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => (Pick::Open, Vec::new()),
         };
         self.dialog = None;
+        self.picked(pick, paths);
+    }
+
+    /// Does what a file dialog was opened for, with what was chosen in it (nothing if it was cancelled).
+    fn picked(&mut self, pick: Pick, paths: Vec<PathBuf>) {
         match pick {
             Pick::Open => {
                 if let Some(p) = paths.into_iter().next() {
@@ -2444,14 +2463,16 @@ impl App {
                     }
                 }
             }
-            Pick::NewDoc(size, pages) => {
-                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
-                    self.create_blank(path, real, size, pages);
-                }
-            }
-            Pick::NewFrom(template) => {
-                if let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) {
-                    self.create_from(path, real, &template);
+            Pick::NewDoc(..) | Pick::NewFrom(_) => {
+                // (One asked about before gives way to this one.)
+                self.leftover = None;
+                let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) else { return };
+                match sidecar::leftover(&real) {
+                    Some((what, when)) => {
+                        let when = when.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+                        self.leftover = Some(Leftover { pick, path, what, when });
+                    }
+                    None => self.create_new(pick, path, real),
                 }
             }
             Pick::SharePanel => {
@@ -2559,13 +2580,12 @@ impl App {
         }
     }
 
-    /// Stores a photo or sketch and places it: at `at` (screen) when dropped on
-    /// a sheet, otherwise with the next click (or drag to size).
-    /// Writes a new blank PDF at `path` (`real`: its canonical form; nothing is
-    /// there yet). The path's markups lock is taken first and held until it opens.
     /// The file a new document is saved as, from the name chosen: with `.pdf`,
-    /// and never the open PDF or a file (or saved markups) already there.
+    /// and never an open PDF or a file already there. (Markups saved for a PDF
+    /// that's gone from there are asked about next: `leftover_window`.)
     fn new_target(&mut self, chosen: PathBuf) -> Option<(PathBuf, PathBuf)> {
+        // A tab closed just now may still be saving its markups there.
+        self.saver.flush();
         // The dialog may leave off the extension; a name it didn't confirm mustn't replace a file.
         let has_ext = chosen.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         let path = if has_ext { chosen } else { chosen.with_extension("pdf") };
@@ -2573,25 +2593,75 @@ impl App {
         if self.path.as_ref().is_some_and(|p| *p == real || dunce::canonicalize(&path).is_ok_and(|o| o == *p)) {
             self.toast("Refusing to overwrite the open PDF: choose another name".into());
             None
-        } else if path.exists() || sidecar::file_for(&real).exists() || proposals::file_for(&real).exists() {
-            // New makes a new file: never one over a document (or its saved markups).
-            self.toast(format!("{} already exists or has saved markups: New needs a new name", path.display()));
+        } else if self.tabs.iter().any(|t| t.parked.as_ref().is_some_and(|p| p.path.as_ref() == Some(&real))) {
+            // (Its file may be gone from the folder; its tab still saves markups for it.)
+            self.toast(format!("{} is open in another tab: close it first, or choose another name", name_in_folder(&path)));
+            None
+        } else if path.symlink_metadata().is_ok() {
+            // New makes a new file: never one over a document.
+            self.toast(format!("There's already a {}, and New never replaces a file: choose another name", name_in_folder(&path)));
             None
         } else {
             Some((path, real))
         }
     }
 
+    /// Makes the new document asked for by `pick` at `path`, its name settled.
+    fn create_new(&mut self, pick: Pick, path: PathBuf, real: PathBuf) {
+        match pick {
+            Pick::NewDoc(size, pages) => self.create_blank(path, real, size, pages),
+            Pick::NewFrom(template) => self.create_from(path, real, &template),
+            _ => {}
+        }
+    }
+
+    /// The name chosen for a new document had a PDF before, gone since, whose
+    /// markups are still saved: start without them (set aside, never deleted:
+    /// `sidecar::Claim`), or choose another name.
+    fn leftover_window(&mut self, ctx: &egui::Context) {
+        let Some(l) = &self.leftover else { return };
+        let saved = l.when.and_then(|t| {
+            use chrono::TimeZone;
+            chrono::Local.timestamp_opt(t, 0).single().map(|d| format!(", last saved {}", d.format(&self.prefs.date_format)))
+        });
+        let (mut open, mut fresh, mut other, mut cancel) = (true, false, false, false);
+        egui::Window::new("Markups from an earlier file").open(&mut open).resizable(false).collapsible(false).anchor(Align2::CENTER_TOP, vec2(0.0, 80.0)).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(format!("You worked on a {} before. The PDF isn't there now, but Greenline still has what was saved with it: {}{}.", name_in_folder(&l.path), l.what, saved.unwrap_or_default()));
+            ui.add_space(4.0);
+            ui.weak("Start fresh moves that aside in Greenline's data folder without deleting it. If the old PDF may come back, choose another name, so its markups are still there for it.").on_hover_text(sidecar::dir().display().to_string());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                fresh = ui.button("Start fresh").on_hover_text("Enter").clicked();
+                other = ui.button("Choose another name…").on_hover_text("Leaves the earlier file's markups as they are").clicked();
+                cancel = ui.button("Cancel").on_hover_text("Esc").clicked();
+            });
+        });
+        if fresh {
+            self.start_fresh();
+        } else if other {
+            self.ask = self.leftover.take().map(|l| l.pick);
+        } else if !open || cancel {
+            self.leftover = None;
+        }
+    }
+
+    fn start_fresh(&mut self) {
+        let Some(l) = self.leftover.take() else { return };
+        // (Looked at again: the PDF may be back, or open in a tab, since it was asked.)
+        if let Some((path, real)) = self.new_target(l.path) {
+            self.create_new(l.pick, path, real);
+        }
+    }
+
     /// A new document that's a copy of `template` (the template itself never changes), opened.
     fn create_from(&mut self, path: PathBuf, real: PathBuf, template: &std::path::Path) {
         // One on its way is let go (its lock too, so the same name can be asked for again).
-        if let Some((.., dropped)) = self.copying.take() {
-            dropped.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        let lock = match sidecar::lock(&real) {
-            Ok(Some(l)) => l,
+        self.drop_making();
+        let claim = match sidecar::Claim::take(&real) {
+            Ok(Some(c)) => c,
             Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
-            Err(e) => return self.toast(format!("Could not lock that path's markups: {e}")),
+            Err(e) => return self.toast(format!("Could not ready that path's markups: {e}")),
         };
         // Copied on a thread, the window kept going; opened once it's there
         // (`poll_copying`). One asked for since takes its place (a copy stuck on a
@@ -2604,12 +2674,37 @@ impl App {
         });
         match started {
             Ok(_) => {
-                self.copying = Some((rx, path, real, lock, dropped));
+                self.copying = Some((rx, path, real, claim, dropped));
                 self.toast("Copying the template…".into());
                 // Said until it's done.
                 self.status_until = f64::INFINITY;
             }
             Err(e) => self.toast(format!("Could not create the document: {e}")),
+        }
+    }
+
+    /// Lets go of a template copy still on its way. What its name had saved goes
+    /// back (`sidecar::Claim`), unless the document is there already, which mustn't get it.
+    fn drop_making(&mut self) {
+        let Some((rx, path, _, claim, dropped)) = self.copying.take() else { return };
+        dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+        // (Said to be done, or there and not said yet.)
+        let made = match rx.try_recv() {
+            Ok(r) => r.is_ok(),
+            Err(_) => path.exists(),
+        };
+        if made {
+            claim.made();
+        }
+    }
+
+    /// Closing: a new document made but not yet opened keeps its clean start.
+    fn settle_new(&mut self) {
+        self.drop_making();
+        if let Some((real, claim)) = self.creating.take() {
+            if real.exists() {
+                claim.made();
+            }
         }
     }
 
@@ -2624,31 +2719,35 @@ impl App {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(std::io::Error::other("the copy stopped")),
         };
-        let (_, path, _, lock, _) = self.copying.take().unwrap();
+        let (_, path, _, claim, _) = self.copying.take().unwrap();
         match done {
             Ok(()) => {
                 self.status_until = 0.0;
-                self.open_with(path, Some(lock));
+                self.open_with(path, claim.made());
             }
             Err(e) => self.toast(format!("Could not create the document: {e}")),
         }
     }
 
+    /// Writes a new blank PDF at `path` (`real`: its canonical form; nothing is
+    /// there yet). The path's markups are claimed first, their lock held until it opens.
     fn create_blank(&mut self, path: PathBuf, real: PathBuf, size: Vec2, pages: usize) {
         if self.creating.is_some() || self.worker.is_none() {
             return;
         }
-        let lock = match sidecar::lock(&real) {
-            Ok(Some(l)) => l,
+        let claim = match sidecar::Claim::take(&real) {
+            Ok(Some(c)) => c,
             Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
-            Err(e) => return self.toast(format!("Could not lock that path's markups: {e}")),
+            Err(e) => return self.toast(format!("Could not ready that path's markups: {e}")),
         };
-        self.creating = Some((real, lock));
+        self.creating = Some((real, claim));
         if let Some(w) = &self.worker {
             w.send(Req::Create { path, size, pages });
         }
     }
 
+    /// Stores a photo or sketch and places it: at `at` (screen) when dropped on
+    /// a sheet, otherwise with the next click (or drag to size).
     /// The image is decoded and stored off the UI thread (a big photo takes a moment).
     fn place_picture(&mut self, src: &std::path::Path, at: Option<Pos2>) {
         // Where it was dropped, fixed now: the view may move before it's ready.
@@ -3329,7 +3428,7 @@ impl App {
                 Resp::Probed(file, r) => self.probed(file, r),
                 Resp::Exported(r) => self.exported(r),
                 Resp::Created(Ok(path)) => {
-                    let lock = self.creating.take().map(|c| c.1);
+                    let lock = self.creating.take().and_then(|c| c.1.made());
                     self.open_with(path, lock);
                 }
                 Resp::Shrunk(r) => self.shrunk(r),
@@ -6620,6 +6719,18 @@ impl App {
         // Backspace meant for its range can't delete the pages it names):
         // Enter turns them, Escape closes it and nothing else.
         // (A form field being typed in keeps its own Escape.)
+        // The question about an earlier file's markups takes them the same way.
+        if self.leftover.is_some() {
+            if self.info_keys {
+                return;
+            }
+            if self.field_edit.is_none() && take(Key::Escape, egui::Modifiers::NONE) {
+                self.leftover = None;
+            } else if !ctx.egui_wants_keyboard_input() && take(Key::Enter, egui::Modifiers::NONE) {
+                self.start_fresh();
+            }
+            return;
+        }
         if self.rotate_win.is_some() {
             if self.info_keys {
                 return;
@@ -13265,6 +13376,7 @@ impl eframe::App for App {
         self.goto_overlay(&ctx);
         self.find_bar(&ctx);
         self.new_doc_window(&ctx);
+        self.leftover_window(&ctx);
         self.notify_window(&ctx);
         self.count_window(&ctx);
         self.insert_window(&ctx);
@@ -13309,6 +13421,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // No more files taken from other launches; any not opened yet go to one of their own.
         crate::instance::closing();
+        self.settle_new();
         self.commit_edit();
         // Background saves finish (the process mustn't end mid-write), and any that failed get another go.
         self.settle_saves();
@@ -13320,6 +13433,15 @@ impl eframe::App for App {
                 self.save_sidecar();
             }
         }
+    }
+}
+
+/// "test.pdf in Downloads".
+fn name_in_folder(p: &std::path::Path) -> String {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => format!("{name} in {}", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| d.display().to_string())),
+        None => name,
     }
 }
 
@@ -14634,6 +14756,132 @@ mod tests {
         // And nothing of the copy is left beside it.
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(".taken.pdf") && n.ends_with(".part")).collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Markups saved for a PDF since gone don't take its name for good: New says
+    /// what's there and starts without them, setting them aside, and puts them
+    /// back if the document isn't made. A file at the name is never replaced.
+    #[test]
+    fn a_new_document_can_take_the_name_of_one_thats_gone() {
+        let dir = std::env::temp_dir().join(format!("greenline-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
+        let template = dir.join("template.pdf");
+        std::fs::write(&template, b"%PDF-1.7 template").unwrap();
+        let new = dir.join("test.pdf");
+        let (file, props) = (sidecar::file_for(&new), proposals::file_for(&new));
+        let aside = || -> Vec<PathBuf> {
+            let stem = file.file_stem().unwrap().to_string_lossy().into_owned();
+            std::fs::read_dir(sidecar::dir()).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&stem) && p.to_string_lossy().contains(".before-new-")).collect()
+        };
+        let ctx = egui::Context::default();
+        let mut app = app();
+        let wait = |app: &mut App| {
+            for _ in 0..500 {
+                app.poll_copying(&ctx);
+                if app.copying.is_none() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("still copying");
+        };
+        rect(&mut app, 10.0, 10.0);
+        rect(&mut app, 200.0, 10.0);
+        let save = |annots: &[Annot]| sidecar::save_file(&file, &new, annots, &[], &[], None, &Default::default(), None).unwrap();
+        save(&app.annots);
+        std::fs::write(&props, serde_json::to_vec(&Proposals::default()).unwrap()).unwrap();
+        let old = std::fs::read(&file).unwrap();
+
+        // Asked about, nothing made; Escape leaves it all as it was.
+        app.picked(Pick::NewFrom(template.clone()), vec![dir.join("test")]);
+        assert_eq!(app.leftover.as_ref().unwrap().what, "2 markups");
+        assert!(app.copying.is_none());
+        let key = |app: &mut App, k: Key| {
+            let events = vec![egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                app.shortcuts(ui.ctx());
+                app.leftover_window(ui.ctx());
+            }).textures_delta.clear();
+        };
+        key(&mut app, Key::Escape);
+        assert!(app.leftover.is_none() && app.copying.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+
+        // The document can't be made: its markups are put back.
+        app.picked(Pick::NewFrom(dir.join("missing.pdf")), vec![new.clone()]);
+        key(&mut app, Key::Enter);
+        wait(&mut app);
+        assert!(app.status.contains("Could not create"), "{}", app.status);
+        assert_eq!(std::fs::read(&file).unwrap(), old);
+        assert!(props.exists() && aside().is_empty());
+
+        // Started fresh (asked for twice over: the second takes the first's place).
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        key(&mut app, Key::Enter);
+        app.create_from(new.clone(), new.clone(), &template);
+        wait(&mut app);
+        assert!(new.exists() && !file.exists() && !props.exists());
+        assert_eq!(aside().len(), 2);
+        assert!(aside().iter().any(|p| std::fs::read(p).unwrap() == old), "kept as it was");
+
+        // Now there's a file: refused, and the message says that alone.
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        assert!(app.leftover.is_none() && app.copying.is_none());
+        assert!(app.status.starts_with("There's already a test.pdf in greenline-leftover-"), "{}", app.status);
+
+        // Closed with the copy made but not opened yet: the old markups don't go onto it.
+        std::fs::remove_file(&new).unwrap();
+        save(&app.annots);
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        app.start_fresh();
+        for _ in 0..500 {
+            if new.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.settle_new();
+        assert!(new.exists() && !file.exists() && app.copying.is_none());
+        // A blank one: put back if it wasn't written, not if it was.
+        for made in [false, true] {
+            let _ = std::fs::remove_file(&new);
+            save(&app.annots);
+            app.creating = Some((new.clone(), sidecar::Claim::take(&new).unwrap().unwrap()));
+            assert!(!file.exists());
+            if made {
+                std::fs::write(&new, b"%PDF-1.7").unwrap();
+            }
+            app.settle_new();
+            assert_eq!(file.exists(), !made);
+        }
+
+        // Open in another tab, its file gone: that tab still saves there.
+        std::fs::remove_file(&new).unwrap();
+        app.path = Some(new.clone());
+        let parked = app.park();
+        app.tabs.push(Tab { parked: Some(parked), ..Default::default() });
+        app.path = None;
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        assert!(app.leftover.is_none() && app.copying.is_none());
+        assert!(app.status.contains("open in another tab"), "{}", app.status);
+        app.tabs.pop();
+        std::fs::write(&new, b"").unwrap();
+
+        // A markups file with nothing in it isn't worth a question.
+        std::fs::remove_file(&new).unwrap();
+        save(&[]);
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        assert!(app.leftover.is_none() && app.copying.is_some());
+        wait(&mut app);
+        assert!(new.exists() && !file.exists());
+        for p in aside() {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(file.with_extension("lock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
