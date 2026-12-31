@@ -2,7 +2,7 @@
 //! library and every document: it renders pages for the viewer and writes
 //! flattened exports.
 
-use crate::annot::{Annot, Prim, Rgb};
+use crate::annot::{Annot, Kind, Prim, Rgb};
 use crate::pages::Layout;
 use crate::thumbs::{Msg, Thumbnailer};
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
@@ -88,7 +88,7 @@ pub enum Resp {
     Rendered { generation: u64, view: u64, page: usize, scale: f32, origin: [i32; 2], layer: Layer, image: Arc<egui::ColorImage>, flat_key: u64 },
     RenderFailed { generation: u64, view: u64, page: usize, layer: Layer, error: String },
     /// Output path and the number of characters that had no font.
-    Exported(Result<(PathBuf, usize), String>),
+    Exported(Result<(PathBuf, Exported), String>),
     /// The page's text, and its runs (one line in one font) with their boxes in view points.
     PageText { generation: u64, page: usize, text: String, runs: Vec<(egui::Rect, String)> },
     /// A page's characters with their boxes in view points (`pdf::chars`).
@@ -1138,9 +1138,54 @@ fn emit_prims<'a>(
 }
 
 /// A flattened copy of `src` with `annots` drawn in, for the command line's renders.
+/// (Only to look at: what's erased is covered, not taken out.)
 pub fn flatten(pdfium: &Pdfium, src: &Path, layout: Option<&Layout>, out: &Path, annots: &[Annot]) -> anyhow::Result<usize> {
     let images = load_images(annots)?;
-    export(pdfium, src, layout, out, annots, &images, ExportMode::Flatten, "Greenline", &[])
+    Ok(export_as(pdfium, src, layout, &Default::default(), out, annots, &images, ExportMode::Flatten, "Greenline", &[], false)?.missing)
+}
+
+/// What an export has to say for itself.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Exported {
+    /// Characters no font had.
+    pub missing: usize,
+    /// Pages (from 0) made pictures, since what's erased on them couldn't be
+    /// taken out any other way (`redact`).
+    pub pictures: Vec<usize>,
+}
+
+/// Erased areas by page, taken out of what's under them in turns.
+type Areas = std::collections::BTreeMap<usize, Vec<Vec<Pos2>>>;
+
+/// The order a flattened export with erased areas is made in: what's erased
+/// comes out of the PDF's own content first, then, where a flattened markup lies
+/// under an area erased over it, that's burned in and the area taken out again.
+/// Each turn: the areas, and how many of the page's markups (in drawing order)
+/// are burned in before they're taken out.
+fn erasing(annots: &[Annot]) -> Vec<(Vec<Annot>, Areas)> {
+    let burned = crate::annot::burned_with_erasure(annots);
+    let mut turns: Vec<(Vec<Annot>, Areas)> = Vec::new();
+    let mut pages: Vec<usize> = annots.iter().filter(|a| a.style.erase).map(|a| a.page).collect();
+    pages.sort();
+    pages.dedup();
+    for page in pages {
+        let sheet: Vec<&Annot> = annots.iter().enumerate().filter(|(i, a)| a.page == page && (a.style.flat || burned.contains(i))).map(|(_, a)| a).collect();
+        let (mut turn, mut under) = (0, Vec::new());
+        for a in sheet {
+            if let (true, Kind::Poly { pts, .. }) = (a.style.erase, &a.kind) {
+                let over = Rect::from_points(pts);
+                if under.iter().any(|u: &&Annot| !u.style.erase && u.bounds().expand(u.width + 1.0).intersects(over)) {
+                    turn += 1;
+                    turns.resize_with(turns.len().max(turn + 1), Default::default);
+                    turns[turn].0.extend(under.drain(..).cloned());
+                }
+                turns.resize_with(turns.len().max(turn + 1), Default::default);
+                turns[turn].1.entry(page).or_default().push(pts.clone());
+            }
+            under.push(a);
+        }
+    }
+    turns
 }
 
 /// Writes `annots` onto a copy of `src` (its pages arranged as `layout`) and saves it to `out`. Returns how many
@@ -1157,12 +1202,13 @@ pub fn export(
     mode: ExportMode,
     author: &str,
     scales: &[crate::measure::Scale],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Exported> {
     export_with(pdfium, src, layout, &Default::default(), out, annots, images, mode, author, scales)
 }
 
 /// `export`, with `fields` filled into the PDF's own form fields (`forms`): they stay
-/// fields, filled, in either mode.
+/// fields, filled, in either mode. What's erased is gone for good from a flattened
+/// export (`redact`); an editable one covers it.
 #[allow(clippy::too_many_arguments)]
 pub fn export_with(
     pdfium: &Pdfium,
@@ -1175,17 +1221,70 @@ pub fn export_with(
     mode: ExportMode,
     author: &str,
     scales: &[crate::measure::Scale],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Exported> {
+    export_as(pdfium, src, layout, fields, out, annots, images, mode, author, scales, mode == ExportMode::Flatten)
+}
+
+/// Files made on the way, removed when this goes.
+struct Gone(Vec<PathBuf>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_as(
+    pdfium: &Pdfium,
+    src: &Path,
+    layout: Option<&Layout>,
+    fields: &crate::forms::Values,
+    out: &Path,
+    annots: &[Annot],
+    images: &HashMap<String, image::RgbaImage>,
+    mode: ExportMode,
+    author: &str,
+    scales: &[crate::measure::Scale],
+    take_out: bool,
+) -> anyhow::Result<Exported> {
     // Unique per process and export so concurrent exports can't share a temp file.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let arranged = out.with_extension(format!("pdf.{}-{seq}.arranged", std::process::id()));
-    let (doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, fields, &arranged)?;
-    let written = write_export(doc, layout, out, annots, images, mode, author, scales, seq);
-    if let Some(a) = arranged {
-        let _ = std::fs::remove_file(a);
+    let seq = || SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = |what: &str| out.with_extension(format!("pdf.{}-{}.{what}", std::process::id(), seq()));
+    let turns = if take_out { erasing(annots) } else { Vec::new() };
+    // (Declared before the document: removed once it's let go.)
+    let mut made = Gone(Vec::new());
+    let arranged = part("arranged");
+    let (mut doc, arranged) = crate::pages::open_to_write(pdfium, src, layout, fields, &arranged)?;
+    made.0.extend(arranged);
+    let mut done = Exported::default();
+    let mut rest = annots.to_vec();
+    for (under, areas) in turns {
+        // As PDFium writes it: only what the file holds now, whatever it held before.
+        let (whole, less) = (part("whole"), part("less"));
+        made.0.extend([whole.clone(), less.clone()]);
+        if under.is_empty() {
+            doc.save_to_file(&whole)?;
+            drop(doc);
+        } else {
+            done.missing += write_export(doc, layout, &whole, &under, images, mode, author, scales, seq())?;
+            // (The first of each: ids needn't be unique.)
+            for u in &under {
+                if let Some(i) = rest.iter().position(|r| r == u) {
+                    rest.remove(i);
+                }
+            }
+        }
+        done.pictures.extend(crate::redact::erase(pdfium, &whole, &less, &areas)?);
+        doc = pdfium.load_pdf_from_file(&less, None)?;
     }
-    written
+    done.pictures.sort();
+    done.pictures.dedup();
+    done.missing += write_export(doc, layout, out, &rest, images, mode, author, scales, seq())?;
+    Ok(done)
 }
 
 /// `export`'s work on the document opened for it (let go before the arranged copy it was read from is removed).
@@ -1626,7 +1725,6 @@ fn shrink_doc(pdfium: &Pdfium, mut doc: PdfDocument, src: &Path, out: &Path, dpi
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::annot::{Annot, Kind};
     use egui::Rect;
 
     /// PDFium can be bound only once per process and isn't thread-safe: tests
@@ -3965,7 +4063,7 @@ pub(crate) mod tests {
         let (src, out) = (dir.join("src.pdf"), dir.join("out.pdf"));
         std::fs::write(&src, &data).unwrap();
         let note = annot(0, Kind::Text { pos: pos2(300.0, 300.0), box_w: 400.0, text: "Δ ≥ 5\u{a0}mm, ⌀ 25 ☐ ok".into(), size: 20.0 });
-        assert_eq!(export(pdfium, &src, None, &out, &[note], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap(), 0);
+        assert_eq!(export(pdfium, &src, None, &out, &[note], &HashMap::new(), ExportMode::Flatten, "test", &[]).unwrap().missing, 0);
 
         let doc = pdfium.load_pdf_from_file(&out, None).unwrap();
         let page = doc.pages().get(0).unwrap();
@@ -4066,7 +4164,6 @@ pub(crate) mod tests {
 mod sample {
     use super::tests::{test_pdfium, PDFIUM_TESTS};
     use super::*;
-    use crate::annot::{Annot, Kind};
 
     /// An editable export of every kind of markup, each labelled on the sheet
     /// with what to try, for checking in Bluebeam Revu and Acrobat (neither

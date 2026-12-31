@@ -2261,7 +2261,8 @@ impl App {
             match (job, result) {
                 (CliJob::Export, Ok(v)) => {
                     let file = PathBuf::from(v["file"].as_str().unwrap_or_default());
-                    self.exported(Ok((file, v["characters_without_font"].as_u64().unwrap_or(0) as usize)));
+                    let pictures = v["pages_as_pictures"].as_array().map(|a| a.iter().filter_map(|p| p.as_u64()?.checked_sub(1)).map(|p| p as usize).collect()).unwrap_or_default();
+                    self.exported(Ok((file, crate::render::Exported { missing: v["characters_without_font"].as_u64().unwrap_or(0) as usize, pictures })));
                 }
                 (CliJob::Export, Err(e)) => self.exported(Err(e)),
                 (CliJob::Shrink, Ok(v)) => {
@@ -2282,12 +2283,17 @@ impl App {
         self.status_until = 0.0;
     }
 
-    fn exported(&mut self, r: Result<(PathBuf, usize), String>) {
+    fn exported(&mut self, r: Result<(PathBuf, crate::render::Exported), String>) {
         match r {
-            Ok((p, missing)) => {
+            Ok((p, crate::render::Exported { missing, pictures })) => {
                 let mut body = file_and_folder(&p);
                 if missing > 0 {
                     body += &format!("\n{missing} character(s) had no font and became '?'");
+                }
+                if !pictures.is_empty() {
+                    let list = pictures.iter().map(|p| (p + 1).to_string()).collect::<Vec<_>>().join(", ");
+                    let (s, are) = if pictures.len() == 1 { ("", "is a picture") } else { ("s", "are pictures") };
+                    body += &format!("\nPage{s} {list} {are} now (its text can't be selected): the only way to take what's erased there out for good");
                 }
                 if let Some(note) = self.export_note.take() {
                     body += &format!("\n{note}");
@@ -17477,7 +17483,7 @@ mod tests {
         let mut app = app();
         app.status = "Exporting…".into();
         app.status_until = f64::INFINITY;
-        app.exported(Ok((PathBuf::from("/x/a_marked.pdf"), 0)));
+        app.exported(Ok((PathBuf::from("/x/a_marked.pdf"), Default::default())));
         let n = app.notice.as_ref().unwrap();
         assert!(n.ok && n.until.is_nan() && n.file == Some(PathBuf::from("/x/a_marked.pdf")));
         assert!(n.body.starts_with("a_marked.pdf"));

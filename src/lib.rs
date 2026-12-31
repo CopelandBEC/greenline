@@ -22,6 +22,7 @@ pub mod patterns;
 pub mod pdf;
 pub mod proposals;
 pub mod quickbar;
+pub mod redact;
 pub mod render;
 pub mod sidecar;
 pub mod spell;

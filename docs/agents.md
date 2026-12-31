@@ -55,7 +55,7 @@ Keep markups the way a senior reviewer would write them: a cloud around the prob
 When the person asks for them, you can also propose:
 
 - **Written-in dimensions** (`dimension`): a dimension line showing the value you give, for sketches and drawings not to scale. It reads as written whatever the page's scale, and it isn't part of a takeoff (`measurements` leaves it out). Use `length` when the value should come from the scale.
-- **Erasures** (`erase`): paper white over part of the sheet, such as a detail being replaced. Markups stay over it, and the PDF itself isn't changed.
+- **Erasures** (`erase`): paper white over part of the sheet, such as a detail being replaced. Markups stay over it, and the PDF itself isn't changed. A flattened export has nothing left under it (`export` lists any page it had to make a picture for that in `pages_as_pictures`); an editable export only covers it.
 - **Break lines** (`breakline`): a break line with the drawing past it erased, to cut a detail short. Give the line's two ends and a point on the side to hide, as far out as the erasure should go. The line and the erasure are grouped.
 
 Render with `--ops` to check what an erasure or break line hides before you apply it.
