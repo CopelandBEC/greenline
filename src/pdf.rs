@@ -30,6 +30,23 @@ pub struct TextRun {
 }
 
 /// `[x0, y0, x1, y1]` to the hundredth of a point.
+/// An error as people read it: PDFium's own names for why a file wouldn't
+/// open (`PdfiumLibraryInternalError(FormatError)` and the like) in words.
+pub fn plain(e: &str) -> String {
+    const WORDS: [(&str, &str); 5] = [
+        ("PasswordError", "it needs a password to open, and Greenline can't open those"),
+        ("FormatError", "the file is damaged or isn't a PDF"),
+        ("FileError", "the file couldn't be read"),
+        ("SecurityError", "it's protected in a way Greenline can't open"),
+        ("PageError", "a page couldn't be read"),
+    ];
+    let mut out = e.to_string();
+    for (name, words) in WORDS {
+        out = out.replace(&format!("PdfiumLibraryInternalError({name})"), words);
+    }
+    out
+}
+
 pub fn rect4(r: Rect) -> [f64; 4] {
     let k = |v: f32| (v as f64 * 100.0).round() / 100.0;
     [k(r.min.x), k(r.min.y), k(r.max.x), k(r.max.y)]

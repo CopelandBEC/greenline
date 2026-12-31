@@ -112,5 +112,24 @@ fn worker_opens_renders_and_reuses_renders_for_thumbnails() {
 
     w.send(Req::Close { generation: 2 });
     w.send(Req::Close { generation: 3 });
+
+    // Files that won't open say why in words: one that isn't a PDF, and one with no pages.
+    let junk = dir.join("junk.pdf");
+    std::fs::write(&junk, b"%PDF-1.7\nnot really").unwrap();
+    w.send(Req::Open { generation: 4, path: junk, layout: None, restore: false, fields: Default::default() });
+    let Resp::OpenFailed { generation: 4, error } = next(&w) else { panic!("not opened") };
+    assert!(error.contains("damaged or isn't a PDF"), "{error}");
+    let empty = dir.join("empty.pdf");
+    {
+        use lopdf::{dictionary, Document, Object};
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.add_object(dictionary! { "Type" => "Pages", "Kids" => Vec::<Object>::new(), "Count" => 0 });
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", catalog);
+        doc.save(&empty).unwrap();
+    }
+    w.send(Req::Open { generation: 5, path: empty, layout: None, restore: false, fields: Default::default() });
+    let Resp::OpenFailed { generation: 5, error } = next(&w) else { panic!("not opened") };
+    assert!(error.contains("no pages"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
 }
