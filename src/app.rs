@@ -995,9 +995,11 @@ pub struct App {
     /// The markups on the clipboard were cut: their first paste moves them (they
     /// keep who made them, when, and their replies).
     clip_cut: HashSet<u64>,
-    /// What a paste moved each of them to (by markups file and id): while that's
-    /// still there, pasting again copies; once the paste is undone, it moves again.
-    cut_pasted: HashMap<u64, (Option<PathBuf>, u64)>,
+    /// What pastes moved each of them to (the markups file, and every id made):
+    /// while any is still there, or they went into another document (which
+    /// can't be looked in from here), pasting again copies; once they're all
+    /// undone or deleted, it moves again.
+    cut_pasted: HashMap<u64, (Option<PathBuf>, Vec<u64>)>,
     /// A tab dragged down onto a split-screen pane (its index, where dropped).
     tab_to_pane: Option<(usize, Pos2)>,
     /// The last snapshot copied (its pixel size) and its size in points: a
@@ -5940,7 +5942,10 @@ impl App {
             return false;
         }
         if a.info.replies.is_empty() {
-            return !self.cut_pasted.get(&a.id).is_some_and(|(file, id)| *file == self.markups_file && self.annots.iter().any(|x| x.id == *id));
+            return match self.cut_pasted.get(&a.id) {
+                None => true,
+                Some((file, ids)) => *file == self.markups_file && !self.annots.iter().any(|x| ids.contains(&x.id)),
+            };
         }
         // Here already if any markup holds one of its replies (pasted before, replied to since).
         !self.annots.iter().any(|x| x.info.replies.iter().any(|r| a.info.replies.iter().any(|q| q.id == r.id)))
@@ -5966,7 +5971,8 @@ impl App {
             let id = self.next_id;
             self.next_id += 1;
             if moved {
-                self.cut_pasted.insert(a_id, (self.markups_file.clone(), id));
+                // (Moved only with no record, or one of this document's.)
+                self.cut_pasted.entry(a_id).or_insert_with(|| (self.markups_file.clone(), Vec::new())).1.push(id);
             }
             let group = a.group.map(|g| {
                 *groups.entry(g).or_insert_with(|| {
@@ -14576,8 +14582,25 @@ mod tests {
         assert_eq!(app.count_of(&t.id, 0).1, n1, "one mark still, after an undone paste");
         assert_eq!(app.annots.last().unwrap().info.count.as_ref().unwrap().mark, of);
         // Pasted once more while that one's here: a copy, a mark of its own.
-        app.paste(text, None);
+        app.paste(text.clone(), None);
         assert_eq!(app.count_of(&t.id, 0).1, n1 + 1, "a copy");
+        app.undo();
+        // A paste deleted, pasted again, and the deletion undone: what's pasted after is a copy.
+        let first = app.annots.last().unwrap().id;
+        app.selected = vec![first];
+        app.delete_selected();
+        app.paste(text.clone(), None);
+        assert_eq!(app.count_of(&t.id, 0).1, n1, "moved again once deleted");
+        app.undo();
+        app.undo();
+        assert!(app.find(first).is_some());
+        app.paste(text.clone(), None);
+        assert_eq!(app.count_of(&t.id, 0).1, n1 + 1, "the first paste is back: a copy");
+        app.undo();
+        // Into another document, once pasted in this one: a copy (that one can't look in this).
+        app.markups_file = Some(dir.join("other.json"));
+        app.paste(text, None);
+        assert_ne!(app.annots.last().unwrap().info.count.as_ref().unwrap().mark, of, "a copy there");
         // Each page on its own.
         let mut per = t.clone();
         per.count = Some(annot::CountSet { per_page: true, start: 10, ..Default::default() });
