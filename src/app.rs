@@ -701,7 +701,6 @@ struct Leftover {
     /// What was being made (`Pick::NewDoc` or `Pick::NewFrom`).
     pick: Pick,
     path: PathBuf,
-    real: PathBuf,
     /// What's saved, in words, and when it last was.
     what: String,
     when: Option<i64>,
@@ -2465,11 +2464,13 @@ impl App {
                 }
             }
             Pick::NewDoc(..) | Pick::NewFrom(_) => {
+                // (One asked about before gives way to this one.)
+                self.leftover = None;
                 let Some((path, real)) = paths.into_iter().next().and_then(|c| self.new_target(c)) else { return };
                 match sidecar::leftover(&real) {
                     Some((what, when)) => {
                         let when = when.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-                        self.leftover = Some(Leftover { pick, path, real, what, when });
+                        self.leftover = Some(Leftover { pick, path, what, when });
                     }
                     None => self.create_new(pick, path, real),
                 }
@@ -2619,7 +2620,6 @@ impl App {
     /// `sidecar::Claim`), or choose another name.
     fn leftover_window(&mut self, ctx: &egui::Context) {
         let Some(l) = &self.leftover else { return };
-        let name = l.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let saved = l.when.and_then(|t| {
             use chrono::TimeZone;
             chrono::Local.timestamp_opt(t, 0).single().map(|d| format!(", last saved {}", d.format(&self.prefs.date_format)))
@@ -2629,7 +2629,7 @@ impl App {
             ui.set_max_width(440.0);
             ui.label(format!("You worked on a {} before. The PDF isn't there now, but Greenline still has what was saved with it: {}{}.", name_in_folder(&l.path), l.what, saved.unwrap_or_default()));
             ui.add_space(4.0);
-            ui.weak(format!("Start fresh makes the new {name} without them. They're set aside in {}, not deleted.", sidecar::dir().display()));
+            ui.weak("Start fresh sets that aside in Greenline's data folder, not deleted. If the old PDF may come back, choose another name to keep it for then.").on_hover_text(sidecar::dir().display().to_string());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 fresh = ui.button("Start fresh").on_hover_text("Enter").clicked();
@@ -2647,17 +2647,17 @@ impl App {
     }
 
     fn start_fresh(&mut self) {
-        if let Some(l) = self.leftover.take() {
-            self.create_new(l.pick, l.path, l.real);
+        let Some(l) = self.leftover.take() else { return };
+        // (Looked at again: the PDF may be back, or open in a tab, since it was asked.)
+        if let Some((path, real)) = self.new_target(l.path) {
+            self.create_new(l.pick, path, real);
         }
     }
 
     /// A new document that's a copy of `template` (the template itself never changes), opened.
     fn create_from(&mut self, path: PathBuf, real: PathBuf, template: &std::path::Path) {
         // One on its way is let go (its lock too, so the same name can be asked for again).
-        if let Some((.., dropped)) = self.copying.take() {
-            dropped.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.drop_making();
         let claim = match sidecar::Claim::take(&real) {
             Ok(Some(c)) => c,
             Ok(None) => return self.toast("That path is open in another Greenline window: choose another name".into()),
@@ -2680,6 +2680,26 @@ impl App {
                 self.status_until = f64::INFINITY;
             }
             Err(e) => self.toast(format!("Could not create the document: {e}")),
+        }
+    }
+
+    /// Lets go of a template copy still on its way. What its name had saved goes
+    /// back (`sidecar::Claim`), unless the document is there already, which mustn't get it.
+    fn drop_making(&mut self) {
+        let Some((rx, _, _, claim, dropped)) = self.copying.take() else { return };
+        dropped.store(true, std::sync::atomic::Ordering::Relaxed);
+        if matches!(rx.try_recv(), Ok(Ok(()))) {
+            claim.made();
+        }
+    }
+
+    /// Closing: a new document made but not yet opened keeps its clean start.
+    fn settle_new(&mut self) {
+        self.drop_making();
+        if let Some((real, claim)) = self.creating.take() {
+            if real.exists() {
+                claim.made();
+            }
         }
     }
 
@@ -13396,6 +13416,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // No more files taken from other launches; any not opened yet go to one of their own.
         crate::instance::closing();
+        self.settle_new();
         self.commit_edit();
         // Background saves finish (the process mustn't end mid-write), and any that failed get another go.
         self.settle_saves();
@@ -14806,6 +14827,45 @@ mod tests {
         app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
         assert!(app.leftover.is_none() && app.copying.is_none());
         assert!(app.status.starts_with("There's already a test.pdf in greenline-leftover-"), "{}", app.status);
+
+        // Closed with the copy made but not opened yet: the old markups don't go onto it.
+        std::fs::remove_file(&new).unwrap();
+        save(&app.annots);
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        app.start_fresh();
+        for _ in 0..500 {
+            if new.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app.settle_new();
+        assert!(new.exists() && !file.exists() && app.copying.is_none());
+        // A blank one: put back if it wasn't written, not if it was.
+        for made in [false, true] {
+            let _ = std::fs::remove_file(&new);
+            save(&app.annots);
+            app.creating = Some((new.clone(), sidecar::Claim::take(&new).unwrap().unwrap()));
+            assert!(!file.exists());
+            if made {
+                std::fs::write(&new, b"%PDF-1.7").unwrap();
+            }
+            app.settle_new();
+            assert_eq!(file.exists(), !made);
+        }
+
+        // Open in another tab, its file gone: that tab still saves there.
+        std::fs::remove_file(&new).unwrap();
+        app.path = Some(new.clone());
+        let parked = app.park();
+        app.tabs.push(Tab { parked: Some(parked), ..Default::default() });
+        app.path = None;
+        app.picked(Pick::NewFrom(template.clone()), vec![new.clone()]);
+        assert!(app.leftover.is_none() && app.copying.is_none());
+        assert!(app.status.contains("open in another tab"), "{}", app.status);
+        app.tabs.pop();
+        std::fs::write(&new, b"").unwrap();
 
         // A markups file with nothing in it isn't worth a question.
         std::fs::remove_file(&new).unwrap();
