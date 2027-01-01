@@ -359,6 +359,11 @@ pub fn detach_file(pdfium: &Pdfium, path: &Path) -> anyhow::Result<()> {
 pub fn annotated_pages(bytes: &[u8]) -> Option<Vec<bool>> {
     let doc = crate::native::load_light(bytes).ok()?;
     let pages = doc.get_pages();
+    // Only where each is plainly a page: lopdf takes an untyped node of the tree
+    // with one kid for a page (the count agreeing with PDFium's, the pages not).
+    if pages.values().any(|&id| !doc.get_dictionary(id).is_ok_and(|d| d.has_type(b"Page"))) {
+        return None;
+    }
     // (A page that can't be read so, or whose /Annots isn't a list, may have some.)
     let has = |id| match doc.get_dictionary(id) {
         Ok(page) => match page.get(b"Annots") {
@@ -1004,6 +1009,20 @@ mod tests {
         doc.save_to(&mut bytes).unwrap();
         assert_eq!(annotated_pages(&bytes), Some(vec![false, false, true, true, false, false, true]));
         assert_eq!(annotated_pages(b"not a pdf"), None);
+        // A node of the tree without its /Type and with one kid (a page with a
+        // comment): lopdf counts the node as the page, so nothing is told.
+        let page = match doc.objects.get(&pages_id) {
+            Some(Object::Dictionary(d)) => d.get(b"Kids").unwrap().as_array().unwrap()[2].as_reference().unwrap(),
+            _ => unreachable!(),
+        };
+        let node = doc.add_object(dictionary! { "Parent" => pages_id, "Kids" => vec![Object::Reference(page)], "Count" => 1 });
+        doc.get_dictionary_mut(page).unwrap().set("Parent", node);
+        if let Some(Object::Dictionary(d)) = doc.objects.get_mut(&pages_id) {
+            d.get_mut(b"Kids").unwrap().as_array_mut().unwrap()[2] = Object::Reference(node);
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert_eq!(annotated_pages(&bytes), None);
     }
 
     /// Exported with three markups, taken in as ids 1-3; then changed in Revu and in Greenline.
