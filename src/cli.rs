@@ -243,10 +243,6 @@ fn page_arg(a: &Args, pages: usize) -> anyhow::Result<usize> {
     Ok(n - 1)
 }
 
-fn page_sizes(d: &PdfDocument) -> Vec<Vec2> {
-    d.pages().iter().map(|p| Vec2::new(p.width().value, p.height().value)).collect()
-}
-
 fn round2(v: f32) -> f64 {
     (v as f64 * 100.0).round() / 100.0
 }
@@ -367,7 +363,8 @@ fn overlay(a: &Args, doc: &Doc, pages: &[Vec2], page: usize, units: Units) -> an
 fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Value> {
     let units = a.units().map_err(anyhow::Error::msg)?;
     let d = crate::pages::open_held(pdfium, &crate::pages::Held::open(&doc.path)?.filled(pdfium, &doc.fields)?, doc.pages.as_ref())?;
-    let pages = page_sizes(&d);
+    // (Sizes alone, without loading every page: on a dense set that took most of a second.)
+    let pages = crate::render::page_sizes(&d)?;
     match cmd {
         "info" => {
             let props = proposals::load(&doc.path)?;
