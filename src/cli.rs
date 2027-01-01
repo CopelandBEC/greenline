@@ -363,7 +363,7 @@ fn overlay(a: &Args, doc: &Doc, pages: &[Vec2], page: usize, units: Units) -> an
 fn command(cmd: &str, a: &Args, doc: &Doc, pdfium: &Pdfium) -> anyhow::Result<Value> {
     let units = a.units().map_err(anyhow::Error::msg)?;
     let d = crate::pages::open_held(pdfium, &crate::pages::Held::open(&doc.path)?.filled(pdfium, &doc.fields)?, doc.pages.as_ref())?;
-    // (Sizes alone, without reading every page's content: a dense set reads for seconds.)
+    // (Sizes alone, without loading every page: on a dense set that took most of a second.)
     let pages = crate::render::page_sizes(&d)?;
     match cmd {
         "info" => {

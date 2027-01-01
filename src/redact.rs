@@ -3348,8 +3348,6 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
     // What the pages to be changed draw with.
     let used: HashSet<ObjectId> = areas.keys().filter_map(|p| ids.get(&(*p as u32 + 1))).flat_map(|id| crate::pages::page_names(&doc, *id)).collect();
     let mut jobs = Vec::new();
-    // Each page as it was, loaded once (a dense sheet takes a good part of a second to read).
-    let mut looks = Vec::new();
     for (&page, outlines) in areas {
         let Some(&id) = ids.get(&(page as u32 + 1)) else { continue };
         let look = was.pages().get(page as PdfPageIndex)?;
@@ -3368,14 +3366,13 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
         };
         tidy(&mut doc, id, &zone);
         jobs.push(Job { page, id, m, zone, report, picture });
-        looks.push(look);
     }
     if jobs.is_empty() {
         std::fs::copy(src, out)?;
         return Ok(Vec::new());
     }
-    for (j, look) in jobs.iter_mut().zip(&looks).filter(|(j, _)| j.picture.is_some()) {
-        j.picture = Some(make_picture(&mut doc, j.id, look, &j.m, &j.zone)?);
+    for j in jobs.iter_mut().filter(|j| j.picture.is_some()) {
+        j.picture = Some(make_picture(&mut doc, j.id, &was.pages().get(j.page as PdfPageIndex)?, &j.m, &j.zone)?);
     }
     // Editors' own copies of the whole document, and pictures of its pages.
     if let Ok(c) = doc.catalog_mut() {
@@ -3411,12 +3408,12 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
     write(&doc)?;
     let now = pdfium.load_pdf_from_file(out, None)?;
     let mut redo = false;
-    for (j, b) in jobs.iter_mut().zip(&looks) {
-        let a = now.pages().get(j.page as PdfPageIndex)?;
-        if let Err(why) = check(b, &a, &j.m, &j.zone, &j.report, j.picture)? {
+    for j in &mut jobs {
+        let (b, a) = (was.pages().get(j.page as PdfPageIndex)?, now.pages().get(j.page as PdfPageIndex)?);
+        if let Err(why) = check(&b, &a, &j.m, &j.zone, &j.report, j.picture)? {
             anyhow::ensure!(j.picture.is_none(), "couldn't take out what's erased on page {}: {why}", j.page + 1);
             eprintln!("greenline: page {} is exported as a picture: {why}", j.page + 1);
-            j.picture = Some(make_picture(&mut doc, j.id, b, &j.m, &j.zone)?);
+            j.picture = Some(make_picture(&mut doc, j.id, &b, &j.m, &j.zone)?);
             redo = true;
             j.report = Report::default();
         }
@@ -3426,9 +3423,9 @@ pub fn erase(pdfium: &Pdfium, src: &Path, out: &Path, areas: &BTreeMap<usize, Ve
         crate::pages::let_go(&mut doc, &look, Some(&used))?;
         write(&doc)?;
         let now = pdfium.load_pdf_from_file(out, None)?;
-        for (j, b) in jobs.iter().zip(&looks).filter(|(j, _)| j.picture.is_some()) {
-            let a = now.pages().get(j.page as PdfPageIndex)?;
-            if let Err(why) = check(b, &a, &j.m, &j.zone, &j.report, j.picture)? {
+        for j in jobs.iter().filter(|j| j.picture.is_some()) {
+            let (b, a) = (was.pages().get(j.page as PdfPageIndex)?, now.pages().get(j.page as PdfPageIndex)?);
+            if let Err(why) = check(&b, &a, &j.m, &j.zone, &j.report, j.picture)? {
                 anyhow::bail!("couldn't take out what's erased on page {}: {why}", j.page + 1);
             }
         }
