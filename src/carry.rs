@@ -257,8 +257,9 @@ pub fn carries(doc: &PdfDocument) -> bool {
 /// Takes the annotations standing for markups `doc` carries off its pages (only in
 /// the document as opened: the file is left as it is). Nothing to do, and
 /// quick, for a document that carries none.
-pub fn strip(doc: &PdfDocument, theirs: &Theirs<'_>) -> anyhow::Result<()> {
-    strip_where(doc, &|_| true, Some(theirs))
+/// `may_have` says which pages (by index) could have annotations at all: the rest aren't read.
+pub fn strip(doc: &PdfDocument, theirs: &Theirs<'_>, may_have: &dyn Fn(usize) -> bool) -> anyhow::Result<()> {
+    strip_where(doc, may_have, Some(theirs))
 }
 
 /// What replies to its markups a document carrying them has (`native::Written::reply_names`),
@@ -292,7 +293,9 @@ fn strip_where(doc: &PdfDocument, only: &dyn Fn(usize) -> bool, theirs: Option<&
         let k = markup(n).or_else(|| reply_of(&c.token, n)).or_else(|| theirs.get(n).and_then(|m| markup(m)));
         k.and_then(|k| c.annots.get(k)).is_some_and(usable)
     };
-    for (_, mut page) in doc.pages().iter().enumerate().filter(|(i, _)| only(*i)) {
+    // (Page by page, only those asked for: a page read is its whole drawing read.)
+    for i in (0..doc.pages().len() as usize).filter(|i| only(*i)) {
+        let mut page = doc.pages().get(i as PdfPageIndex)?;
         let ours: Vec<PdfPageAnnotationIndex> = page
             .annotations()
             .iter()
@@ -349,11 +352,33 @@ pub fn detach_file(pdfium: &Pdfium, path: &Path) -> anyhow::Result<()> {
     done
 }
 
+/// Which pages of the PDF in `bytes` have any annotations (or may: an `/Annots`
+/// that isn't a plain empty list), in page order, read without the drawings
+/// (PDFium reads a page's whole drawing to list its annotations); `None` if the
+/// file can't be read so.
+pub fn annotated_pages(bytes: &[u8]) -> Option<Vec<bool>> {
+    let doc = crate::native::load_light(bytes).ok()?;
+    let pages = doc.get_pages();
+    // (A page that can't be read so, or whose /Annots isn't a list, may have some.)
+    let has = |id| match doc.get_dictionary(id) {
+        Ok(page) => match page.get(b"Annots") {
+            Err(_) => false,
+            Ok(a) => match doc.dereference(a) {
+                Ok((_, lopdf::Object::Array(a))) => !a.is_empty(),
+                Ok((_, lopdf::Object::Null)) => false,
+                _ => true,
+            },
+        },
+        Err(_) => true,
+    };
+    Some(pages.values().map(|&id| has(id)).collect())
+}
+
 /// Pages with scales (by their place when exported) and where each is now
 /// (`homes`): for `refresh_looks`, once their drawing was changed in place.
 pub fn scaled_pages(doc: &PdfDocument) -> Vec<(usize, usize)> {
     let Some(c) = parse(doc) else { return Vec::new() };
-    let Some(sv) = survey(doc, &c) else { return Vec::new() };
+    let Some(sv) = survey(doc, &c, None) else { return Vec::new() };
     homes(doc, &c, &sv).into_iter().filter_map(|(p, at)| Some((p, *at.first()?))).collect()
 }
 
@@ -409,7 +434,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             }
         }
     }
-    let sv = survey(doc, &c)?;
+    let sv = survey(doc, &c, file.and_then(annotated_pages).as_deref())?;
     let center = |r: &PdfRect| egui::pos2((r.left().value + r.right().value) / 2.0, (r.bottom().value + r.top().value) / 2.0);
     let mut out = Vec::new();
     let mut origins = Vec::new();
@@ -426,7 +451,7 @@ pub fn read(doc: &PdfDocument, file: Option<&[u8]>) -> Option<Carried> {
             // This page as it was when exported (turned as the markup's page
             // was then): edits are read there, where the annotation's keys
             // still describe the markup, and the turn comes after.
-            let turned = sv.turned(&c, a.page, *pi);
+            let turned = sv.turned(doc, &c, a.page, *pi);
             let m = match turned {
                 Some((d, size)) => m.before(|p| crate::annot::turn_point(p, d, size)),
                 None => *m,
@@ -797,14 +822,19 @@ struct Survey {
     at: HashMap<usize, Vec<(usize, PdfRect)>>,
     /// View to PDF space of the pages with annotations.
     maps: HashMap<usize, crate::render::ViewToUser>,
-    /// Each page's turn (degrees) and size (view points).
-    rotation: Vec<u16>,
+    /// Each page's turn (degrees), once read (`Survey::rotation`), and size (view points).
+    rotation: std::cell::RefCell<Vec<Option<u16>>>,
     sizes: Vec<egui::Vec2>,
 }
 
-fn survey(doc: &PdfDocument, c: &Carried) -> Option<Survey> {
-    let mut sv = Survey { at: HashMap::new(), maps: HashMap::new(), rotation: Vec::new(), sizes: crate::render::page_sizes(doc).ok()? };
-    for (pi, page) in doc.pages().iter().enumerate() {
+/// Where the markups' annotations are. `annotated` (by page, as `annotated_pages`
+/// says) leaves pages with none unread, when it counts the pages alike.
+fn survey(doc: &PdfDocument, c: &Carried, annotated: Option<&[bool]>) -> Option<Survey> {
+    let sizes = crate::render::page_sizes(doc).ok()?;
+    let annotated = annotated.filter(|a| a.len() == sizes.len());
+    let mut sv = Survey { at: HashMap::new(), maps: HashMap::new(), rotation: std::cell::RefCell::new(vec![None; sizes.len()]), sizes };
+    for pi in (0..sv.sizes.len()).filter(|&i| annotated.is_none_or(|a| a[i])) {
+        let Ok(page) = doc.pages().get(pi as PdfPageIndex) else { continue };
         let mut found = false;
         for a in page.annotations().iter() {
             // A markup is where its first part is.
@@ -813,7 +843,7 @@ fn survey(doc: &PdfDocument, c: &Carried) -> Option<Survey> {
                 found = true;
             }
         }
-        sv.rotation.push(page.rotation().map_or(0, rotate_degrees));
+        sv.rotation.borrow_mut()[pi] = Some(page.rotation().map_or(0, rotate_degrees));
         if found {
             if let Ok(m) = crate::render::ViewToUser::for_page(&page) {
                 sv.maps.insert(pi, m);
@@ -824,10 +854,21 @@ fn survey(doc: &PdfDocument, c: &Carried) -> Option<Survey> {
 }
 
 impl Survey {
+    /// Page `pi`'s turn (degrees), read from `doc` the first time it's asked for
+    /// where the survey didn't read it.
+    fn rotation(&self, doc: &PdfDocument, pi: usize) -> Option<u16> {
+        let known = *self.rotation.borrow().get(pi)?;
+        known.or_else(|| {
+            let r = doc.pages().get(pi as PdfPageIndex).ok().map(|p| p.rotation().map_or(0, rotate_degrees))?;
+            self.rotation.borrow_mut()[pi] = Some(r);
+            Some(r)
+        })
+    }
+
     /// How far page `pi` has turned (degrees) since it was exported page `page`, and the size it had then.
-    fn turned(&self, c: &Carried, page: usize, pi: usize) -> Option<(i32, egui::Vec2)> {
+    fn turned(&self, doc: &PdfDocument, c: &Carried, page: usize, pi: usize) -> Option<(i32, egui::Vec2)> {
         let then = c.pages.get(page)?;
-        let d = (360 + *self.rotation.get(pi)? as i32 - then.rotate as i32) % 360;
+        let d = (360 + self.rotation(doc, pi)? as i32 - then.rotate as i32) % 360;
         (d != 0).then(|| (d, egui::vec2(then.size[0], then.size[1])))
     }
 }
@@ -861,9 +902,9 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
     }
     let mut looks: HashMap<usize, (u64, u64)> = HashMap::new();
     let mut fits = |p: usize, q: usize| -> bool {
-        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(q), sv.rotation.get(q)) else { return false };
+        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(q), sv.rotation(doc, q)) else { return false };
         let Some(want) = then.look else { return false };
-        if (upright(*size, *rot) - then.upright()).length() > 0.5 {
+        if (upright(*size, rot) - then.upright()).length() > 0.5 {
             return false;
         }
         // No other page's annotations on it (pages drawn alike, a template's, are told apart by their markups).
@@ -883,9 +924,9 @@ fn homes(doc: &PdfDocument, c: &Carried, sv: &Survey) -> HashMap<usize, Vec<usiz
     // Still where it was, the same size, holding its own annotations and no other page's:
     // it, though something has been drawn on it since (a stamp or signature flattened in Revu).
     let kept = |p: usize| {
-        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(p), sv.rotation.get(p)) else { return false };
+        let (Some(then), Some(size), Some(rot)) = (c.pages.get(p), sv.sizes.get(p), sv.rotation(doc, p)) else { return false };
         let own = held.get(&p).is_some_and(|on| had.get(&p).is_some_and(|all| on.is_subset(all)));
-        then.look.is_some() && own && holds(p, p) && (upright(*size, *rot) - then.upright()).length() <= 0.5
+        then.look.is_some() && own && holds(p, p) && (upright(*size, rot) - then.upright()).length() <= 0.5
     };
     for p in pages {
         let mut to: Vec<usize> = if fits(p, p) && (holds(p, p) || !left(p)) || kept(p) {
@@ -923,6 +964,46 @@ mod tests {
 
     fn carried(annots: Vec<Annot>, origins: Vec<[usize; 3]>) -> Carried {
         Carried { token: "t".into(), annots, origins, edits_read: true, ..Default::default() }
+    }
+
+    /// Pages are told apart by whether they may have annotations, without their
+    /// drawings read: none, an empty list or a null say none; a list (held directly
+    /// or by reference) or anything odd says some.
+    #[test]
+    fn annotated_pages_are_told_without_reading_drawings() {
+        use lopdf::{dictionary, Object};
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let annot = doc.add_object(dictionary! { "Type" => "Annot", "Subtype" => "Square", "Rect" => vec![0.into(), 0.into(), 10.into(), 10.into()] });
+        let list = doc.add_object(vec![Object::Reference(annot)]);
+        let empty = doc.add_object(Vec::<Object>::new());
+        let annots: Vec<Option<Object>> = vec![
+            None,
+            Some(Vec::<Object>::new().into()),
+            Some(vec![Object::Reference(annot)].into()),
+            Some(Object::Reference(list)),
+            Some(Object::Reference(empty)),
+            Some(Object::Null),
+            Some(Object::Integer(3)),
+        ];
+        let kids: Vec<Object> = annots
+            .into_iter()
+            .map(|a| {
+                let mut page = dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()] };
+                if let Some(a) = a {
+                    page.set("Annots", a);
+                }
+                doc.add_object(page).into()
+            })
+            .collect();
+        let n = kids.len() as i64;
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => n }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert_eq!(annotated_pages(&bytes), Some(vec![false, false, true, true, false, false, true]));
+        assert_eq!(annotated_pages(b"not a pdf"), None);
     }
 
     /// Exported with three markups, taken in as ids 1-3; then changed in Revu and in Greenline.

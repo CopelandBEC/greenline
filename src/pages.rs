@@ -267,12 +267,16 @@ pub struct Held {
     filled: Option<std::sync::Arc<Vec<u8>>>,
     /// Replies to the markups it carries (`carry::replies_in`), once read.
     theirs: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<std::collections::HashMap<String, String>>>>,
+    /// Which pages have any annotations, in the file's page order (`None`: couldn't
+    /// tell), once read: markups' annotations are looked for only there, as PDFium
+    /// reads a page's whole drawing to show its annotations.
+    annotated: std::sync::Arc<std::sync::OnceLock<Option<Vec<bool>>>>,
 }
 
 impl Held {
     pub fn open(path: &Path) -> anyhow::Result<Held> {
         let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf(), filled: None, theirs: Default::default() })
+        Ok(Held { file: std::sync::Arc::new(file), path: path.to_path_buf(), filled: None, theirs: Default::default(), annotated: Default::default() })
     }
 
     /// The held file as it is, every byte.
@@ -287,15 +291,29 @@ impl Held {
     /// The same file read with `values` filled into its form fields (none: as it is).
     pub fn filled(&self, pdfium: &Pdfium, values: &crate::forms::Values) -> anyhow::Result<Held> {
         let filled = if values.is_empty() { None } else { Some(std::sync::Arc::new(filled(pdfium, self.bytes()?, values)?)) };
-        Ok(Held { filled, theirs: Default::default(), ..self.clone() })
+        Ok(Held { filled, theirs: Default::default(), annotated: Default::default(), ..self.clone() })
     }
 
     /// The document as Greenline shows it: stamps standing for markups it
     /// carries (`carry`) left out, as the markups are drawn instead.
     fn load<'a>(&self, pdfium: &'a Pdfium) -> anyhow::Result<PdfDocument<'a>> {
         let doc = self.load_whole(pdfium)?;
-        crate::carry::strip(&doc, &|token| self.theirs(token))?;
+        let n = doc.pages().len() as usize;
+        crate::carry::strip(&doc, &|token| self.theirs(token), &|i| self.may_annotate(i, n))?;
         Ok(doc)
+    }
+
+    /// Whether page `i` of the `n` PDFium found may have annotations: unless the file,
+    /// read without its drawings, says it has none (its pages counted alike).
+    fn may_annotate(&self, i: usize, n: usize) -> bool {
+        let pages = self.annotated.get_or_init(|| {
+            let bytes = match &self.filled {
+                Some(b) => Ok(b.to_vec()),
+                None => self.bytes(),
+            };
+            crate::carry::annotated_pages(&bytes.ok()?)
+        });
+        pages.as_ref().is_none_or(|p| p.len() != n || p[i])
     }
 
     /// The replies to the markups it carries, read from the file once.
@@ -318,7 +336,9 @@ impl Held {
             None => self.bytes()?,
         };
         let doc = pdfium.load_pdf_from_byte_vec(crate::forms::unform(bytes)?, None).map_err(|e| anyhow::anyhow!("{}: {e:?}", self.path.display()))?;
-        crate::carry::strip(&doc, &|token| self.theirs(token))?;
+        // (Its widgets made stamps: pages with form fields have annotations still.)
+        let n = doc.pages().len() as usize;
+        crate::carry::strip(&doc, &|token| self.theirs(token), &|i| self.may_annotate(i, n))?;
         Ok(doc)
     }
 
